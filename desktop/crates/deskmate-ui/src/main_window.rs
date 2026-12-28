@@ -4,11 +4,12 @@ use crate::settings_pane::render_settings_pane;
 use crate::sidebar::render_sidebar;
 use crate::text_input::StudioTextInput;
 use crate::topology_canvas::{render_topology_stage, DragSession, TopologyCallbacks, GHOST_DISPLAY_ID};
+use crate::row_kit::{mono_txt_style, txt_plain_style, txt_style};
 use deskmate_app::{
     AppState, DisplayPosition, FocusReleaseReason, NavMode, SettingsSection, TopologyState,
 };
 use deskmate_ui_kit::{
-    flat_action_button, glyph, mono_font_family, oink_brand_logo, primary_button,
+    flat_action_button, glyph, oink_brand_logo, primary_button,
     secondary_button, sidebar_toggle_icon, Palette, Radii, Tone,
 };
 use gpui::{
@@ -505,9 +506,7 @@ impl Render for StudioMainWindow {
                             .gap(px(8.0))
                             .child(div().text_color(p.text).child("当前应用需要更高权限"))
                             .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(p.text3)
+                                txt_plain_style(12.0, p.text3)
                                     .child(s.windows_drivers.uipi_prompt_detail.clone()),
                             )
                             .child(
@@ -570,10 +569,7 @@ impl Render for StudioMainWindow {
                     })
                     .child(div().size(px(6.0)).rounded(Radii::PILL).bg(p.success))
                     .child(
-                        div()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text)
+                        txt_style(12.0, FontWeight::MEDIUM, p.text)
                             .child(msg.clone()),
                     );
 
@@ -683,10 +679,7 @@ impl StudioMainWindow {
                             })
                             .child(oink_brand_logo(17.0, p.accent))
                             .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text)
+                                txt_style(13.0, FontWeight::SEMIBOLD, p.text)
                                     .child("桌伴副屏"),
                             ),
                     )
@@ -721,10 +714,7 @@ impl StudioMainWindow {
                             })
                             .child(glyph("back", px(12.5), p.text))
                             .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text)
+                                txt_style(12.5, FontWeight::MEDIUM, p.text)
                                     .child("返回"),
                             ),
                     )
@@ -782,11 +772,7 @@ impl StudioMainWindow {
                         })
                         .child(glyph("update", px(11.0), p.accent_deep))
                         .child(
-                            div()
-                                .font_family(mono_font_family())
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.accent_deep)
+                            mono_txt_style(11.0, FontWeight::SEMIBOLD, p.accent_deep)
                                 .child(format!("v{ver}")),
                         ),
                 )
@@ -822,10 +808,7 @@ impl StudioMainWindow {
                         if perf_active { p.accent_deep } else { p.text2 },
                     ))
                     .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if perf_active { p.accent_deep } else { p.text2 })
+                        txt_style(11.5, FontWeight::SEMIBOLD, if perf_active { p.accent_deep } else { p.text2 })
                             .child("性能窗"),
                     ),
             );
@@ -995,11 +978,7 @@ impl StudioMainWindow {
                         .gap(px(10.0))
                         .child(div().size(px(7.0)).rounded(Radii::PILL).bg(p.accent))
                         .child(
-                            div()
-                                .flex_1()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text)
+                            txt_style(12.0, FontWeight::MEDIUM, p.text).flex_1()
                                 .child(format!("发现新版本 v{ver}")),
                         )
                         .child(
@@ -1114,12 +1093,7 @@ impl StudioMainWindow {
                                             Some(Instant::now() + Duration::from_millis(800));
                                         st.topology.clear_guides();
                                         if drag.is_ghost {
-                                            let pos_str = match st.default_position {
-                                                DisplayPosition::Right => "right",
-                                                DisplayPosition::Left => "left",
-                                                DisplayPosition::Top => "top",
-                                                DisplayPosition::Bottom => "bottom",
-                                            };
+                                            let pos_str = st.default_position.host_id();
                                             pos_cb(
                                                 "display.set_default_position",
                                                 &format!(r#"{{"position":"{pos_str}"}}"#),
@@ -1208,11 +1182,7 @@ impl StudioMainWindow {
                                     .map(|d| (d.id.clone(), d.link_id));
                                 if let Some((id, link_id)) = target {
                                     if let Some(lid) = link_id {
-                                        let p_str = match preset {
-                                            deskmate_app::DisplayScalePreset::LargerText => "largerText",
-                                            deskmate_app::DisplayScalePreset::Default => "standard",
-                                            deskmate_app::DisplayScalePreset::MoreSpace => "moreSpace",
-                                        };
+                                        let p_str = preset.wire_id();
                                         c(
                                             "session.set_scale_preset",
                                             &format!(
@@ -1299,12 +1269,7 @@ impl StudioMainWindow {
                         }),
                         on_set_position: Rc::new(move |pos, _w, cx| {
                             let c = Rc::clone(&cmd_pos_qb);
-                            let pos_str = match pos {
-                                DisplayPosition::Right => "right",
-                                DisplayPosition::Left => "left",
-                                DisplayPosition::Top => "top",
-                                DisplayPosition::Bottom => "bottom",
-                            };
+                            let pos_str = pos.host_id();
                             st_pos.update(cx, |st, cx| {
                                 let target = st
                                     .selected_device()
@@ -1358,11 +1323,7 @@ impl StudioMainWindow {
                                         ),
                                     );
                                     st.set_device_priority_tier(&id, tier);
-                                    let label = match tier {
-                                        deskmate_app::DevicePriorityTier::Auto => "自动",
-                                        deskmate_app::DevicePriorityTier::Prioritized => "优先",
-                                        deskmate_app::DevicePriorityTier::Background => "后台",
-                                    };
+                                    let label = tier.short_label();
                                     st.toast_message =
                                         Some(format!("已将设备调度优先级设为「{label}」"));
                                 }
@@ -1445,11 +1406,7 @@ fn one_line_banner(
         .gap(px(10.0))
         .child(div().size(px(7.0)).rounded(Radii::PILL).bg(dot))
         .child(
-            div()
-                .flex_1()
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text)
+            txt_style(12.0, FontWeight::MEDIUM, p.text).flex_1()
                 .child(text),
         )
         .child(

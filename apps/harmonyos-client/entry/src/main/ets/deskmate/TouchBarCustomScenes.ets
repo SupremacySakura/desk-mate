@@ -212,30 +212,45 @@ export function appCategoryName(cat: number): string {
   return TOUCH_BAR_APP_CATEGORY_NAMES[clampCategory(cat)];
 }
 
-export function systemActionLabel(kind: number): string {
-  switch (kind) {
-    case TB_ACTION_TRIGGER_SCREENSHOT: return '截屏';
-    case TB_ACTION_LOCK_SCREEN: return '锁屏';
-    case TB_ACTION_SWITCH_INPUT_METHOD: return '切输入法';
-    case TB_ACTION_TOGGLE_MUTE: return '静音';
-    case TB_ACTION_MEDIA_PLAY_PAUSE: return '播放/暂停';
-    case TB_ACTION_MEDIA_PREV: return '上一首';
-    case TB_ACTION_MEDIA_NEXT: return '下一首';
-    default: return '系统动作';
+class SystemActionText {
+  readonly kind: number;
+  readonly label: string;
+  readonly hint: string;
+
+  constructor(kind: number, label: string, hint: string) {
+    this.kind = kind;
+    this.label = label;
+    this.hint = hint;
   }
 }
 
-export function systemActionShortHint(kind: number): string {
-  switch (kind) {
-    case TB_ACTION_TRIGGER_SCREENSHOT: return '系统截屏';
-    case TB_ACTION_LOCK_SCREEN: return '锁定屏幕';
-    case TB_ACTION_SWITCH_INPUT_METHOD: return '输入法';
-    case TB_ACTION_TOGGLE_MUTE: return '音量静音';
-    case TB_ACTION_MEDIA_PLAY_PAUSE: return '媒体播停';
-    case TB_ACTION_MEDIA_PREV: return '上一曲';
-    case TB_ACTION_MEDIA_NEXT: return '下一曲';
-    default: return '系统';
+const SYSTEM_ACTION_TEXTS: Array<SystemActionText> = [
+  new SystemActionText(TB_ACTION_TRIGGER_SCREENSHOT, '截屏', '系统截屏'),
+  new SystemActionText(TB_ACTION_LOCK_SCREEN, '锁屏', '锁定屏幕'),
+  new SystemActionText(TB_ACTION_SWITCH_INPUT_METHOD, '切输入法', '输入法'),
+  new SystemActionText(TB_ACTION_TOGGLE_MUTE, '静音', '音量静音'),
+  new SystemActionText(TB_ACTION_MEDIA_PLAY_PAUSE, '播放/暂停', '媒体播停'),
+  new SystemActionText(TB_ACTION_MEDIA_PREV, '上一首', '上一曲'),
+  new SystemActionText(TB_ACTION_MEDIA_NEXT, '下一首', '下一曲')
+];
+
+function systemActionText(kind: number): SystemActionText | undefined {
+  for (let i = 0; i < SYSTEM_ACTION_TEXTS.length; i++) {
+    if (SYSTEM_ACTION_TEXTS[i].kind === kind) {
+      return SYSTEM_ACTION_TEXTS[i];
+    }
   }
+  return undefined;
+}
+
+export function systemActionLabel(kind: number): string {
+  const entry: SystemActionText | undefined = systemActionText(kind);
+  return entry !== undefined ? entry.label : '系统动作';
+}
+
+export function systemActionShortHint(kind: number): string {
+  const entry: SystemActionText | undefined = systemActionText(kind);
+  return entry !== undefined ? entry.hint : '系统';
 }
 
 export function truncateCodePoints(input: string, maxCodePoints: number): string {
@@ -491,34 +506,40 @@ export function findSceneById(scenes: TouchBarScene[], id: string): TouchBarScen
   return undefined;
 }
 
+function makeBuiltInScene(
+  id: string,
+  name: string,
+  categories: number[],
+  slots: TouchBarSlot[]
+): TouchBarScene {
+  return {
+    id: id,
+    name: name,
+    isBuiltIn: true,
+    autoSwitchEnabled: true,
+    autoMatchAppIds: [],
+    autoMatchCategories: categories,
+    slots: slots
+  };
+}
+
+const BUILT_IN_TOUCH_BAR_SCENE_IDS: string[] = [
+  SCENE_ID_GENERAL, SCENE_ID_IDE, SCENE_ID_BROWSER, SCENE_ID_MEDIA_EDIT
+];
+
 export function createBuiltInScene(sceneId: string): TouchBarScene | undefined {
-  if (sceneId === SCENE_ID_GENERAL) {
-    return {
-      id: SCENE_ID_GENERAL,
-      name: '通用效率',
-      isBuiltIn: true,
-      autoSwitchEnabled: true,
-      autoMatchAppIds: [],
-      autoMatchCategories: [0, 6, 7],
-      slots: [
+  switch (sceneId) {
+    case SCENE_ID_GENERAL:
+      return makeBuiltInScene(SCENE_ID_GENERAL, '通用效率', [0, 6, 7], [
         makeShortcutSlot('gen_undo', '撤销', 'back', 'neutral', true, 0, 0x1D),
         makeShortcutSlot('gen_all', '全选', 'check', 'neutral', true, 0, 0x04),
         makeShortcutSlot('gen_copy', '复制', 'copy', 'neutral', true, 0, 0x06),
         makeShortcutSlot('gen_paste', '粘贴', 'edit', 'neutral', true, 0, 0x19),
         makeSystemSlot('gen_shot', '截屏', 'screenshot', 'cobalt', TB_ACTION_TRIGGER_SCREENSHOT),
         makeSystemSlot('gen_lock', '锁屏', 'power', 'coral', TB_ACTION_LOCK_SCREEN)
-      ]
-    };
-  }
-  if (sceneId === SCENE_ID_IDE) {
-    return {
-      id: SCENE_ID_IDE,
-      name: 'IDE 开发',
-      isBuiltIn: true,
-      autoSwitchEnabled: true,
-      autoMatchAppIds: [],
-      autoMatchCategories: [1, 3],
-      slots: [
+      ]);
+    case SCENE_ID_IDE:
+      return makeBuiltInScene(SCENE_ID_IDE, 'IDE 开发', [1, 3], [
         makeShortcutSlot('ide_cmd', '命令面板', 'settings', 'cobalt', true, HID_MOD_SHIFT, 0x13),
         makeShortcutSlot('ide_find', '页内搜索', 'info', 'neutral', true, 0, 0x09),
         makeShortcutSlot('ide_grep', '全局搜索', 'display', 'neutral', true, HID_MOD_SHIFT, 0x09),
@@ -526,18 +547,9 @@ export function createBuiltInScene(sceneId: string): TouchBarScene | undefined {
         makeShortcutSlot('ide_term', '终端', 'performance', 'neutral', false, HID_MOD_CTRL, 0x35),
         makeShortcutSlot('ide_fmt', '格式化', 'edit', 'neutral', false, HID_MOD_SHIFT | HID_MOD_ALT, 0x09),
         makeShortcutSlot('ide_cmt', '注释', 'check', 'neutral', true, 0, 0x38)
-      ]
-    };
-  }
-  if (sceneId === SCENE_ID_BROWSER) {
-    return {
-      id: SCENE_ID_BROWSER,
-      name: '浏览器',
-      isBuiltIn: true,
-      autoSwitchEnabled: true,
-      autoMatchAppIds: [],
-      autoMatchCategories: [2],
-      slots: [
+      ]);
+    case SCENE_ID_BROWSER:
+      return makeBuiltInScene(SCENE_ID_BROWSER, '浏览器', [2], [
         makeShortcutSlot('br_back', '后退', 'arrow-left', 'neutral', true, 0, 0x2F,
           { modMask: HID_MOD_ALT, hidUsage: 0x50 }),
         makeShortcutSlot('br_fwd', '前进', 'arrow-right', 'neutral', true, 0, 0x30,
@@ -546,40 +558,27 @@ export function createBuiltInScene(sceneId: string): TouchBarScene | undefined {
         makeShortcutSlot('br_new', '新标签', 'display', 'cobalt', true, 0, 0x17),
         makeShortcutSlot('br_close', '关标签', 'power', 'neutral', true, 0, 0x1A),
         makeShortcutSlot('br_addr', '地址栏', 'edit', 'neutral', true, 0, 0x0F)
-      ]
-    };
-  }
-  if (sceneId === SCENE_ID_MEDIA_EDIT) {
-    return {
-      id: SCENE_ID_MEDIA_EDIT,
-      name: '媒体与剪辑',
-      isBuiltIn: true,
-      autoSwitchEnabled: true,
-      autoMatchAppIds: [],
-      autoMatchCategories: [4, 5],
-      slots: [
+      ]);
+    case SCENE_ID_MEDIA_EDIT:
+      return makeBuiltInScene(SCENE_ID_MEDIA_EDIT, '媒体与剪辑', [4, 5], [
         makeSystemSlot('me_play', '播停', 'play', 'emerald', TB_ACTION_MEDIA_PLAY_PAUSE),
         makeSystemSlot('me_mute', '静音', 'audio-off', 'neutral', TB_ACTION_TOGGLE_MUTE),
         makeSystemSlot('me_prev', '上一首', 'skip-back', 'neutral', TB_ACTION_MEDIA_PREV),
         makeSystemSlot('me_next', '下一首', 'skip-forward', 'neutral', TB_ACTION_MEDIA_NEXT),
         makeShortcutSlot('me_cut', '剪切', 'edit', 'amber', true, 0, 0x1B),
         makeShortcutSlot('me_undo', '撤销', 'back', 'neutral', true, 0, 0x1D)
-      ]
-    };
+      ]);
+    default:
+      return undefined;
   }
-  return undefined;
 }
 
 export function createDefaultTouchBarConfig(): TouchBarConfig {
   const scenes: TouchBarScene[] = [];
-  const general = createBuiltInScene(SCENE_ID_GENERAL);
-  const ide = createBuiltInScene(SCENE_ID_IDE);
-  const browser = createBuiltInScene(SCENE_ID_BROWSER);
-  const media = createBuiltInScene(SCENE_ID_MEDIA_EDIT);
-  if (general) scenes.push(general);
-  if (ide) scenes.push(ide);
-  if (browser) scenes.push(browser);
-  if (media) scenes.push(media);
+  for (let i = 0; i < BUILT_IN_TOUCH_BAR_SCENE_IDS.length; i++) {
+    const scene = createBuiltInScene(BUILT_IN_TOUCH_BAR_SCENE_IDS[i]);
+    if (scene) scenes.push(scene);
+  }
   return {
     schemaVersion: TOUCH_BAR_SCHEMA_VERSION,
     defaultSceneId: SCENE_ID_GENERAL,
@@ -925,6 +924,24 @@ export class TouchBarSceneMatcher {
   }
 
   forceScene(sceneId: string, explicitAppMatch: boolean): void {
+    this.commitScene(sceneId, explicitAppMatch);
+  }
+
+  private stepResult(
+    matchSource: TouchBarMatchSource,
+    switched: boolean,
+    shouldSwitchAwayFromLyrics: boolean
+  ): TouchBarMatcherStepResult {
+    return {
+      activeSceneId: this.currentSceneId,
+      matchSource,
+      explicitAppMatch: this.currentExplicitAppMatch,
+      switched,
+      shouldSwitchAwayFromLyrics
+    };
+  }
+
+  private commitScene(sceneId: string, explicitAppMatch: boolean): void {
     this.currentSceneId = sceneId;
     this.currentExplicitAppMatch = explicitAppMatch;
     this.pendingSceneId = '';
@@ -941,88 +958,59 @@ export class TouchBarSceneMatcher {
 
     if (!this.currentSceneId || !findSceneById(config.scenes, this.currentSceneId)) {
       const changed = target.sceneId !== this.currentSceneId;
-      this.currentSceneId = target.sceneId;
-      this.currentExplicitAppMatch = target.explicitAppMatch;
-      this.pendingSceneId = '';
-      this.pendingSinceMs = 0;
-      return {
-        activeSceneId: this.currentSceneId,
-        matchSource: target.matchSource,
-        explicitAppMatch: this.currentExplicitAppMatch,
-        switched: changed,
-        shouldSwitchAwayFromLyrics: changed && config.preferAppSceneOverLyrics && target.explicitAppMatch
-      };
+      this.commitScene(target.sceneId, target.explicitAppMatch);
+      return this.stepResult(
+        target.matchSource, changed, changed && config.preferAppSceneOverLyrics && target.explicitAppMatch
+      );
     }
 
     if (target.matchSource === 'pinned') {
       const changed = target.sceneId !== this.currentSceneId;
-      this.currentSceneId = target.sceneId;
-      this.currentExplicitAppMatch = false;
-      this.pendingSceneId = '';
-      this.pendingSinceMs = 0;
-      return {
-        activeSceneId: this.currentSceneId,
-        matchSource: 'pinned',
-        explicitAppMatch: false,
-        switched: changed,
-        shouldSwitchAwayFromLyrics: false
-      };
+      this.commitScene(target.sceneId, false);
+      return this.stepResult('pinned', changed, false);
     }
 
     if (target.sceneId === this.currentSceneId) {
       this.currentExplicitAppMatch = target.explicitAppMatch;
       this.pendingSceneId = '';
       this.pendingSinceMs = 0;
-      return {
-        activeSceneId: this.currentSceneId,
-        matchSource: target.matchSource,
-        explicitAppMatch: this.currentExplicitAppMatch,
-        switched: false,
-        shouldSwitchAwayFromLyrics: false
-      };
+      return this.stepResult(target.matchSource, false, false);
     }
 
     if (target.sceneId !== this.pendingSceneId) {
       this.pendingSceneId = target.sceneId;
       this.pendingSinceMs = nowMs;
-      return {
-        activeSceneId: this.currentSceneId,
-        matchSource: target.matchSource,
-        explicitAppMatch: this.currentExplicitAppMatch,
-        switched: false,
-        shouldSwitchAwayFromLyrics: false
-      };
+      return this.stepResult(target.matchSource, false, false);
     }
 
     if (nowMs < this.pendingSinceMs) {
       this.pendingSinceMs = nowMs;
     }
     if (nowMs - this.pendingSinceMs >= TOUCH_BAR_AUTO_SWITCH_DEBOUNCE_MS) {
-      this.currentSceneId = target.sceneId;
-      this.currentExplicitAppMatch = target.explicitAppMatch;
-      this.pendingSceneId = '';
-      this.pendingSinceMs = 0;
-      return {
-        activeSceneId: this.currentSceneId,
-        matchSource: target.matchSource,
-        explicitAppMatch: this.currentExplicitAppMatch,
-        switched: true,
-        shouldSwitchAwayFromLyrics: config.preferAppSceneOverLyrics && target.explicitAppMatch
-      };
+      this.commitScene(target.sceneId, target.explicitAppMatch);
+      return this.stepResult(
+        target.matchSource, true, config.preferAppSceneOverLyrics && target.explicitAppMatch
+      );
     }
 
-    return {
-      activeSceneId: this.currentSceneId,
-      matchSource: target.matchSource,
-      explicitAppMatch: this.currentExplicitAppMatch,
-      switched: false,
-      shouldSwitchAwayFromLyrics: false
-    };
+    return this.stepResult(target.matchSource, false, false);
   }
 }
 
 export function serializeTouchBarConfig(config: TouchBarConfig): string {
   return JSON.stringify(cloneTouchBarConfig(config));
+}
+
+function fieldString(rec: Record<string, Object>, key: string, fallback: string): string {
+  return typeof rec[key] === 'string' ? rec[key] as string : fallback;
+}
+
+function fieldNumber(rec: Record<string, Object>, key: string, fallback: number): number {
+  return typeof rec[key] === 'number' ? rec[key] as number : fallback;
+}
+
+function fieldBoolean(rec: Record<string, Object>, key: string, fallback: boolean): boolean {
+  return typeof rec[key] === 'boolean' ? rec[key] as boolean : fallback;
 }
 
 export function parseTouchBarConfigJson(json: string): TouchBarConfig {
@@ -1042,10 +1030,10 @@ export function parseTouchBarConfigJson(json: string): TouchBarConfig {
     for (let i = 0; i < rawScenes.length && scenes.length < TOUCH_BAR_MAX_SCENES; i++) {
       const item = rawScenes[i] as Record<string, Object>;
       if (!item || typeof item !== 'object') continue;
-      const id = sanitizeId(typeof item['id'] === 'string' ? item['id'] as string : `scene_${i + 1}`, 'scene');
-      const name = typeof item['name'] === 'string' ? item['name'] as string : `场景 ${i + 1}`;
-      const isBuiltIn = typeof item['isBuiltIn'] === 'boolean' ? item['isBuiltIn'] as boolean : false;
-      const autoSwitch = typeof item['autoSwitchEnabled'] === 'boolean' ? item['autoSwitchEnabled'] as boolean : true;
+      const id = sanitizeId(fieldString(item, 'id', `scene_${i + 1}`), 'scene');
+      const name = fieldString(item, 'name', `场景 ${i + 1}`);
+      const isBuiltIn = fieldBoolean(item, 'isBuiltIn', false);
+      const autoSwitch = fieldBoolean(item, 'autoSwitchEnabled', true);
 
       const appIds: string[] = [];
       const rawApps = item['autoMatchAppIds'];
@@ -1074,25 +1062,24 @@ export function parseTouchBarConfigJson(json: string): TouchBarConfig {
           if (rawWin && typeof rawWin === 'object' && typeof rawWin['hidUsage'] === 'number' &&
             (rawWin['hidUsage'] as number) > 0) {
             winOverride = {
-              modMask: typeof rawWin['modMask'] === 'number' ? rawWin['modMask'] as number : 0,
+              modMask: fieldNumber(rawWin, 'modMask', 0),
               hidUsage: rawWin['hidUsage'] as number
             };
           }
           slots.push(cloneSlot({
-            id: typeof s['id'] === 'string' ? s['id'] as string : `${id}_slot_${j + 1}`,
-            label: typeof s['label'] === 'string' ? s['label'] as string : '快捷',
-            icon: typeof s['icon'] === 'string' ? s['icon'] as string : '',
-            accentColor: normalizeAccentColor(typeof s['accentColor'] === 'string' ? s['accentColor'] as string : 'neutral'),
-            actionType: normalizeActionType(typeof s['actionType'] === 'string' ? s['actionType'] as string : 'shortcut'),
-            usePrimaryMod: typeof s['usePrimaryMod'] === 'boolean' ? s['usePrimaryMod'] as boolean : false,
-            modMask: typeof s['modMask'] === 'number' ? s['modMask'] as number : 0,
-            hidUsage: typeof s['hidUsage'] === 'number' ? s['hidUsage'] as number : 0,
+            id: fieldString(s, 'id', `${id}_slot_${j + 1}`),
+            label: fieldString(s, 'label', '快捷'),
+            icon: fieldString(s, 'icon', ''),
+            accentColor: normalizeAccentColor(fieldString(s, 'accentColor', 'neutral')),
+            actionType: normalizeActionType(fieldString(s, 'actionType', 'shortcut')),
+            usePrimaryMod: fieldBoolean(s, 'usePrimaryMod', false),
+            modMask: fieldNumber(s, 'modMask', 0),
+            hidUsage: fieldNumber(s, 'hidUsage', 0),
             winOverride,
-            systemActionKind: typeof s['systemActionKind'] === 'number'
-              ? s['systemActionKind'] as number : TB_ACTION_TRIGGER_SCREENSHOT,
-            textSnippet: typeof s['textSnippet'] === 'string' ? s['textSnippet'] as string : '',
-            autoPaste: typeof s['autoPaste'] === 'boolean' ? s['autoPaste'] as boolean : false,
-            modifierUsage: typeof s['modifierUsage'] === 'number' ? s['modifierUsage'] as number : HID_KEY_LSHIFT
+            systemActionKind: fieldNumber(s, 'systemActionKind', TB_ACTION_TRIGGER_SCREENSHOT),
+            textSnippet: fieldString(s, 'textSnippet', ''),
+            autoPaste: fieldBoolean(s, 'autoPaste', false),
+            modifierUsage: fieldNumber(s, 'modifierUsage', HID_KEY_LSHIFT)
           }));
         }
       }
@@ -1114,10 +1101,9 @@ export function parseTouchBarConfigJson(json: string): TouchBarConfig {
 
     return cloneTouchBarConfig({
       schemaVersion: TOUCH_BAR_SCHEMA_VERSION,
-      defaultSceneId: typeof raw['defaultSceneId'] === 'string' ? raw['defaultSceneId'] as string : SCENE_ID_GENERAL,
-      pinnedSceneId: typeof raw['pinnedSceneId'] === 'string' ? raw['pinnedSceneId'] as string : '',
-      preferAppSceneOverLyrics: typeof raw['preferAppSceneOverLyrics'] === 'boolean'
-        ? raw['preferAppSceneOverLyrics'] as boolean : true,
+      defaultSceneId: fieldString(raw, 'defaultSceneId', SCENE_ID_GENERAL),
+      pinnedSceneId: fieldString(raw, 'pinnedSceneId', ''),
+      preferAppSceneOverLyrics: fieldBoolean(raw, 'preferAppSceneOverLyrics', true),
       scenes
     });
   } catch (_e) {
@@ -1142,15 +1128,15 @@ export function parseRecentAppsJson(json: string): TouchBarRecentApp[] {
     for (let i = 0; i < raw.length && out.length < TOUCH_BAR_MAX_RECENT_APPS; i++) {
       const item = raw[i] as Record<string, Object>;
       if (!item || typeof item !== 'object') continue;
-      const appId = typeof item['appId'] === 'string' ? (item['appId'] as string).trim() : '';
+      const appId = fieldString(item, 'appId', '').trim();
       if (!appId) continue;
-      const hostOs = normalizeHostOs(typeof item['hostOs'] === 'string' ? item['hostOs'] as string : 'unknown');
+      const hostOs = normalizeHostOs(fieldString(item, 'hostOs', 'unknown'));
       const key = `${hostOs}|${appId.toLowerCase()}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      const appName = typeof item['appName'] === 'string' ? (item['appName'] as string).trim() : '';
-      const appCategory = typeof item['appCategory'] === 'number' ? clampCategory(item['appCategory'] as number) : 0;
-      const lastSeenAt = typeof item['lastSeenAt'] === 'number' ? Math.max(0, Math.floor(item['lastSeenAt'] as number)) : 0;
+      const appName = fieldString(item, 'appName', '').trim();
+      const appCategory = clampCategory(fieldNumber(item, 'appCategory', 0));
+      const lastSeenAt = Math.max(0, Math.floor(fieldNumber(item, 'lastSeenAt', 0)));
       out.push({
         hostOs,
         appId,

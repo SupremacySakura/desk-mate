@@ -66,6 +66,110 @@ export struct AboutPrivacyPolicyCard {
 }
 
 @Component
+struct AboutBrandCard {
+  @Prop appVersionName: string = '';
+  @Prop appVersionCode: number = 0;
+  @Prop appBundleName: string = '';
+
+  build() {
+    Row({ space: 14 }) {
+      Image($r('app.media.app_icon'))
+        .width(48)
+        .height(48)
+        .borderRadius(12)
+        .objectFit(ImageFit.Cover)
+
+      Column({ space: 3 }) {
+        Text(APP_DISPLAY_NAME)
+          .fontSize(16)
+          .fontWeight(FontWeight.Medium)
+          .letterSpacing(-0.2)
+          .fontColor($r('app.color.dm_ink'))
+        Text(`版本 v${this.appVersionName} (${this.appVersionCode})`)
+          .fontSize(12)
+          .fontColor($r('app.color.dm_ink_secondary'))
+          .fontFeature('"tnum" 1')
+        Text(this.appBundleName)
+          .fontSize(11)
+          .fontColor($r('app.color.dm_ink_muted'))
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+    }
+    .width('100%')
+    .padding(14)
+    .backgroundColor($r('app.color.dm_surface'))
+    .border({ width: 0.8, color: $r('app.color.dm_hairline') })
+    .borderRadius(18)
+  }
+}
+
+@Component
+struct AboutPrivacyPromiseCard {
+  build() {
+    Column({ space: 6 }) {
+      Text('本地隐私承诺')
+        .fontSize(12.5)
+        .fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.dm_positive'))
+      Text(PRIVACY_ONE_LINE_COMMITMENT)
+        .fontSize(13)
+        .lineHeight(19.5)
+        .fontColor($r('app.color.dm_ink'))
+    }
+    .width('100%')
+    .padding(14)
+    .backgroundColor($r('app.color.dm_positive_soft'))
+    .borderRadius(18)
+    .alignItems(HorizontalAlign.Start)
+  }
+}
+
+@Component
+struct AboutInfoRowsCard {
+  @Prop compact: boolean = false;
+  @Prop appVersionName: string = '';
+  @Prop appVersionCode: number = 0;
+
+  build() {
+    Column() {
+      ForEach(
+        buildAboutInfoRows(this.appVersionName, this.appVersionCode),
+        (row: DiagnosticRow, index: number) => {
+          Column() {
+            if (index > 0) {
+              Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8).margin({ left: 14, right: 14 })
+            }
+            Row({ space: 12 }) {
+              Text(row.label)
+                .fontSize(this.compact ? 12 : 12.5)
+                .fontColor($r('app.color.dm_ink_muted'))
+                .width(this.compact ? 74 : 84)
+              Text(row.value)
+                .fontSize(this.compact ? 12 : 12.5)
+                .lineHeight(18)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.dm_ink'))
+                .fontFeature('"tnum" 1')
+                .layoutWeight(1)
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Top)
+            .padding({ top: 10, bottom: 10, left: 14, right: 14 })
+          }.width('100%')
+        },
+        (row: DiagnosticRow) => `${row.label}:${row.value}`
+      )
+    }
+    .width('100%')
+    .backgroundColor($r('app.color.dm_surface'))
+    .border({ width: 0.8, color: $r('app.color.dm_hairline') })
+    .borderRadius(18)
+    .clip(true)
+  }
+}
+
+@Component
 export struct AboutInfoPanel {
   @Prop compact: boolean = false;
   @Prop appVersionName: string = '';
@@ -74,89 +178,18 @@ export struct AboutInfoPanel {
 
   build() {
     Column({ space: 12 }) {
-      Row({ space: 14 }) {
-        Image($r('app.media.app_icon'))
-          .width(48)
-          .height(48)
-          .borderRadius(12)
-          .objectFit(ImageFit.Cover)
-
-        Column({ space: 3 }) {
-          Text(APP_DISPLAY_NAME)
-            .fontSize(16)
-            .fontWeight(FontWeight.Medium)
-            .letterSpacing(-0.2)
-            .fontColor($r('app.color.dm_ink'))
-          Text(`版本 v${this.appVersionName} (${this.appVersionCode})`)
-            .fontSize(12)
-            .fontColor($r('app.color.dm_ink_secondary'))
-            .fontFeature('"tnum" 1')
-          Text(this.appBundleName)
-            .fontSize(11)
-            .fontColor($r('app.color.dm_ink_muted'))
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-      }
-      .width('100%')
-      .padding(14)
-      .backgroundColor($r('app.color.dm_surface'))
-      .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-      .borderRadius(18)
-
-      Column({ space: 6 }) {
-        Text('本地隐私承诺')
-          .fontSize(12.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.dm_positive'))
-        Text(PRIVACY_ONE_LINE_COMMITMENT)
-          .fontSize(13)
-          .lineHeight(19.5)
-          .fontColor($r('app.color.dm_ink'))
-      }
-      .width('100%')
-      .padding(14)
-      .backgroundColor($r('app.color.dm_positive_soft'))
-      .borderRadius(18)
-      .alignItems(HorizontalAlign.Start)
-
-      Column() {
-        ForEach(
-          buildAboutInfoRows(this.appVersionName, this.appVersionCode),
-          (row: DiagnosticRow, index: number) => {
-            Column() {
-              if (index > 0) {
-                Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8).margin({ left: 14, right: 14 })
-              }
-              Row({ space: 12 }) {
-                Text(row.label)
-                  .fontSize(this.compact ? 12 : 12.5)
-                  .fontColor($r('app.color.dm_ink_muted'))
-                  .width(this.compact ? 74 : 84)
-                Text(row.value)
-                  .fontSize(this.compact ? 12 : 12.5)
-                  .lineHeight(18)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor($r('app.color.dm_ink'))
-                  .fontFeature('"tnum" 1')
-                  .layoutWeight(1)
-              }
-              .width('100%')
-              .alignItems(VerticalAlign.Top)
-              .padding({ top: 10, bottom: 10, left: 14, right: 14 })
-            }.width('100%')
-          },
-          (row: DiagnosticRow) => `${row.label}:${row.value}`
-        )
-      }
-      .width('100%')
-      .backgroundColor($r('app.color.dm_surface'))
-      .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-      .borderRadius(18)
-      .clip(true)
-
+      AboutBrandCard({
+        appVersionName: this.appVersionName,
+        appVersionCode: this.appVersionCode,
+        appBundleName: this.appBundleName
+      })
+      AboutPrivacyPromiseCard()
+      AboutInfoRowsCard({
+        compact: this.compact,
+        appVersionName: this.appVersionName,
+        appVersionCode: this.appVersionCode
+      })
       DesktopDownloadCard({ compact: this.compact })
-
       AboutPrivacyPolicyCard()
     }
     .width('100%')
@@ -190,93 +223,23 @@ export struct AboutContentView {
     } else {
       Row({ space: 24 }) {
         Column({ space: 12 }) {
-          Row({ space: 14 }) {
-            Image($r('app.media.app_icon'))
-              .width(48)
-              .height(48)
-              .borderRadius(12)
-              .objectFit(ImageFit.Cover)
-
-            Column({ space: 3 }) {
-              Text(APP_DISPLAY_NAME)
-                .fontSize(16)
-                .fontWeight(FontWeight.Medium)
-                .letterSpacing(-0.2)
-                .fontColor($r('app.color.dm_ink'))
-              Text(`版本 v${this.appVersionName} (${this.appVersionCode})`)
-                .fontSize(12)
-                .fontColor($r('app.color.dm_ink_secondary'))
-                .fontFeature('"tnum" 1')
-              Text(this.appBundleName)
-                .fontSize(11)
-                .fontColor($r('app.color.dm_ink_muted'))
-            }
-            .alignItems(HorizontalAlign.Start)
-            .layoutWeight(1)
-          }
-          .width('100%')
-          .padding(14)
-          .backgroundColor($r('app.color.dm_surface'))
-          .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-          .borderRadius(18)
-
-          Column() {
-            ForEach(
-              buildAboutInfoRows(this.appVersionName, this.appVersionCode),
-              (row: DiagnosticRow, index: number) => {
-                Column() {
-                  if (index > 0) {
-                    Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8).margin({ left: 14, right: 14 })
-                  }
-                  Row({ space: 12 }) {
-                    Text(row.label)
-                      .fontSize(12.5)
-                      .fontColor($r('app.color.dm_ink_muted'))
-                      .width(84)
-                    Text(row.value)
-                      .fontSize(12.5)
-                      .lineHeight(18)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor($r('app.color.dm_ink'))
-                      .fontFeature('"tnum" 1')
-                      .layoutWeight(1)
-                  }
-                  .width('100%')
-                  .alignItems(VerticalAlign.Top)
-                  .padding({ top: 10, bottom: 10, left: 14, right: 14 })
-                }.width('100%')
-              },
-              (row: DiagnosticRow) => `${row.label}:${row.value}`
-            )
-          }
-          .width('100%')
-          .backgroundColor($r('app.color.dm_surface'))
-          .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-          .borderRadius(18)
-          .clip(true)
+          AboutBrandCard({
+            appVersionName: this.appVersionName,
+            appVersionCode: this.appVersionCode,
+            appBundleName: this.appBundleName
+          })
+          AboutInfoRowsCard({
+            compact: false,
+            appVersionName: this.appVersionName,
+            appVersionCode: this.appVersionCode
+          })
         }
         .width('36%')
         .alignItems(HorizontalAlign.Start)
 
         Column({ space: 12 }) {
-          Column({ space: 6 }) {
-            Text('本地隐私承诺')
-              .fontSize(12.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.dm_positive'))
-            Text(PRIVACY_ONE_LINE_COMMITMENT)
-              .fontSize(13)
-              .lineHeight(19.5)
-              .fontColor($r('app.color.dm_ink'))
-          }
-          .width('100%')
-          .padding(14)
-          .backgroundColor($r('app.color.dm_positive_soft'))
-          .borderRadius(18)
-          .alignItems(HorizontalAlign.Start)
-
+          AboutPrivacyPromiseCard()
           DesktopDownloadCard({ compact: false })
-
           AboutPrivacyPolicyCard()
         }
         .width('64%')

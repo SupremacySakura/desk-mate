@@ -4,7 +4,7 @@ use deskmate_app::{
     DisplayScalePreset, OnboardingMode, TopologyState, ViewportTransform,
 };
 use deskmate_ui_kit::{
-    flat_action_button, glyph, mono_font_family, plus_icon, primary_button, scope_icon,
+    flat_action_button, glyph, plus_icon, primary_button, scope_icon,
     secondary_button, Palette, Radii,
 };
 use gpui::{
@@ -14,6 +14,13 @@ use gpui::{
 };
 use std::cell::RefCell;
 use std::rc::Rc;
+use crate::row_kit::{
+    flex_row,
+    mono_plain_style,
+    mono_txt_style,
+    txt_plain_style,
+    txt_style,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct DragSession {
@@ -658,11 +665,7 @@ pub fn render_topology_stage(
                                                 .child(item.name.clone()),
                                         )
                                         .child(
-                                            div()
-                                                .font_family(mono_font_family())
-                                                .text_size(px(9.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgba(0x5F606AFF))
+                                            mono_txt_style(9.5, FontWeight::MEDIUM, rgba(0x5F606AFF))
                                                 .whitespace_nowrap()
                                                 .child(sub_label),
                                         ),
@@ -721,12 +724,9 @@ pub fn render_topology_stage(
                                         .gap(px(6.0))
                                         .child(glyph("video", px(12.0), palette.accent_deep))
                                         .child(
-                                            div()
+                                            txt_style(11.0, FontWeight::MEDIUM, palette.text)
                                                 .min_w_0()
                                                 .truncate()
-                                                .text_size(px(11.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(palette.text)
                                                 .child(format!(
                                                     "{} · 镜像自 {}",
                                                     mb.device_name, mb.source_name
@@ -748,12 +748,9 @@ pub fn render_topology_stage(
                                         .gap(px(6.0))
                                         .child(glyph("keyboard", px(12.0), palette.accent_deep))
                                         .child(
-                                            div()
+                                            txt_style(11.0, FontWeight::MEDIUM, palette.text)
                                                 .min_w_0()
                                                 .truncate()
-                                                .text_size(px(11.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(palette.text)
                                                 .child(format!("{} · {}", cb.device_name, cb.label)),
                                         )
                                 })),
@@ -783,12 +780,7 @@ pub fn render_topology_stage(
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(glyph("info", px(13.0), palette.accent_deep))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text)
+                                txt_style(12.0, FontWeight::MEDIUM, palette.text).flex_1().min_w_0()
                                     .child(hint_text),
                             )
                             .child(
@@ -818,10 +810,7 @@ pub fn render_topology_stage(
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(glyph("link", px(12.5), palette.text2))
                             .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text2)
+                                txt_style(12.0, FontWeight::MEDIUM, palette.text2)
                                     .child("当前无在线设备"),
                             )
                             .child(
@@ -883,16 +872,11 @@ pub fn render_topology_stage(
                                             .items_center()
                                             .gap(px(4.0))
                                             .child(
-                                                div()
-                                                    .text_size(px(16.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(palette.text)
+                                                txt_style(16.0, FontWeight::SEMIBOLD, palette.text)
                                                     .child("连接你的第一台设备"),
                                             )
                                             .child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .text_color(palette.text2)
+                                                txt_plain_style(12.0, palette.text2)
                                                     .text_center()
                                                     .child("插入数据线即可开始，也可以通过无线配对或先下载移动端客户端。"),
                                             ),
@@ -1048,6 +1032,52 @@ pub fn render_topology_stage(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn quick_pill_track<T: Clone + 'static>(
+    p: &Palette,
+    id_prefix: &'static str,
+    items: impl IntoIterator<Item = (String, SharedString, T, bool)>,
+    active_fg: gpui::Hsla,
+    on_select: impl Fn(T, &mut Window, &mut App) + 'static,
+) -> gpui::Div {
+    let on_select = Rc::new(on_select);
+    flex_row(2.0)
+        .p(px(2.0))
+        .rounded(Radii::PILL)
+        .bg(p.well)
+        .children(
+            items
+                .into_iter()
+                .map(|(id_suffix, label, value, active)| {
+                    let cb = Rc::clone(&on_select);
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}{id_suffix}")))
+                        .px(px(7.0))
+                        .py(px(2.5))
+                        .rounded(Radii::PILL)
+                        .bg(if active {
+                            p.card
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .text_size(px(10.5))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if active { active_fg } else { p.text2 })
+                        .cursor_pointer()
+                        .whitespace_nowrap()
+                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                            cx.stop_propagation();
+                            cb(value.clone(), w, cx);
+                        })
+                        .child(label)
+                }),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_bottom_bar(
     p: &Palette,
     state: &AppState,
@@ -1106,22 +1136,16 @@ fn render_bottom_bar(
             .gap(px(8.0))
             .child(div().size(px(6.5)).flex_shrink_0().rounded(Radii::PILL).bg(dot_color))
             .child(
-                div()
+                txt_style(12.0, FontWeight::SEMIBOLD, p.text)
                     .min_w_0()
                     .truncate()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text)
                     .child(sel_name),
             )
-            .child(div().flex_shrink_0().text_size(px(11.0)).text_color(p.text3).child("·"))
+            .child(txt_plain_style(11.0, p.text3).flex_shrink_0().child("·"))
             .child(
-                div()
+                mono_plain_style(11.0, if is_swap { p.accent_deep } else { p.text2 })
                     .min_w_0()
                     .truncate()
-                    .font_family(mono_font_family())
-                    .text_size(px(11.0))
-                    .text_color(if is_swap { p.accent_deep } else { p.text2 })
                     .child(sel_detail),
             )
             .into_any_element();
@@ -1175,12 +1199,9 @@ fn render_bottom_bar(
                 .overflow_hidden()
                 .child(div().size(px(7.0)).flex_shrink_0().rounded(Radii::PILL).bg(p.success))
                 .child(
-                    div()
+                    txt_style(12.5, FontWeight::SEMIBOLD, p.text)
                         .min_w_0()
                         .truncate()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text)
                         .child(dev.name.clone()),
                 )
                 .child(
@@ -1221,140 +1242,71 @@ fn render_bottom_bar(
                 .when(!plan.collapsed_secondary && available_transports.len() > 1, |row| {
                     let lid_opt = active_link_id;
                     let sw_cb = Rc::clone(&on_switch_transport);
-                    row.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .p(px(2.0))
-                            .rounded(Radii::PILL)
-                            .bg(p.well)
-                            .children(available_transports.iter().map(|opt| {
-                                let active = opt.active;
-                                let kind = opt.kind.clone();
-                                let label = opt.label.clone();
-                                let cb = Rc::clone(&sw_cb);
-                                div()
-                                    .id(SharedString::from(format!("topo-tr-{kind}")))
-                                    .px(px(7.0))
-                                    .py(px(2.5))
-                                    .rounded(Radii::PILL)
-                                    .bg(if active {
-                                        p.card
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .text_size(px(10.5))
-                                    .font_weight(if active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if active { p.accent_deep } else { p.text2 })
-                                    .cursor_pointer()
-                                    .whitespace_nowrap()
-                                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                        cx.stop_propagation();
-                                        if let Some(lid) = lid_opt {
-                                            cb(lid, kind.clone(), w, cx);
-                                        }
-                                    })
-                                    .child(label)
-                            })),
-                    )
+                    let items: Vec<_> = available_transports
+                        .iter()
+                        .map(|opt| {
+                            (
+                                opt.kind.clone(),
+                                opt.label.clone().into(),
+                                opt.kind.clone(),
+                                opt.active,
+                            )
+                        })
+                        .collect();
+                    row.child(quick_pill_track(
+                        p,
+                        "topo-tr-",
+                        items,
+                        p.accent_deep,
+                        move |kind: String, w, cx| {
+                            if let Some(lid) = lid_opt {
+                                sw_cb(lid, kind, w, cx);
+                            }
+                        },
+                    ))
                 })
                 // T35: Per-device scheduling priority quick switcher
                 .when(plan.show_priority, |row| {
                     let prio_cb = Rc::clone(&on_set_priority);
-                    row.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .p(px(2.0))
-                            .rounded(Radii::PILL)
-                            .bg(p.well)
-                            .children(
-                                [
-                                    (DevicePriorityTier::Auto, "自动"),
-                                    (DevicePriorityTier::Prioritized, "优先"),
-                                    (DevicePriorityTier::Background, "后台"),
-                                ]
-                                .into_iter()
-                                .map(|(tier, label)| {
-                                    let active = tier == current_priority;
-                                    let cb = Rc::clone(&prio_cb);
-                                    let wire = AppState::priority_tier_wire_id(tier);
-                                    div()
-                                        .id(SharedString::from(format!("qb-prio-{wire}")))
-                                        .px(px(7.0))
-                                        .py(px(2.5))
-                                        .rounded(Radii::PILL)
-                                        .bg(if active {
-                                            p.card
-                                        } else {
-                                            gpui::transparent_black()
-                                        })
-                                        .text_size(px(10.5))
-                                        .font_weight(if active {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(if active { p.accent_deep } else { p.text2 })
-                                        .cursor_pointer()
-                                        .whitespace_nowrap()
-                                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                            cx.stop_propagation();
-                                            cb(tier, w, cx);
-                                        })
-                                        .child(label)
-                                }),
-                            ),
-                    )
+                    let items: Vec<_> = DevicePriorityTier::ALL
+                        .into_iter()
+                        .map(|tier| {
+                            (
+                                AppState::priority_tier_wire_id(tier).to_string(),
+                                tier.short_label().into(),
+                                tier,
+                                tier == current_priority,
+                            )
+                        })
+                        .collect();
+                    row.child(quick_pill_track(
+                        p,
+                        "qb-prio-",
+                        items,
+                        p.accent_deep,
+                        move |tier, w, cx| prio_cb(tier, w, cx),
+                    ))
                 })
                 // Extended (1): Scale presets
                 .when(plan.show_scale, |row| {
-                    row.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .p(px(2.0))
-                            .rounded(Radii::PILL)
-                            .bg(p.well)
-                            .children(DisplayScalePreset::ALL.into_iter().map(|preset| {
-                                let active = preset == current_scale_preset;
-                                let cb = Rc::clone(&on_select_scale);
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "topo-scale-{}",
-                                        preset.short_label()
-                                    )))
-                                    .px(px(7.0))
-                                    .py(px(2.5))
-                                    .rounded(Radii::PILL)
-                                    .bg(if active {
-                                        p.card
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .text_size(px(10.5))
-                                    .font_weight(if active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if active { p.text } else { p.text2 })
-                                    .cursor_pointer()
-                                    .whitespace_nowrap()
-                                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                        cx.stop_propagation();
-                                        cb(preset, w, cx);
-                                    })
-                                    .child(preset.short_label())
-                            })),
-                    )
+                    let items: Vec<_> = DisplayScalePreset::ALL
+                        .into_iter()
+                        .map(|preset| {
+                            (
+                                preset.short_label().to_string(),
+                                preset.short_label().into(),
+                                preset,
+                                preset == current_scale_preset,
+                            )
+                        })
+                        .collect();
+                    row.child(quick_pill_track(
+                        p,
+                        "topo-scale-",
+                        items,
+                        p.text,
+                        move |preset, w, cx| on_select_scale(preset, w, cx),
+                    ))
                 })
                 // Extended (1): Arrangement position quick cycle
                 .when(plan.show_position, |row| {
@@ -1526,7 +1478,7 @@ fn _keep_quad_used() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deskmate_app::{ClientPlatform, DeviceLifecycle, DeviceTransport};
+    use deskmate_app::{ClientPlatform, DeviceLifecycle};
 
     fn test_device(id: &str, mode: i32, aoa_hid_verified: bool) -> DeviceCard {
         DeviceCard {
@@ -1536,37 +1488,22 @@ mod tests {
             mirror_source_display_id: (mode == 3).then_some(1),
             name: id.to_string(),
             platform: ClientPlatform::Android,
-            transport: DeviceTransport::UsbAoa,
-            transport_kind: "usb_aoa".to_string(),
-            available_transports: vec![],
             video_enabled: is_video_work_mode(mode),
-            input_enabled: true,
             lifecycle: DeviceLifecycle::Online,
-            resolution: String::new(),
             work_mode: mode,
-            scale_preset: DisplayScalePreset::Default,
             hi_dpi_capable: mode == 1,
             signal_bars: 3,
             latency_ms: 1.5,
             fps: if is_video_work_mode(mode) { 60.0 } else { 0.0 },
-            audio_enabled: false,
-            mic_enabled: false,
-            mic_muted: false,
-            allowed: true,
-            manual_connect_only: false,
             preferred_position: Some(DisplayPosition::Right),
             last_seen_label: "在线".to_string(),
             session_gen: 1,
             surface_gen: 1,
             video_stream_id: 1,
-            in_flight_attempt_id: None,
-            in_flight_status: None,
-            pending_work_mode: None,
             last_confirmed_work_mode: mode,
             ready: true,
-            peer_protocol_caps: 0,
-            peer_is_legacy: false,
             aoa_hid_verified,
+            ..Default::default()
         }
     }
 

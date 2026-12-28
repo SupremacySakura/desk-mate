@@ -4,7 +4,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -473,21 +472,40 @@ final class TabletExpressKeys {
         }
         final ResolvedTapCombo resolved = resolveEffectiveTap(slot, isMac);
         final String keyText = keyShortLabel(resolved.hidUsage, isMac, false);
-        if (isMac) {
-            final StringBuilder prefix = new StringBuilder();
-            if ((resolved.modMask & HID_MOD_CTRL) != 0) prefix.append("⌃");
-            if ((resolved.modMask & HID_MOD_ALT) != 0) prefix.append("⌥");
-            if ((resolved.modMask & HID_MOD_SHIFT) != 0) prefix.append("⇧");
-            if ((resolved.modMask & HID_MOD_META) != 0) prefix.append("⌘");
-            return prefix.append(keyText).toString();
+        return formatShortcutCombo(resolved.modMask, keyText, isMac);
+    }
+
+    static String formatShortcutCombo(int modMask, String keyText, boolean macSymbols) {
+        if (macSymbols) {
+            final StringBuilder sb = new StringBuilder();
+            if ((modMask & HID_MOD_CTRL) != 0) sb.append("⌃");
+            if ((modMask & HID_MOD_ALT) != 0) sb.append("⌥");
+            if ((modMask & HID_MOD_SHIFT) != 0) sb.append("⇧");
+            if ((modMask & HID_MOD_META) != 0) sb.append("⌘");
+            return sb.append(keyText).toString();
         }
-        final List<String> parts = new ArrayList<>();
-        if ((resolved.modMask & HID_MOD_CTRL) != 0) parts.add("Ctrl");
-        if ((resolved.modMask & HID_MOD_ALT) != 0) parts.add("Alt");
-        if ((resolved.modMask & HID_MOD_SHIFT) != 0) parts.add("Shift");
-        if ((resolved.modMask & HID_MOD_META) != 0) parts.add("Win");
-        parts.add(keyText);
-        return String.join("+", parts);
+        final StringBuilder sb = new StringBuilder();
+        if ((modMask & HID_MOD_CTRL) != 0) sb.append("Ctrl+");
+        if ((modMask & HID_MOD_ALT) != 0) sb.append("Alt+");
+        if ((modMask & HID_MOD_SHIFT) != 0) sb.append("Shift+");
+        if ((modMask & HID_MOD_META) != 0) sb.append("Win+");
+        return sb.append(keyText).toString();
+    }
+
+    private static final int[] MOD_BITS_ORDER = { HID_MOD_CTRL, HID_MOD_ALT, HID_MOD_SHIFT, HID_MOD_META };
+    private static final int[] MOD_USAGES_ORDER = { HID_KEY_LCTRL, HID_KEY_LALT, HID_KEY_LSHIFT, HID_KEY_LMETA };
+
+    static int collectMissingModifiers(int modMask, int heldModMask, int excludeBit,
+                                       int[] outUsages, int[] outBits) {
+        int count = 0;
+        for (int i = 0; i < MOD_BITS_ORDER.length; i++) {
+            final int bit = MOD_BITS_ORDER[i];
+            if ((modMask & bit) != 0 && (heldModMask & bit) == 0 && bit != excludeBit) {
+                outUsages[count] = MOD_USAGES_ORDER[i];
+                outBits[count++] = bit;
+            }
+        }
+        return count;
     }
 
     static String formatSidebarSubLabel(KeySlot slot, boolean isMac,
@@ -791,57 +809,31 @@ final class TabletExpressKeys {
 
     // ---- Pure Java JSON serialization (zero org.json dependency) ----
 
-    private static void appendJsonString(StringBuilder sb, String value) {
-        sb.append('"');
-        if (value != null) {
-            for (int i = 0; i < value.length(); ++i) {
-                final char ch = value.charAt(i);
-                switch (ch) {
-                    case '"': sb.append("\\\""); break;
-                    case '\\': sb.append("\\\\"); break;
-                    case '\b': sb.append("\\b"); break;
-                    case '\f': sb.append("\\f"); break;
-                    case '\n': sb.append("\\n"); break;
-                    case '\r': sb.append("\\r"); break;
-                    case '\t': sb.append("\\t"); break;
-                    default:
-                        if (ch < 0x20) {
-                            sb.append(String.format("\\u%04x", (int) ch));
-                        } else {
-                            sb.append(ch);
-                        }
-                        break;
-                }
-            }
-        }
-        sb.append('"');
-    }
-
     static String serializeConfig(Config config) {
         final Config safe = config != null ? config : createDefaultConfig();
         final StringBuilder sb = new StringBuilder(1024);
         sb.append("{\"schemaVersion\":").append(safe.schemaVersion);
         sb.append(",\"activeProfileId\":");
-        appendJsonString(sb, safe.activeProfileId);
+        BridgeJson.appendJsonString(sb, safe.activeProfileId);
         sb.append(",\"profiles\":[");
         for (int i = 0; i < safe.profiles.size(); ++i) {
             if (i > 0) sb.append(',');
             final Profile p = safe.profiles.get(i);
             sb.append("{\"id\":");
-            appendJsonString(sb, p.id);
+            BridgeJson.appendJsonString(sb, p.id);
             sb.append(",\"name\":");
-            appendJsonString(sb, p.name);
+            BridgeJson.appendJsonString(sb, p.name);
             sb.append(",\"isBuiltIn\":").append(p.isBuiltIn ? "true" : "false");
             sb.append(",\"keys\":[");
             for (int k = 0; k < p.keys.size(); ++k) {
                 if (k > 0) sb.append(',');
                 final KeySlot s = p.keys.get(k);
                 sb.append("{\"id\":");
-                appendJsonString(sb, s.id);
+                BridgeJson.appendJsonString(sb, s.id);
                 sb.append(",\"label\":");
-                appendJsonString(sb, s.label);
+                BridgeJson.appendJsonString(sb, s.label);
                 sb.append(",\"actionType\":");
-                appendJsonString(sb, s.actionType);
+                BridgeJson.appendJsonString(sb, s.actionType);
                 sb.append(",\"usePrimaryMod\":").append(s.usePrimaryMod ? "true" : "false");
                 sb.append(",\"modMask\":").append(s.modMask);
                 sb.append(",\"hidUsage\":").append(s.hidUsage);
@@ -862,213 +854,6 @@ final class TabletExpressKeys {
     }
 
     // ---- Pure Java JSON parser & strict repair ----
-
-    private static final class JsonParser {
-        private final String src;
-        private final int len;
-        private int pos;
-        private int depth;
-
-        JsonParser(String src) {
-            if (src.length() > MAX_JSON_LENGTH) {
-                throw new IllegalArgumentException("json exceeds max length");
-            }
-            this.src = src;
-            this.len = src.length();
-        }
-
-        Object parse() {
-            skipWs();
-            final Object val = readValue();
-            skipWs();
-            if (pos != len) {
-                throw new IllegalArgumentException("trailing json tokens");
-            }
-            return val;
-        }
-
-        private void skipWs() {
-            while (pos < len) {
-                final char c = src.charAt(pos);
-                if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-                    ++pos;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        private Object readValue() {
-            skipWs();
-            if (pos >= len) {
-                throw new IllegalArgumentException("unexpected eof");
-            }
-            final char c = src.charAt(pos);
-            if (c == '{') return readObject();
-            if (c == '[') return readArray();
-            if (c == '"') return readString();
-            if (c == 't' && src.startsWith("true", pos)) {
-                pos += 4;
-                return Boolean.TRUE;
-            }
-            if (c == 'f' && src.startsWith("false", pos)) {
-                pos += 5;
-                return Boolean.FALSE;
-            }
-            if (c == 'n' && src.startsWith("null", pos)) {
-                pos += 4;
-                return null;
-            }
-            if (c == '-' || (c >= '0' && c <= '9')) {
-                return readNumber();
-            }
-            throw new IllegalArgumentException("unexpected char at " + pos);
-        }
-
-        private Map<String, Object> readObject() {
-            if (++depth > MAX_JSON_DEPTH) {
-                throw new IllegalArgumentException("json nesting too deep");
-            }
-            try {
-                ++pos; // '{'
-                skipWs();
-                final Map<String, Object> map = new LinkedHashMap<>();
-                if (pos < len && src.charAt(pos) == '}') {
-                    ++pos;
-                    return map;
-                }
-                while (pos < len) {
-                    skipWs();
-                    if (pos >= len || src.charAt(pos) != '"') {
-                        throw new IllegalArgumentException("expected object key");
-                    }
-                    final String key = readString();
-                    skipWs();
-                    if (pos >= len || src.charAt(pos) != ':') {
-                        throw new IllegalArgumentException("expected ':'");
-                    }
-                    ++pos;
-                    map.put(key, readValue());
-                    skipWs();
-                    if (pos >= len) {
-                        throw new IllegalArgumentException("unterminated object");
-                    }
-                    final char sep = src.charAt(pos++);
-                    if (sep == '}') {
-                        return map;
-                    }
-                    if (sep != ',') {
-                        throw new IllegalArgumentException("expected ',' or '}'");
-                    }
-                }
-                throw new IllegalArgumentException("unterminated object");
-            } finally {
-                --depth;
-            }
-        }
-
-        private List<Object> readArray() {
-            if (++depth > MAX_JSON_DEPTH) {
-                throw new IllegalArgumentException("json nesting too deep");
-            }
-            try {
-                ++pos; // '['
-                skipWs();
-                final List<Object> list = new ArrayList<>();
-                if (pos < len && src.charAt(pos) == ']') {
-                    ++pos;
-                    return list;
-                }
-                while (pos < len) {
-                    list.add(readValue());
-                    skipWs();
-                    if (pos >= len) {
-                        throw new IllegalArgumentException("unterminated array");
-                    }
-                    final char sep = src.charAt(pos++);
-                    if (sep == ']') {
-                        return list;
-                    }
-                    if (sep != ',') {
-                        throw new IllegalArgumentException("expected ',' or ']'");
-                    }
-                }
-                throw new IllegalArgumentException("unterminated array");
-            } finally {
-                --depth;
-            }
-        }
-
-        private String readString() {
-            ++pos; // '"'
-            final StringBuilder sb = new StringBuilder();
-            while (pos < len) {
-                final char c = src.charAt(pos++);
-                if (c == '"') {
-                    return sb.toString();
-                }
-                if (c == '\\') {
-                    if (pos >= len) {
-                        throw new IllegalArgumentException("unterminated escape");
-                    }
-                    final char esc = src.charAt(pos++);
-                    switch (esc) {
-                        case '"': sb.append('"'); break;
-                        case '\\': sb.append('\\'); break;
-                        case '/': sb.append('/'); break;
-                        case 'b': sb.append('\b'); break;
-                        case 'f': sb.append('\f'); break;
-                        case 'n': sb.append('\n'); break;
-                        case 'r': sb.append('\r'); break;
-                        case 't': sb.append('\t'); break;
-                        case 'u': {
-                            if (pos + 4 > len) {
-                                throw new IllegalArgumentException("bad unicode escape");
-                            }
-                            int codeUnit = 0;
-                            for (int j = 0; j < 4; ++j) {
-                                final char h = src.charAt(pos + j);
-                                final int digit;
-                                if (h >= '0' && h <= '9') {
-                                    digit = h - '0';
-                                } else if (h >= 'a' && h <= 'f') {
-                                    digit = 10 + (h - 'a');
-                                } else if (h >= 'A' && h <= 'F') {
-                                    digit = 10 + (h - 'A');
-                                } else {
-                                    throw new IllegalArgumentException("bad unicode escape");
-                                }
-                                codeUnit = (codeUnit << 4) | digit;
-                            }
-                            sb.append((char) codeUnit);
-                            pos += 4;
-                            break;
-                        }
-                        default:
-                            throw new IllegalArgumentException("invalid escape: " + esc);
-                    }
-                } else if (c < 0x20) {
-                    throw new IllegalArgumentException("unescaped control char");
-                } else {
-                    sb.append(c);
-                }
-            }
-            throw new IllegalArgumentException("unterminated string");
-        }
-
-        private Number readNumber() {
-            final int start = pos;
-            while (pos < len) {
-                final char c = src.charAt(pos);
-                if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E') {
-                    ++pos;
-                } else {
-                    break;
-                }
-            }
-            return Double.valueOf(src.substring(start, pos));
-        }
-    }
 
     private static String asString(Object o) {
         return (o instanceof String) ? (String) o : null;
@@ -1184,7 +969,7 @@ final class TabletExpressKeys {
             return createDefaultConfig();
         }
         try {
-            final Map<String, Object> root = asObject(new JsonParser(raw).parse());
+            final Map<String, Object> root = asObject(BridgeJson.tablet(raw, MAX_JSON_LENGTH, MAX_JSON_DEPTH).parse());
             if (root == null) {
                 return createDefaultConfig();
             }

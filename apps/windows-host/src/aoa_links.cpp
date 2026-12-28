@@ -869,7 +869,7 @@ void SessionLink::set_accept_device_resolution(bool enabled) {
   accept_device_resolution_.store(enabled, std::memory_order_release);
 }
 
-void SessionLink::restart_session() {
+void SessionLink::clear_stream_queues_for_reset() {
   {
     std::lock_guard lock(touch_bar_mutex_);
     touch_bar_queue_.clear();
@@ -884,6 +884,10 @@ void SessionLink::restart_session() {
     video_queue_.clear();
     queued_video_frames_.store(0, std::memory_order_release);
   }
+}
+
+void SessionLink::restart_session() {
+  clear_stream_queues_for_reset();
   scheduler_congested_.store(false, std::memory_order_release);
   pending_video_bytes_.store(0, std::memory_order_release);
   auto local_transport = snapshot_transport();
@@ -896,20 +900,7 @@ void SessionLink::restart_session() {
 }
 
 void SessionLink::request_disconnect() {
-  {
-    std::lock_guard lock(touch_bar_mutex_);
-    touch_bar_queue_.clear();
-  }
-  {
-    std::lock_guard lock(audio_mutex_);
-    audio_queue_.clear();
-    queued_audio_frames_.store(0, std::memory_order_release);
-  }
-  {
-    std::lock_guard lock(video_mutex_);
-    video_queue_.clear();
-    queued_video_frames_.store(0, std::memory_order_release);
-  }
+  clear_stream_queues_for_reset();
   scheduler_congested_.store(false, std::memory_order_release);
   pending_video_bytes_.store(0, std::memory_order_release);
   std::lock_guard lock(session_mutex_);
@@ -932,20 +923,7 @@ void SessionLink::transport_drain_rx() {
 }
 
 void SessionLink::enter_standby() {
-  {
-    std::lock_guard lock(touch_bar_mutex_);
-    touch_bar_queue_.clear();
-  }
-  {
-    std::lock_guard lock(audio_mutex_);
-    audio_queue_.clear();
-    queued_audio_frames_.store(0, std::memory_order_release);
-  }
-  {
-    std::lock_guard lock(video_mutex_);
-    video_queue_.clear();
-    queued_video_frames_.store(0, std::memory_order_release);
-  }
+  clear_stream_queues_for_reset();
   capture_intent_.store(false, std::memory_order_release);
   input_intent_.store(false, std::memory_order_release);
   scheduler_congested_.store(false, std::memory_order_release);
@@ -955,20 +933,7 @@ void SessionLink::enter_standby() {
 }
 
 void SessionLink::resume_from_standby() {
-  {
-    std::lock_guard lock(touch_bar_mutex_);
-    touch_bar_queue_.clear();
-  }
-  {
-    std::lock_guard lock(audio_mutex_);
-    audio_queue_.clear();
-    queued_audio_frames_.store(0, std::memory_order_release);
-  }
-  {
-    std::lock_guard lock(video_mutex_);
-    video_queue_.clear();
-    queued_video_frames_.store(0, std::memory_order_release);
-  }
+  clear_stream_queues_for_reset();
   scheduler_congested_.store(false, std::memory_order_release);
   pending_video_bytes_.store(0, std::memory_order_release);
   auto local_transport = snapshot_transport();
@@ -1448,20 +1413,7 @@ void SessionLink::pump() {
 }
 
 void SessionLink::stop() {
-  {
-    std::lock_guard lock(touch_bar_mutex_);
-    touch_bar_queue_.clear();
-  }
-  {
-    std::lock_guard lock(audio_mutex_);
-    audio_queue_.clear();
-    queued_audio_frames_.store(0, std::memory_order_release);
-  }
-  {
-    std::lock_guard lock(video_mutex_);
-    video_queue_.clear();
-    queued_video_frames_.store(0, std::memory_order_release);
-  }
+  clear_stream_queues_for_reset();
   scheduler_congested_.store(false, std::memory_order_release);
   pending_video_bytes_.store(0, std::memory_order_release);
   std::lock_guard lock(session_mutex_);

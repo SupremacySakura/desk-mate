@@ -155,7 +155,7 @@ fn default_idle_fps_mode() -> String {
     "auto".to_string()
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PairedDeviceV2 {
     pub id: String,
     pub default_name: String,

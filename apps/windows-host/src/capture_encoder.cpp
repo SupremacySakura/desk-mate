@@ -5062,36 +5062,8 @@ float4 main_ps(VSOut i) : SV_Target {
       return false;
     }
     ComPtr<ID3D11ShaderResourceView> src_srv;
-    if (FAILED(device_->CreateShaderResourceView(source, nullptr, &src_srv)) ||
-        src_srv == nullptr) {
-      bool need_alloc =
-          (preprocess_src_tex_ == nullptr || preprocess_src_srv_ == nullptr);
-      if (!need_alloc) {
-        D3D11_TEXTURE2D_DESC cached_desc{};
-        preprocess_src_tex_->GetDesc(&cached_desc);
-        need_alloc = (cached_desc.Width != src_desc.Width ||
-                      cached_desc.Height != src_desc.Height ||
-                      cached_desc.Format != src_desc.Format);
-      }
-      if (need_alloc) {
-        preprocess_src_tex_.Reset();
-        preprocess_src_srv_.Reset();
-        D3D11_TEXTURE2D_DESC copy_desc = src_desc;
-        copy_desc.Usage = D3D11_USAGE_DEFAULT;
-        copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        copy_desc.CPUAccessFlags = 0;
-        copy_desc.MiscFlags = 0;
-        if (FAILED(device_->CreateTexture2D(&copy_desc, nullptr,
-                                            &preprocess_src_tex_)) ||
-            FAILED(device_->CreateShaderResourceView(
-                preprocess_src_tex_.Get(), nullptr, &preprocess_src_srv_))) {
-          preprocess_src_tex_.Reset();
-          preprocess_src_srv_.Reset();
-          return false;
-        }
-      }
-      device_context_->CopyResource(preprocess_src_tex_.Get(), source);
-      src_srv = preprocess_src_srv_;
+    if (!resolve_preprocess_src_srv(source, src_desc, src_srv)) {
+      return false;
     }
 
     UINT rot_mode = 0U;
@@ -5177,6 +5149,44 @@ float4 main_ps(VSOut i) : SV_Target {
     ID3D11ShaderResourceView* null_srv = nullptr;
     device_context_->OMSetRenderTargets(1, &null_rtv, nullptr);
     device_context_->PSSetShaderResources(0, 1, &null_srv);
+    return true;
+  }
+
+  bool resolve_preprocess_src_srv(
+      ID3D11Texture2D* source, const D3D11_TEXTURE2D_DESC& src_desc,
+      ComPtr<ID3D11ShaderResourceView>& src_srv) {
+    src_srv.Reset();
+    if (FAILED(device_->CreateShaderResourceView(source, nullptr, &src_srv)) ||
+        src_srv == nullptr) {
+      bool need_alloc =
+          (preprocess_src_tex_ == nullptr || preprocess_src_srv_ == nullptr);
+      if (!need_alloc) {
+        D3D11_TEXTURE2D_DESC cached_desc{};
+        preprocess_src_tex_->GetDesc(&cached_desc);
+        need_alloc = (cached_desc.Width != src_desc.Width ||
+                      cached_desc.Height != src_desc.Height ||
+                      cached_desc.Format != src_desc.Format);
+      }
+      if (need_alloc) {
+        preprocess_src_tex_.Reset();
+        preprocess_src_srv_.Reset();
+        D3D11_TEXTURE2D_DESC copy_desc = src_desc;
+        copy_desc.Usage = D3D11_USAGE_DEFAULT;
+        copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        copy_desc.CPUAccessFlags = 0;
+        copy_desc.MiscFlags = 0;
+        if (FAILED(device_->CreateTexture2D(&copy_desc, nullptr,
+                                            &preprocess_src_tex_)) ||
+            FAILED(device_->CreateShaderResourceView(
+                preprocess_src_tex_.Get(), nullptr, &preprocess_src_srv_))) {
+          preprocess_src_tex_.Reset();
+          preprocess_src_srv_.Reset();
+          return false;
+        }
+      }
+      device_context_->CopyResource(preprocess_src_tex_.Get(), source);
+      src_srv = preprocess_src_srv_;
+    }
     return true;
   }
 
@@ -5450,36 +5460,8 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
       return false;
     }
     ComPtr<ID3D11ShaderResourceView> src_srv;
-    if (FAILED(device_->CreateShaderResourceView(source, nullptr, &src_srv)) ||
-        src_srv == nullptr) {
-      bool need_alloc =
-          (preprocess_src_tex_ == nullptr || preprocess_src_srv_ == nullptr);
-      if (!need_alloc) {
-        D3D11_TEXTURE2D_DESC cached_desc{};
-        preprocess_src_tex_->GetDesc(&cached_desc);
-        need_alloc = (cached_desc.Width != src_desc.Width ||
-                      cached_desc.Height != src_desc.Height ||
-                      cached_desc.Format != src_desc.Format);
-      }
-      if (need_alloc) {
-        preprocess_src_tex_.Reset();
-        preprocess_src_srv_.Reset();
-        D3D11_TEXTURE2D_DESC copy_desc = src_desc;
-        copy_desc.Usage = D3D11_USAGE_DEFAULT;
-        copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        copy_desc.CPUAccessFlags = 0;
-        copy_desc.MiscFlags = 0;
-        if (FAILED(device_->CreateTexture2D(&copy_desc, nullptr,
-                                            &preprocess_src_tex_)) ||
-            FAILED(device_->CreateShaderResourceView(
-                preprocess_src_tex_.Get(), nullptr, &preprocess_src_srv_))) {
-          preprocess_src_tex_.Reset();
-          preprocess_src_srv_.Reset();
-          return false;
-        }
-      }
-      device_context_->CopyResource(preprocess_src_tex_.Get(), source);
-      src_srv = preprocess_src_srv_;
+    if (!resolve_preprocess_src_srv(source, src_desc, src_srv)) {
+      return false;
     }
     UINT rot_mode = 0U;
     if (output_rotation_ == DXGI_MODE_ROTATION_ROTATE90) {

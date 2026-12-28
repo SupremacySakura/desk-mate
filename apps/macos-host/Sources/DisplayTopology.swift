@@ -165,33 +165,21 @@ enum DisplayTopologySolver {
         guard !displays.isEmpty else {
             return TopologySnapResult(items: displays, guides: [], isSwap: false)
         }
-        var outPos = [DmTopologyPos](repeating: DmTopologyPos(id: 0, x: 0, y: 0), count: displays.count)
-        let guidesCap = max(64, displays.count * 12)
-        var outGuides = [DmTopologyGuideLine](
-            repeating: DmTopologyGuideLine(is_horizontal: 0, pos: 0, start: 0, end: 0),
-            count: guidesCap
-        )
-        var guidesLen = 0
-        let isSwap = withTopologyItems(displays) { buf in
-            outPos.withUnsafeMutableBufferPointer { posBuf in
-                outGuides.withUnsafeMutableBufferPointer { guideBuf in
-                    dm_topology_snap_dragged(
-                        buf.baseAddress,
-                        buf.count,
-                        draggedID,
-                        candidateX,
-                        candidateY,
-                        snapTolerance,
-                        posBuf.baseAddress,
-                        posBuf.count,
-                        guideBuf.baseAddress,
-                        guideBuf.count,
-                        &guidesLen
-                    ) != 0
-                }
-            }
+        return runSnapQuery(displays: displays) { buf, posBuf, guideBuf, guidesLen in
+            dm_topology_snap_dragged(
+                buf.baseAddress,
+                buf.count,
+                draggedID,
+                candidateX,
+                candidateY,
+                snapTolerance,
+                posBuf.baseAddress,
+                posBuf.count,
+                guideBuf.baseAddress,
+                guideBuf.count,
+                guidesLen
+            ) != 0
         }
-        return makeSnapResult(displays: displays, positions: outPos, guides: outGuides, guidesLen: guidesLen, isSwap: isSwap)
     }
 
     /// Moves a rigid group of displays together and snaps the group's bounding box against non-group displays.
@@ -206,36 +194,24 @@ enum DisplayTopologySolver {
             return TopologySnapResult(items: displays, guides: [], isSwap: false)
         }
         let ids = Array(draggedIDs)
-        var outPos = [DmTopologyPos](repeating: DmTopologyPos(id: 0, x: 0, y: 0), count: displays.count)
-        let guidesCap = max(64, displays.count * 12)
-        var outGuides = [DmTopologyGuideLine](
-            repeating: DmTopologyGuideLine(is_horizontal: 0, pos: 0, start: 0, end: 0),
-            count: guidesCap
-        )
-        var guidesLen = 0
-        let isSwap = withTopologyItems(displays) { buf in
+        return runSnapQuery(displays: displays) { buf, posBuf, guideBuf, guidesLen in
             ids.withUnsafeBufferPointer { idBuf in
-                outPos.withUnsafeMutableBufferPointer { posBuf in
-                    outGuides.withUnsafeMutableBufferPointer { guideBuf in
-                        dm_topology_snap_group(
-                            buf.baseAddress,
-                            buf.count,
-                            idBuf.baseAddress,
-                            idBuf.count,
-                            deltaX,
-                            deltaY,
-                            snapTolerance,
-                            posBuf.baseAddress,
-                            posBuf.count,
-                            guideBuf.baseAddress,
-                            guideBuf.count,
-                            &guidesLen
-                        ) != 0
-                    }
-                }
+                dm_topology_snap_group(
+                    buf.baseAddress,
+                    buf.count,
+                    idBuf.baseAddress,
+                    idBuf.count,
+                    deltaX,
+                    deltaY,
+                    snapTolerance,
+                    posBuf.baseAddress,
+                    posBuf.count,
+                    guideBuf.baseAddress,
+                    guideBuf.count,
+                    guidesLen
+                ) != 0
             }
         }
-        return makeSnapResult(displays: displays, positions: outPos, guides: outGuides, guidesLen: guidesLen, isSwap: isSwap)
     }
 
     static func normalizeToPrimaryOrigin(_ displays: [TopologyDisplayItem]) -> [TopologyDisplayItem] {
@@ -321,6 +297,37 @@ enum DisplayTopologySolver {
         return (0..<written).map { i in
             (id: outPos[i].id, origin: CGPoint(x: outPos[i].x, y: outPos[i].y))
         }
+    }
+
+    private static func runSnapQuery(
+        displays: [TopologyDisplayItem],
+        _ query: (
+            UnsafeBufferPointer<DmTopologyItem>,
+            UnsafeMutableBufferPointer<DmTopologyPos>,
+            UnsafeMutableBufferPointer<DmTopologyGuideLine>,
+            UnsafeMutablePointer<Int>
+        ) -> Bool
+    ) -> TopologySnapResult {
+        var outPos = [DmTopologyPos](repeating: DmTopologyPos(id: 0, x: 0, y: 0), count: displays.count)
+        var outGuides = [DmTopologyGuideLine](
+            repeating: DmTopologyGuideLine(is_horizontal: 0, pos: 0, start: 0, end: 0),
+            count: max(64, displays.count * 12)
+        )
+        var guidesLen = 0
+        let isSwap = withTopologyItems(displays) { buf in
+            outPos.withUnsafeMutableBufferPointer { posBuf in
+                outGuides.withUnsafeMutableBufferPointer { guideBuf in
+                    query(buf, posBuf, guideBuf, &guidesLen)
+                }
+            }
+        }
+        return makeSnapResult(
+            displays: displays,
+            positions: outPos,
+            guides: outGuides,
+            guidesLen: guidesLen,
+            isSwap: isSwap
+        )
     }
 
     private static func withTopologyItems<R>(

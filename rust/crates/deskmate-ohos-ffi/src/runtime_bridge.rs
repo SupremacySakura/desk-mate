@@ -255,32 +255,95 @@ macro_rules! simple_bool_fn {
     };
 }
 
+macro_rules! rt_ref_bool_fn {
+    ($( $name:ident ( $($arg:ident : $ty:ty),* $(,)? ) => |$rt:ident| $expr:expr );* $(;)?) => {
+        $(
+            /// # Safety
+            /// `handle` must be a live runtime handle.
+            #[no_mangle]
+            #[allow(clippy::too_many_arguments)]
+            pub unsafe extern "C" fn $name(handle: *const c_void, $($arg: $ty),*) -> bool {
+                catch_unwind(AssertUnwindSafe(|| unsafe {
+                    runtime_ref(handle).is_some_and(|$rt| $expr)
+                }))
+                .unwrap_or(false)
+            }
+        )*
+    };
+}
+
+macro_rules! rt_mut_unit_bool_fn {
+    ($( $name:ident ( $($arg:ident : $ty:ty),* $(,)? ) => |$rt:ident| $body:block );* $(;)?) => {
+        $(
+            /// # Safety
+            /// `handle` must be a live runtime handle.
+            #[no_mangle]
+            pub unsafe extern "C" fn $name(handle: *const c_void, $($arg: $ty),*) -> bool {
+                catch_unwind(AssertUnwindSafe(|| unsafe {
+                    if let Some($rt) = runtime_ref(handle) {
+                        $body
+                        true
+                    } else {
+                        false
+                    }
+                }))
+                .unwrap_or(false)
+            }
+        )*
+    };
+}
+
+macro_rules! rt_ref_void_fn {
+    ($( $name:ident ( $($arg:ident : $ty:ty),* $(,)? ) => |$rt:ident| $expr:expr );* $(;)?) => {
+        $(
+            /// # Safety
+            /// `handle` must be a live runtime handle.
+            #[no_mangle]
+            pub unsafe extern "C" fn $name(handle: *const c_void, $($arg: $ty),*) {
+                let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+                    if let Some($rt) = runtime_ref(handle) {
+                        $expr;
+                    }
+                }));
+            }
+        )*
+    };
+}
+
+macro_rules! rt_buf_json_fn {
+    ($( $name:ident, $empty:expr, $method:ident );* $(;)?) => {
+        $(
+            /// # Safety
+            /// `handle` must be live; `out_buf` writable for `out_cap` bytes when non-null.
+            #[no_mangle]
+            pub unsafe extern "C" fn $name(
+                handle: *const c_void,
+                out_buf: *mut c_char,
+                out_cap: usize,
+            ) -> usize {
+                catch_unwind(AssertUnwindSafe(|| unsafe {
+                    write_json(out_buf, out_cap, || {
+                        runtime_ref(handle).map_or_else(|| $empty, OhosRuntime::$method)
+                    })
+                }))
+                .unwrap_or(0)
+            }
+        )*
+    };
+}
+
 simple_bool_fn!(dm_ohos_rt_is_running, is_running);
 simple_bool_fn!(dm_ohos_rt_is_lan_running, is_lan_running);
 
-/// # Safety
-/// `handle` must be a live runtime handle.
-#[no_mangle]
-pub unsafe extern "C" fn dm_ohos_rt_reconnect_session(handle: *const c_void) -> bool {
-    catch_unwind(AssertUnwindSafe(|| unsafe {
-        runtime_ref(handle).is_some_and(OhosRuntime::reconnect_session)
-    }))
-    .unwrap_or(false)
-}
+rt_ref_bool_fn!(
+    dm_ohos_rt_reconnect_session() => |rt| rt.reconnect_session()
+);
 
-/// # Safety
-/// `handle` must be a live runtime handle.
-#[no_mangle]
-pub unsafe extern "C" fn dm_ohos_rt_request_stop(handle: *const c_void) -> bool {
-    catch_unwind(AssertUnwindSafe(|| unsafe {
-        if let Some(rt) = runtime_ref(handle) {
-            rt.request_stop();
-            return true;
-        }
-        false
-    }))
-    .unwrap_or(false)
-}
+rt_mut_unit_bool_fn!(
+    dm_ohos_rt_request_stop() => |rt| {
+        rt.request_stop();
+    }
+);
 
 /// # Safety
 /// `handle` must be a live runtime handle.
@@ -324,16 +387,9 @@ pub unsafe extern "C" fn dm_ohos_rt_set_surface(handle: *const c_void, window: *
     }));
 }
 
-/// # Safety
-/// `handle` must be a live runtime handle.
-#[no_mangle]
-pub unsafe extern "C" fn dm_ohos_rt_set_viewport(handle: *const c_void, width: u32, height: u32) {
-    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
-        if let Some(rt) = runtime_ref(handle) {
-            rt.set_viewport(width, height);
-        }
-    }));
-}
+rt_ref_void_fn!(
+    dm_ohos_rt_set_viewport(width: u32, height: u32) => |rt| rt.set_viewport(width, height)
+);
 
 /// # Safety
 /// `handle` must be a live runtime handle.
@@ -400,78 +456,33 @@ pub unsafe extern "C" fn dm_ohos_rt_set_preferred_refresh_hz(
     .unwrap_or(false)
 }
 
-/// # Safety
-/// `handle` must be a live runtime handle.
-#[no_mangle]
-pub unsafe extern "C" fn dm_ohos_rt_set_preferred_resolution(
-    handle: *const c_void,
-    width: u32,
-    height: u32,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| unsafe {
-        if let Some(rt) = runtime_ref(handle) {
-            rt.set_preferred_resolution(width, height);
-            return true;
-        }
-        false
-    }))
-    .unwrap_or(false)
-}
+rt_mut_unit_bool_fn!(
+    dm_ohos_rt_set_preferred_resolution(width: u32, height: u32) => |rt| {
+        rt.set_preferred_resolution(width, height);
+    }
+);
 
-macro_rules! unary_bool_pref {
-    ($name:ident, $method:ident) => {
-        /// # Safety
-        /// `handle` must be a live runtime handle.
-        #[no_mangle]
-        pub unsafe extern "C" fn $name(handle: *const c_void, enabled: bool) -> bool {
-            catch_unwind(AssertUnwindSafe(|| unsafe {
-                if let Some(rt) = runtime_ref(handle) {
-                    rt.$method(enabled);
-                    return true;
-                }
-                false
-            }))
-            .unwrap_or(false)
-        }
-    };
-}
+rt_mut_unit_bool_fn!(
+    dm_ohos_rt_set_touch_enabled(enabled: bool) => |rt| {
+        { rt.set_touch_enabled(enabled);
+        };
+    }
+);
+rt_mut_unit_bool_fn!(
+    dm_ohos_rt_set_display_gesture_gate(enabled: bool) => |rt| {
+        { rt.set_display_gesture_gate(enabled);
+        };
+    }
+);
 
-unary_bool_pref!(dm_ohos_rt_set_touch_enabled, set_touch_enabled);
-
-/// # Safety
-/// `handle` must be a live runtime handle.
-#[no_mangle]
-pub unsafe extern "C" fn dm_ohos_rt_set_display_gesture_gate(
-    handle: *const c_void,
-    gated: bool,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| unsafe {
-        if let Some(rt) = runtime_ref(handle) {
-            rt.set_display_gesture_gate(gated);
-            return true;
-        }
-        false
-    }))
-    .unwrap_or(false)
-}
-
-/// # Safety
-/// `handle` must be a live runtime handle.
-#[no_mangle]
-pub unsafe extern "C" fn dm_ohos_rt_set_display_multi_finger_config(
-    handle: *const c_void,
-    three_enabled: bool,
-    four_enabled: bool,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| unsafe {
-        if let Some(rt) = runtime_ref(handle) {
-            rt.set_display_multi_finger_config(three_enabled, four_enabled);
-            return true;
-        }
-        false
-    }))
-    .unwrap_or(false)
-}
+rt_mut_unit_bool_fn!(
+    dm_ohos_rt_set_display_multi_finger_config(
+        three_enabled: bool,
+        four_enabled: bool,
+    ) => |rt| {
+        rt.set_display_multi_finger_config(three_enabled, four_enabled);
+    }
+);
 
 /// # Safety
 /// `handle` must be a live runtime handle.
@@ -488,57 +499,30 @@ pub unsafe extern "C" fn dm_ohos_rt_set_display_trackpad_tuning(
     }))
     .unwrap_or(0)
 }
-unary_bool_pref!(
-    dm_ohos_rt_set_audio_playback_enabled,
-    set_audio_playback_enabled
+rt_mut_unit_bool_fn!(
+    dm_ohos_rt_set_audio_playback_enabled(enabled: bool) => |rt| {
+        rt.set_audio_playback_enabled(enabled);
+    }
 );
 
-/// # Safety
-/// `handle` must be a live runtime handle.
-#[no_mangle]
-pub unsafe extern "C" fn dm_ohos_rt_set_work_mode(handle: *const c_void, mode: u8) -> bool {
-    catch_unwind(AssertUnwindSafe(|| unsafe {
-        runtime_ref(handle).is_some_and(|rt| rt.set_work_mode(mode))
-    }))
-    .unwrap_or(false)
-}
+rt_ref_bool_fn!(
+    dm_ohos_rt_set_work_mode(mode: u8) => |rt| rt.set_work_mode(mode)
+);
 
-/// # Safety
-/// `handle` must be a live runtime handle.
-#[no_mangle]
-pub unsafe extern "C" fn dm_ohos_rt_set_stream_quality(
-    handle: *const c_void,
-    preset: u8,
-    max_bitrate_mbps: u16,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| unsafe {
-        runtime_ref(handle).is_some_and(|rt| rt.set_stream_quality(preset, max_bitrate_mbps))
-    }))
-    .unwrap_or(false)
-}
+rt_ref_bool_fn!(
+    dm_ohos_rt_set_stream_quality(
+        preset: u8,
+        max_bitrate_mbps: u16,
+    ) => |rt| rt.set_stream_quality(preset, max_bitrate_mbps)
+);
 
-/// # Safety
-/// `handle` must be a live runtime handle.
-#[no_mangle]
-pub unsafe extern "C" fn dm_ohos_rt_set_color_profile(handle: *const c_void, mode: u8) -> bool {
-    catch_unwind(AssertUnwindSafe(|| unsafe {
-        runtime_ref(handle).is_some_and(|rt| rt.set_color_profile(mode))
-    }))
-    .unwrap_or(false)
-}
+rt_ref_bool_fn!(
+    dm_ohos_rt_set_color_profile(mode: u8) => |rt| rt.set_color_profile(mode)
+);
 
-/// # Safety
-/// `handle` must be a live runtime handle.
-#[no_mangle]
-pub unsafe extern "C" fn dm_ohos_rt_set_dynamic_range_mode(
-    handle: *const c_void,
-    mode: u8,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| unsafe {
-        runtime_ref(handle).is_some_and(|rt| rt.set_dynamic_range_mode(mode))
-    }))
-    .unwrap_or(false)
-}
+rt_ref_bool_fn!(
+    dm_ohos_rt_set_dynamic_range_mode(mode: u8) => |rt| rt.set_dynamic_range_mode(mode)
+);
 
 /// # Safety
 /// `handle` must be live and `event` a valid C string.
@@ -557,50 +541,31 @@ pub unsafe extern "C" fn dm_ohos_rt_note_lifecycle(
     .unwrap_or(false)
 }
 
-/// # Safety
-/// `handle` must be a live runtime handle.
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn dm_ohos_rt_send_input(
-    handle: *const c_void,
-    kind: u8,
-    pointer_id: u8,
-    flags: u16,
-    x: f32,
-    y: f32,
-    dx: f32,
-    dy: f32,
-    keycode: u32,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| unsafe {
-        runtime_ref(handle)
-            .is_some_and(|rt| rt.send_input(kind, pointer_id, flags, x, y, dx, dy, keycode))
-    }))
-    .unwrap_or(false)
-}
+rt_ref_bool_fn!(
+    dm_ohos_rt_send_input(
+        kind: u8,
+        pointer_id: u8,
+        flags: u16,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        keycode: u32,
+    ) => |rt| rt.send_input(kind, pointer_id, flags, x, y, dx, dy, keycode);
+);
 
-/// # Safety
-/// `handle` must be a live runtime handle.
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn dm_ohos_rt_send_pen_input(
-    handle: *const c_void,
-    phase: u8,
-    flags: u16,
-    x: f32,
-    y: f32,
-    pressure: f32,
-    tilt_x: f32,
-    tilt_y: f32,
-    twist: f32,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| unsafe {
-        runtime_ref(handle).is_some_and(|rt| {
-            rt.send_pen_input(phase, flags, x, y, pressure, tilt_x, tilt_y, twist)
-        })
-    }))
-    .unwrap_or(false)
-}
+rt_ref_bool_fn!(
+    dm_ohos_rt_send_pen_input(
+        phase: u8,
+        flags: u16,
+        x: f32,
+        y: f32,
+        pressure: f32,
+        tilt_x: f32,
+        tilt_y: f32,
+        twist: f32,
+    ) => |rt| rt.send_pen_input(phase, flags, x, y, pressure, tilt_x, tilt_y, twist);
+);
 
 /// Returns 0 on success, -1 on invalid/oversized input, -2 when not negotiated or rejected.
 ///
@@ -624,23 +589,14 @@ pub unsafe extern "C" fn dm_ohos_rt_send_text_input(
     .unwrap_or(-2)
 }
 
-/// # Safety
-/// `handle` must be a live runtime handle.
-#[no_mangle]
-pub unsafe extern "C" fn dm_ohos_rt_touchbar_subscribe(
-    handle: *const c_void,
-    feature_mask: u16,
-    flags: u8,
-    spectrum_hz: u8,
-    spectrum_bands: u8,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| unsafe {
-        runtime_ref(handle).is_some_and(|rt| {
-            rt.touchbar_subscribe(feature_mask, flags, spectrum_hz, spectrum_bands)
-        })
-    }))
-    .unwrap_or(false)
-}
+rt_ref_bool_fn!(
+    dm_ohos_rt_touchbar_subscribe(
+        feature_mask: u16,
+        flags: u8,
+        spectrum_hz: u8,
+        spectrum_bands: u8,
+    ) => |rt| rt.touchbar_subscribe(feature_mask, flags, spectrum_hz, spectrum_bands)
+);
 
 /// # Safety
 /// `handle` must be live and `payload` valid for `payload_len` bytes.
@@ -669,21 +625,11 @@ pub unsafe extern "C" fn dm_ohos_rt_touchbar_action(
     .unwrap_or(false)
 }
 
-/// # Safety
-/// `handle` must be live; `out_buf` writable for `out_cap` bytes when non-null.
-#[no_mangle]
-pub unsafe extern "C" fn dm_ohos_rt_touchbar_state_json(
-    handle: *const c_void,
-    out_buf: *mut c_char,
-    out_cap: usize,
-) -> usize {
-    catch_unwind(AssertUnwindSafe(|| unsafe {
-        write_json(out_buf, out_cap, || {
-            runtime_ref(handle).map_or_else(|| "{}".to_owned(), OhosRuntime::touchbar_state_json)
-        })
-    }))
-    .unwrap_or(0)
-}
+rt_buf_json_fn!(
+    dm_ohos_rt_touchbar_state_json,
+    "{}".to_owned(),
+    touchbar_state_json
+);
 
 /// # Safety
 /// `handle` must be live and `utf8` valid for `len` bytes.
@@ -740,21 +686,11 @@ pub unsafe extern "C" fn dm_ohos_rt_set_clipboard_callback(
     }));
 }
 
-/// # Safety
-/// `handle` must be live; `out_buf` writable for `out_cap` bytes when non-null.
-#[no_mangle]
-pub unsafe extern "C" fn dm_ohos_rt_take_clipboard_text(
-    handle: *const c_void,
-    out_buf: *mut c_char,
-    out_cap: usize,
-) -> usize {
-    catch_unwind(AssertUnwindSafe(|| unsafe {
-        write_json(out_buf, out_cap, || {
-            runtime_ref(handle).map_or_else(String::new, OhosRuntime::take_clipboard_text)
-        })
-    }))
-    .unwrap_or(0)
-}
+rt_buf_json_fn!(
+    dm_ohos_rt_take_clipboard_text,
+    String::new(),
+    take_clipboard_text
+);
 
 /// `aec_override`: -1 uses stored preference, 0 disables AEC/NS, 1 enables AEC/NS.
 ///
@@ -788,20 +724,12 @@ pub unsafe extern "C" fn dm_ohos_rt_start_mic_capture(
     .unwrap_or(false)
 }
 
-/// # Safety
-/// `handle` must be a live runtime handle.
-#[no_mangle]
-pub unsafe extern "C" fn dm_ohos_rt_stop_mic_capture(handle: *const c_void) -> bool {
-    catch_unwind(AssertUnwindSafe(|| unsafe {
-        if let Some(rt) = runtime_ref(handle) {
-            rt.stop_native_mic();
-            rt.set_mic_capture_gate(false, 0, 0);
-            return true;
-        }
-        false
-    }))
-    .unwrap_or(false)
-}
+rt_mut_unit_bool_fn!(
+    dm_ohos_rt_stop_mic_capture() => |rt| {
+        rt.stop_native_mic();
+        rt.set_mic_capture_gate(false, 0, 0);
+    }
+);
 
 /// # Safety
 /// `handle` must be a live runtime handle.
@@ -824,36 +752,16 @@ pub unsafe extern "C" fn dm_ohos_rt_set_mic_aec_enabled(
     .unwrap_or(false)
 }
 
-/// # Safety
-/// `handle` must be a live runtime handle.
-#[no_mangle]
-pub unsafe extern "C" fn dm_ohos_rt_set_mic_local_muted(
-    handle: *const c_void,
-    muted: bool,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| unsafe {
-        if let Some(rt) = runtime_ref(handle) {
-            rt.set_native_mic_local_muted(muted);
-            rt.set_mic_muted(muted);
-            return true;
-        }
-        false
-    }))
-    .unwrap_or(false)
-}
+rt_mut_unit_bool_fn!(
+    dm_ohos_rt_set_mic_local_muted(muted: bool) => |rt| {
+        rt.set_native_mic_local_muted(muted);
+        rt.set_mic_muted(muted);
+    }
+);
 
-/// # Safety
-/// `handle` must be a live runtime handle.
-#[no_mangle]
-pub unsafe extern "C" fn dm_ohos_rt_request_mic_hot_standby(
-    handle: *const c_void,
-    enabled: bool,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| unsafe {
-        runtime_ref(handle).is_some_and(|rt| rt.request_mic_hot_standby(enabled))
-    }))
-    .unwrap_or(false)
-}
+rt_ref_bool_fn!(
+    dm_ohos_rt_request_mic_hot_standby(enabled: bool) => |rt| rt.request_mic_hot_standby(enabled)
+);
 
 /// # Safety
 /// `handle` must be a live runtime handle.
@@ -865,35 +773,13 @@ pub unsafe extern "C" fn dm_ohos_rt_mic_rms_level(handle: *const c_void) -> f32 
     .unwrap_or(0.0)
 }
 
-/// # Safety
-/// `handle` must be a live runtime handle.
-#[no_mangle]
-pub unsafe extern "C" fn dm_ohos_rt_report_mic_permission_denied(handle: *const c_void) -> bool {
-    catch_unwind(AssertUnwindSafe(|| unsafe {
-        if let Some(rt) = runtime_ref(handle) {
-            rt.report_mic_permission_denied();
-            return true;
-        }
-        false
-    }))
-    .unwrap_or(false)
-}
+rt_mut_unit_bool_fn!(
+    dm_ohos_rt_report_mic_permission_denied() => |rt| {
+        rt.report_mic_permission_denied();
+    }
+);
 
-/// # Safety
-/// `handle` must be live; `out_buf` writable for `out_cap` bytes when non-null.
-#[no_mangle]
-pub unsafe extern "C" fn dm_ohos_rt_snapshot_json(
-    handle: *const c_void,
-    out_buf: *mut c_char,
-    out_cap: usize,
-) -> usize {
-    catch_unwind(AssertUnwindSafe(|| unsafe {
-        write_json(out_buf, out_cap, || {
-            runtime_ref(handle).map_or_else(|| "{}".to_owned(), OhosRuntime::snapshot_json)
-        })
-    }))
-    .unwrap_or(0)
-}
+rt_buf_json_fn!(dm_ohos_rt_snapshot_json, "{}".to_owned(), snapshot_json);
 
 /// # Safety
 /// `extra_ifaces_json` may be null; `out_buf` writable for `out_cap` bytes.

@@ -1793,19 +1793,7 @@ void HostController::rearrange_monitors(
         if (extended_by_handle.count(m.handle) != 0) {
           continue;
         }
-        TopologyDisplayItem item;
-        item.id = m.display_id;
-        item.handle = m.handle;
-        item.device_name = m.name;
-        item.anchor_key = make_monitor_anchor_key(
-            m.primary, m.adapter_low, m.adapter_high, m.target_id, m.name);
-        item.x = static_cast<double>(m.left);
-        item.y = static_cast<double>(m.top);
-        item.width = static_cast<double>(m.width);
-        item.height = static_cast<double>(m.height);
-        item.is_primary = m.primary;
-        item.is_virtual = m.is_virtual;
-        fixed_displays.push_back(std::move(item));
+        fixed_displays.push_back(make_topology_item_locked(m, false));
       }
 
       std::vector<VirtualPlacementRequest> requests;

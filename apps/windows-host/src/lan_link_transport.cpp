@@ -51,22 +51,7 @@ deskmate::protocol::IoResult LanLinkTransport::write(
     return {deskmate::protocol::IoStatus::Closed, 0};
   }
   const auto res = encrypted_io_->write(source);
-  if (res.status == deskmate::protocol::IoStatus::Closed ||
-      res.status == deskmate::protocol::IoStatus::Error) {
-    alive_.store(false, std::memory_order_release);
-    pending_encrypted_tx_.store(false, std::memory_order_release);
-    write_blocked_.store(false, std::memory_order_release);
-    if (res.status == deskmate::protocol::IoStatus::Error) {
-      std::lock_guard lock(error_mutex_);
-      last_error_ = "LAN encrypted TCP write error";
-    }
-  } else {
-    const bool pending = encrypted_io_->has_pending_tx();
-    pending_encrypted_tx_.store(pending, std::memory_order_release);
-    if (res.status == deskmate::protocol::IoStatus::WouldBlock || pending) {
-      write_blocked_.store(true, std::memory_order_release);
-    }
-  }
+  apply_write_result_status(res.status);
   return res;
 }
 
@@ -100,23 +85,28 @@ deskmate::protocol::IoResult LanLinkTransport::write_with_completion(
       };
   const auto res =
       encrypted_io_->write_with_completion(source, std::move(wrapped));
-  if (res.status == deskmate::protocol::IoStatus::Closed ||
-      res.status == deskmate::protocol::IoStatus::Error) {
+  apply_write_result_status(res.status);
+  return res;
+}
+
+void LanLinkTransport::apply_write_result_status(
+    deskmate::protocol::IoStatus status) {
+  if (status == deskmate::protocol::IoStatus::Closed ||
+      status == deskmate::protocol::IoStatus::Error) {
     alive_.store(false, std::memory_order_release);
     pending_encrypted_tx_.store(false, std::memory_order_release);
     write_blocked_.store(false, std::memory_order_release);
-    if (res.status == deskmate::protocol::IoStatus::Error) {
+    if (status == deskmate::protocol::IoStatus::Error) {
       std::lock_guard lock(error_mutex_);
       last_error_ = "LAN encrypted TCP write error";
     }
   } else {
     const bool pending = encrypted_io_->has_pending_tx();
     pending_encrypted_tx_.store(pending, std::memory_order_release);
-    if (res.status == deskmate::protocol::IoStatus::WouldBlock || pending) {
+    if (status == deskmate::protocol::IoStatus::WouldBlock || pending) {
       write_blocked_.store(true, std::memory_order_release);
     }
   }
-  return res;
 }
 
 void LanLinkTransport::cancel() {

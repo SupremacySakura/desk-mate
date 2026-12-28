@@ -383,242 +383,110 @@ export function actionTypeDisplayName(actionType: ExpressKeyActionType): string 
   return '笔右键';
 }
 
-function makeRedoSlot(id: string): ExpressKeySlot {
+function makeSlot(
+  id: string,
+  label: string,
+  actionType: ExpressKeyActionType,
+  usePrimaryMod: boolean,
+  modMask: number,
+  hidUsage: number,
+  repeatOnHold: boolean,
+  winOverride?: ExpressKeyWinOverride
+): ExpressKeySlot {
   return {
     id: id,
-    label: '重做',
-    actionType: 'key_tap',
-    usePrimaryMod: true,
-    modMask: HID_MOD_SHIFT,
-    hidUsage: HID_KEY_Z,
-    repeatOnHold: false,
-    winOverride: {
-      usePrimaryMod: false,
-      modMask: HID_MOD_CTRL,
-      hidUsage: HID_KEY_Y
-    }
+    label: label,
+    actionType: actionType,
+    usePrimaryMod: usePrimaryMod,
+    modMask: modMask,
+    hidUsage: hidUsage,
+    repeatOnHold: repeatOnHold,
+    winOverride: winOverride
   };
+}
+
+function makeExpressProfile(
+  id: string,
+  name: string,
+  keys: Array<ExpressKeySlot>
+): ExpressKeyProfile {
+  return {
+    id: id,
+    name: name,
+    isBuiltIn: true,
+    keys: keys
+  };
+}
+
+function makeRedoSlot(id: string): ExpressKeySlot {
+  return makeSlot(id, '重做', 'key_tap', true, HID_MOD_SHIFT, HID_KEY_Z, false, {
+    usePrimaryMod: false,
+    modMask: HID_MOD_CTRL,
+    hidUsage: HID_KEY_Y
+  });
 }
 
 function makeUndoSlot(id: string): ExpressKeySlot {
-  return {
-    id: id,
-    label: '撤销',
-    actionType: 'key_tap',
-    usePrimaryMod: true,
-    modMask: 0,
-    hidUsage: HID_KEY_Z,
-    repeatOnHold: false
-  };
+  return makeSlot(id, '撤销', 'key_tap', true, 0, HID_KEY_Z, false);
 }
 
+const BUILT_IN_EXPRESS_PROFILE_IDS: Array<string> = [
+  'general_drawing', 'notes_annotation', 'design_general'
+];
+
 export function createBuiltInProfileById(profileId: string): ExpressKeyProfile | undefined {
-  if (profileId === 'general_drawing') {
-    return {
-      id: 'general_drawing',
-      name: '通用绘画',
-      isBuiltIn: true,
-      keys: [
-        makeUndoSlot('undo'),
-        makeRedoSlot('redo'),
-        {
-          id: 'space',
-          label: '抓手',
-          actionType: 'key_hold',
-          usePrimaryMod: false,
-          modMask: 0,
-          hidUsage: HID_KEY_SPACE,
-          repeatOnHold: false
-        },
-        {
-          id: 'brush_dec',
-          label: '缩笔',
-          actionType: 'key_tap',
-          usePrimaryMod: false,
-          modMask: 0,
-          hidUsage: HID_KEY_LBRACKET,
-          repeatOnHold: true
-        },
-        {
-          id: 'brush_inc',
-          label: '扩笔',
-          actionType: 'key_tap',
-          usePrimaryMod: false,
-          modMask: 0,
-          hidUsage: HID_KEY_RBRACKET,
-          repeatOnHold: true
-        },
-        {
-          id: 'eraser',
-          label: '橡皮',
-          actionType: 'eraser_toggle',
-          usePrimaryMod: false,
-          modMask: 0,
-          hidUsage: 0,
-          repeatOnHold: false
-        },
-        {
-          id: 'shift',
-          label: 'Shift',
-          actionType: 'key_hold',
-          usePrimaryMod: false,
-          modMask: 0,
-          hidUsage: HID_KEY_LSHIFT,
-          repeatOnHold: false
-        },
-        {
-          id: 'alt',
-          label: '吸色',
-          actionType: 'key_hold',
-          usePrimaryMod: false,
-          modMask: 0,
-          hidUsage: HID_KEY_LALT,
-          repeatOnHold: false
-        },
-        {
-          id: 'pen_secondary',
-          label: '笔右键',
-          actionType: 'pen_secondary_hold',
-          usePrimaryMod: false,
-          modMask: 0,
-          hidUsage: 0,
-          repeatOnHold: false
-        }
-      ]
-    };
+  switch (profileId) {
+    case 'general_drawing':
+      return makeExpressProfile('general_drawing', '通用绘画', [
+          makeUndoSlot('undo'),
+          makeRedoSlot('redo'),
+          makeSlot('space', '抓手', 'key_hold', false, 0, HID_KEY_SPACE, false),
+          makeSlot('brush_dec', '缩笔', 'key_tap', false, 0, HID_KEY_LBRACKET, true),
+          makeSlot('brush_inc', '扩笔', 'key_tap', false, 0, HID_KEY_RBRACKET, true),
+          makeSlot('eraser', '橡皮', 'eraser_toggle', false, 0, 0, false),
+          makeSlot('shift', 'Shift', 'key_hold', false, 0, HID_KEY_LSHIFT, false),
+          makeSlot('alt', '吸色', 'key_hold', false, 0, HID_KEY_LALT, false),
+          makeSlot('pen_secondary', '笔右键', 'pen_secondary_hold', false, 0, 0, false)
+        ]);
+    case 'notes_annotation':
+      return makeExpressProfile('notes_annotation', '笔记批注', [
+          makeUndoSlot('undo'),
+          makeRedoSlot('redo'),
+          makeSlot('eraser', '橡皮', 'eraser_toggle', false, 0, 0, false),
+          makeSlot('pen_secondary', '笔右键', 'pen_secondary_hold', false, 0, 0, false),
+          makeSlot('zoom_out', '缩小', 'key_tap', true, 0, HID_KEY_MINUS, false),
+          makeSlot('zoom_in', '放大', 'key_tap', true, 0, HID_KEY_EQUAL, false),
+          makeSlot('space', '抓手', 'key_hold', false, 0, HID_KEY_SPACE, false)
+        ]);
+    case 'design_general':
+      return makeExpressProfile('design_general', '设计 / 通用', [
+          makeUndoSlot('undo'),
+          makeRedoSlot('redo'),
+          makeSlot('copy', '复制', 'key_tap', true, 0, HID_KEY_C, false),
+          makeSlot('paste', '粘贴', 'key_tap', true, 0, HID_KEY_V, false),
+          makeSlot('space', '抓手', 'key_hold', false, 0, HID_KEY_SPACE, false),
+          makeSlot('shift', 'Shift', 'key_hold', false, 0, HID_KEY_LSHIFT, false),
+          makeSlot('alt', 'Alt', 'key_hold', false, 0, HID_KEY_LALT, false),
+          makeSlot('primary', '主修饰', 'key_hold', true, 0, 0, false)
+        ]);
+    default:
+      return undefined;
   }
-  if (profileId === 'notes_annotation') {
-    return {
-      id: 'notes_annotation',
-      name: '笔记批注',
-      isBuiltIn: true,
-      keys: [
-        makeUndoSlot('undo'),
-        makeRedoSlot('redo'),
-        {
-          id: 'eraser',
-          label: '橡皮',
-          actionType: 'eraser_toggle',
-          usePrimaryMod: false,
-          modMask: 0,
-          hidUsage: 0,
-          repeatOnHold: false
-        },
-        {
-          id: 'pen_secondary',
-          label: '笔右键',
-          actionType: 'pen_secondary_hold',
-          usePrimaryMod: false,
-          modMask: 0,
-          hidUsage: 0,
-          repeatOnHold: false
-        },
-        {
-          id: 'zoom_out',
-          label: '缩小',
-          actionType: 'key_tap',
-          usePrimaryMod: true,
-          modMask: 0,
-          hidUsage: HID_KEY_MINUS,
-          repeatOnHold: false
-        },
-        {
-          id: 'zoom_in',
-          label: '放大',
-          actionType: 'key_tap',
-          usePrimaryMod: true,
-          modMask: 0,
-          hidUsage: HID_KEY_EQUAL,
-          repeatOnHold: false
-        },
-        {
-          id: 'space',
-          label: '抓手',
-          actionType: 'key_hold',
-          usePrimaryMod: false,
-          modMask: 0,
-          hidUsage: HID_KEY_SPACE,
-          repeatOnHold: false
-        }
-      ]
-    };
-  }
-  if (profileId === 'design_general') {
-    return {
-      id: 'design_general',
-      name: '设计 / 通用',
-      isBuiltIn: true,
-      keys: [
-        makeUndoSlot('undo'),
-        makeRedoSlot('redo'),
-        {
-          id: 'copy',
-          label: '复制',
-          actionType: 'key_tap',
-          usePrimaryMod: true,
-          modMask: 0,
-          hidUsage: HID_KEY_C,
-          repeatOnHold: false
-        },
-        {
-          id: 'paste',
-          label: '粘贴',
-          actionType: 'key_tap',
-          usePrimaryMod: true,
-          modMask: 0,
-          hidUsage: HID_KEY_V,
-          repeatOnHold: false
-        },
-        {
-          id: 'space',
-          label: '抓手',
-          actionType: 'key_hold',
-          usePrimaryMod: false,
-          modMask: 0,
-          hidUsage: HID_KEY_SPACE,
-          repeatOnHold: false
-        },
-        {
-          id: 'shift',
-          label: 'Shift',
-          actionType: 'key_hold',
-          usePrimaryMod: false,
-          modMask: 0,
-          hidUsage: HID_KEY_LSHIFT,
-          repeatOnHold: false
-        },
-        {
-          id: 'alt',
-          label: 'Alt',
-          actionType: 'key_hold',
-          usePrimaryMod: false,
-          modMask: 0,
-          hidUsage: HID_KEY_LALT,
-          repeatOnHold: false
-        },
-        {
-          id: 'primary',
-          label: '主修饰',
-          actionType: 'key_hold',
-          usePrimaryMod: true,
-          modMask: 0,
-          hidUsage: 0,
-          repeatOnHold: false
-        }
-      ]
-    };
-  }
-  return undefined;
 }
 
 export function createDefaultExpressKeysConfig(): ExpressKeysConfig {
-  const p1: ExpressKeyProfile = createBuiltInProfileById('general_drawing') as ExpressKeyProfile;
-  const p2: ExpressKeyProfile = createBuiltInProfileById('notes_annotation') as ExpressKeyProfile;
-  const p3: ExpressKeyProfile = createBuiltInProfileById('design_general') as ExpressKeyProfile;
+  const profiles: Array<ExpressKeyProfile> = [];
+  for (let i: number = 0; i < BUILT_IN_EXPRESS_PROFILE_IDS.length; i++) {
+    const profile: ExpressKeyProfile | undefined =
+      createBuiltInProfileById(BUILT_IN_EXPRESS_PROFILE_IDS[i]);
+    if (profile !== undefined) {
+      profiles.push(profile);
+    }
+  }
   return {
     schemaVersion: EXPRESS_KEYS_SCHEMA_VERSION,
-    activeProfileId: p1.id,
-    profiles: [p1, p2, p3]
+    activeProfileId: profiles[0].id,
+    profiles: profiles
   };
 }
 
@@ -802,7 +670,7 @@ export function restoreSingleBuiltInProfile(
 }
 
 export function restoreAllBuiltInProfiles(config: ExpressKeysConfig): ExpressKeysConfig {
-  const builtInIds: Array<string> = ['general_drawing', 'notes_annotation', 'design_general'];
+  const builtInIds: Array<string> = BUILT_IN_EXPRESS_PROFILE_IDS.slice();
   const restored: Array<ExpressKeyProfile> = [];
   for (let i: number = 0; i < builtInIds.length; i++) {
     const factory: ExpressKeyProfile | undefined = createBuiltInProfileById(builtInIds[i]);
@@ -949,7 +817,7 @@ export function parseExpressKeysConfigJson(raw: string): ExpressKeysConfig {
     }
     const profiles: Array<ExpressKeyProfile> = [];
     const seenProfileIds: Set<string> = new Set<string>();
-    const builtInIds: Array<string> = ['general_drawing', 'notes_annotation', 'design_general'];
+    const builtInIds: Array<string> = BUILT_IN_EXPRESS_PROFILE_IDS.slice();
 
     for (let i: number = 0; i < rawCfg.profiles.length && profiles.length < MAX_EXPRESS_KEY_PROFILES; i++) {
       const rp: RawProfile = rawCfg.profiles[i];

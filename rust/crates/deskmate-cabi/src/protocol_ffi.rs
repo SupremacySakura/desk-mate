@@ -52,14 +52,38 @@ use deskmate_protocol::session::{
     SessionState,
 };
 
-use crate::ffi_util::{is_valid_slice_len, DmOwnedBytes, DmProtoError, DmSlice};
+use crate::ffi_util::{is_valid_slice_len, slice_ptr, DmOwnedBytes, DmProtoError, DmSlice};
+
+use crate::ffi_util::dm_free_fn;
+
+use crate::ffi_util::{dm_from_fields, dm_handle_const, dm_handle_mut};
+
+use crate::ffi_util::dm_opt_out_fn;
 
 // ---------------------------------------------------------------------------
 // Conversion helpers for small enums (preserve raw values where protocol allows)
 // ---------------------------------------------------------------------------
 
-pub(crate) fn work_mode_from_u8(v: u8) -> Option<WorkMode> {
-    match v {
+macro_rules! dm_u8_match_fns {
+    ($(
+        $vis:vis fn $name:ident($v:ident: u8) -> $ret:ty {
+            $($val:literal => $out:expr,)+
+            _ => $fb:expr,
+        }
+    )+) => {
+        $(
+            $vis fn $name($v: u8) -> $ret {
+                match $v {
+                    $($val => $out,)+
+                    _ => $fb,
+                }
+            }
+        )+
+    };
+}
+
+dm_u8_match_fns! {
+    pub(crate) fn work_mode_from_u8(v: u8) -> Option<WorkMode> {
         1 => Some(WorkMode::ExtendedDisplay),
         2 => Some(WorkMode::KeyboardTrackpad),
         3 => Some(WorkMode::MirrorDisplay),
@@ -67,31 +91,7 @@ pub(crate) fn work_mode_from_u8(v: u8) -> Option<WorkMode> {
         5 => Some(WorkMode::InputShare),
         _ => None,
     }
-}
-
-pub(crate) fn host_os_from_u8(v: u8) -> HostOs {
-    match v {
-        1 => HostOs::MacOS,
-        2 => HostOs::Windows,
-        _ => HostOs::Unknown,
-    }
-}
-
-pub(crate) fn trackpad_backend_from_u8(v: u8) -> TrackpadBackend {
-    match v {
-        1 => TrackpadBackend::NativeVirtualHid,
-        2 => TrackpadBackend::QuartzCompatible,
-        3 => TrackpadBackend::SimulatedPhysics,
-        _ => TrackpadBackend::Unknown,
-    }
-}
-
-pub(crate) fn control_opcode_from_u8(v: u8) -> Option<ControlOpcode> {
-    ControlOpcode::from_u8(v)
-}
-
-pub(crate) fn input_kind_from_u8(v: u8) -> Option<InputKind> {
-    match v {
+    fn input_kind_from_u8(v: u8) -> Option<InputKind> {
         1 => Some(InputKind::TouchDown),
         2 => Some(InputKind::TouchMove),
         3 => Some(InputKind::TouchUp),
@@ -101,10 +101,7 @@ pub(crate) fn input_kind_from_u8(v: u8) -> Option<InputKind> {
         7 => Some(InputKind::Pen),
         _ => None,
     }
-}
-
-pub(crate) fn pen_phase_from_u8(v: u8) -> Option<PenPhase> {
-    match v {
+    fn pen_phase_from_u8(v: u8) -> Option<PenPhase> {
         1 => Some(PenPhase::HoverEnter),
         2 => Some(PenPhase::HoverMove),
         3 => Some(PenPhase::HoverExit),
@@ -114,42 +111,27 @@ pub(crate) fn pen_phase_from_u8(v: u8) -> Option<PenPhase> {
         7 => Some(PenPhase::Cancel),
         _ => None,
     }
-}
-
-pub(crate) fn audio_codec_from_u8(v: u8) -> Option<AudioCodec> {
-    match v {
+    fn audio_codec_from_u8(v: u8) -> Option<AudioCodec> {
         1 => Some(AudioCodec::PcmS16Le),
         _ => None,
     }
-}
-
-pub(crate) fn stream_quality_preset_from_u8(v: u8) -> Option<StreamQualityPreset> {
-    match v {
+    fn stream_quality_preset_from_u8(v: u8) -> Option<StreamQualityPreset> {
         0 => Some(StreamQualityPreset::Standard),
         1 => Some(StreamQualityPreset::TextSharp),
         _ => None,
     }
-}
-
-pub(crate) fn stream_chroma_hint_from_u8(v: u8) -> Option<StreamChromaHint> {
-    match v {
+    fn stream_chroma_hint_from_u8(v: u8) -> Option<StreamChromaHint> {
         0 => Some(StreamChromaHint::Auto420),
         1 => Some(StreamChromaHint::Prefer444),
         _ => None,
     }
-}
-
-pub(crate) fn color_profile_mode_from_u8(v: u8) -> Option<ColorProfileMode> {
-    match v {
+    fn color_profile_mode_from_u8(v: u8) -> Option<ColorProfileMode> {
         0 => Some(ColorProfileMode::Auto),
         1 => Some(ColorProfileMode::StandardSrgb),
         2 => Some(ColorProfileMode::DisplayP3),
         _ => None,
     }
-}
-
-pub(crate) fn mic_control_command_from_u8(v: u8) -> Option<MicControlCommand> {
-    match v {
+    fn mic_control_command_from_u8(v: u8) -> Option<MicControlCommand> {
         1 => Some(MicControlCommand::Start),
         2 => Some(MicControlCommand::Stop),
         3 => Some(MicControlCommand::Mute),
@@ -157,19 +139,13 @@ pub(crate) fn mic_control_command_from_u8(v: u8) -> Option<MicControlCommand> {
         5 => Some(MicControlCommand::StatusReport),
         _ => None,
     }
-}
-
-pub(crate) fn lan_fec_mode_from_u8(v: u8) -> Option<LanFecMode> {
-    match v {
+    pub(crate) fn lan_fec_mode_from_u8(v: u8) -> Option<LanFecMode> {
         0 => Some(LanFecMode::Auto),
         1 => Some(LanFecMode::Off),
         2 => Some(LanFecMode::High),
         _ => None,
     }
-}
-
-pub(crate) fn readiness_stage_from_u8(v: u8) -> Option<ReadinessStage> {
-    match v {
+    fn readiness_stage_from_u8(v: u8) -> Option<ReadinessStage> {
         0 => Some(ReadinessStage::Waiting),
         1 => Some(ReadinessStage::PacketsReceived),
         2 => Some(ReadinessStage::DecodedOutput),
@@ -180,10 +156,7 @@ pub(crate) fn readiness_stage_from_u8(v: u8) -> Option<ReadinessStage> {
         7 => Some(ReadinessStage::Failed),
         _ => None,
     }
-}
-
-pub(crate) fn input_share_action_from_u8(v: u8) -> Option<InputShareAction> {
-    match v {
+    fn input_share_action_from_u8(v: u8) -> Option<InputShareAction> {
         1 => Some(InputShareAction::CapabilityProbe),
         2 => Some(InputShareAction::RequestConsent),
         3 => Some(InputShareAction::ConsentGrantOnce),
@@ -197,27 +170,18 @@ pub(crate) fn input_share_action_from_u8(v: u8) -> Option<InputShareAction> {
         11 => Some(InputShareAction::StatusSync),
         _ => None,
     }
-}
-
-pub(crate) fn video_encoder_from_u8(v: u8) -> Option<VideoEncoder> {
-    match v {
+    fn video_encoder_from_u8(v: u8) -> Option<VideoEncoder> {
         1 => Some(VideoEncoder::H264),
         2 => Some(VideoEncoder::Hevc),
         _ => None,
     }
-}
-
-pub(crate) fn pixel_format_from_u8(v: u8) -> Option<PixelFormat> {
-    match v {
+    fn pixel_format_from_u8(v: u8) -> Option<PixelFormat> {
         1 => Some(PixelFormat::Nv12),
         2 => Some(PixelFormat::P010),
         3 => Some(PixelFormat::Bgra8),
         _ => None,
     }
-}
-
-pub(crate) fn session_failure_from_u8(v: u8) -> Option<SessionFailure> {
-    match v {
+    pub(crate) fn session_failure_from_u8(v: u8) -> Option<SessionFailure> {
         0 => Some(SessionFailure::None),
         1 => Some(SessionFailure::UnsupportedProtocolRevision),
         2 => Some(SessionFailure::NoCommonCapabilities),
@@ -242,10 +206,7 @@ pub(crate) fn session_failure_from_u8(v: u8) -> Option<SessionFailure> {
         21 => Some(SessionFailure::PeerDisconnected),
         _ => None,
     }
-}
-
-pub(crate) fn session_state_from_u8(v: u8) -> Option<SessionState> {
-    match v {
+    fn session_state_from_u8(v: u8) -> Option<SessionState> {
         0 => Some(SessionState::Idle),
         1 => Some(SessionState::AwaitingClientHello),
         2 => Some(SessionState::AwaitingPrepare),
@@ -261,32 +222,78 @@ pub(crate) fn session_state_from_u8(v: u8) -> Option<SessionState> {
         12 => Some(SessionState::Failed),
         _ => None,
     }
-}
-
-pub(crate) fn session_state_to_u8(s: SessionState) -> u8 {
-    match s {
-        SessionState::Idle => 0,
-        SessionState::AwaitingClientHello => 1,
-        SessionState::AwaitingPrepare => 2,
-        SessionState::AwaitingReady => 3,
-        SessionState::AwaitingCommit => 4,
-        SessionState::AwaitingCommitted => 5,
-        SessionState::AwaitingFirstIdr => 6,
-        SessionState::Streaming => 7,
-        SessionState::Paused => 8,
-        SessionState::Reconfiguring => 9,
-        SessionState::Stopping => 10,
-        SessionState::Stopped => 11,
-        SessionState::Failed => 12,
-    }
-}
-
-fn clock_kind_from_u8(v: u8) -> Option<ClockMessageKind> {
-    match v {
+    fn clock_kind_from_u8(v: u8) -> Option<ClockMessageKind> {
         1 => Some(ClockMessageKind::Request),
         2 => Some(ClockMessageKind::Response),
         _ => None,
     }
+    fn tb_app_category_from_u8(v: u8) -> Option<TouchBarAppCategory> {
+        0 => Some(TouchBarAppCategory::General),
+        1 => Some(TouchBarAppCategory::Ide),
+        2 => Some(TouchBarAppCategory::Browser),
+        3 => Some(TouchBarAppCategory::Terminal),
+        4 => Some(TouchBarAppCategory::Media),
+        5 => Some(TouchBarAppCategory::Design),
+        6 => Some(TouchBarAppCategory::Office),
+        7 => Some(TouchBarAppCategory::Chat),
+        _ => None,
+    }
+    fn tb_ime_mode_from_u8(v: u8) -> Option<TouchBarImeMode> {
+        0 => Some(TouchBarImeMode::Unknown),
+        1 => Some(TouchBarImeMode::Ascii),
+        2 => Some(TouchBarImeMode::Zh),
+        3 => Some(TouchBarImeMode::Ja),
+        4 => Some(TouchBarImeMode::Ko),
+        5 => Some(TouchBarImeMode::Other),
+        _ => None,
+    }
+    fn tb_playback_state_from_u8(v: u8) -> Option<TouchBarPlaybackState> {
+        0 => Some(TouchBarPlaybackState::Stopped),
+        1 => Some(TouchBarPlaybackState::Playing),
+        2 => Some(TouchBarPlaybackState::Paused),
+        3 => Some(TouchBarPlaybackState::Buffering),
+        _ => None,
+    }
+    fn tb_art_format_from_u8(v: u8) -> Option<TouchBarArtFormat> {
+        1 => Some(TouchBarArtFormat::WebP),
+        2 => Some(TouchBarArtFormat::Jpeg),
+        3 => Some(TouchBarArtFormat::Png),
+        _ => None,
+    }
+    fn tb_action_kind_from_u8(v: u8) -> Option<TouchBarActionKind> {
+        1 => Some(TouchBarActionKind::SetVolumeAbsolute),
+        2 => Some(TouchBarActionKind::SetBrightnessAbsolute),
+        3 => Some(TouchBarActionKind::ToggleMute),
+        4 => Some(TouchBarActionKind::MediaPlayPause),
+        5 => Some(TouchBarActionKind::MediaNext),
+        6 => Some(TouchBarActionKind::MediaPrev),
+        7 => Some(TouchBarActionKind::MediaSeekMs),
+        8 => Some(TouchBarActionKind::CopyTextToClipboard),
+        9 => Some(TouchBarActionKind::SwitchInputMethod),
+        10 => Some(TouchBarActionKind::LockScreen),
+        11 => Some(TouchBarActionKind::TriggerScreenshot),
+        12 => Some(TouchBarActionKind::ActivateApp),
+        _ => None,
+    }
+    pub(crate) fn host_os_from_u8(v: u8) -> HostOs {
+        1 => HostOs::MacOS,
+        2 => HostOs::Windows,
+        _ => HostOs::Unknown,
+    }
+    pub(crate) fn trackpad_backend_from_u8(v: u8) -> TrackpadBackend {
+        1 => TrackpadBackend::NativeVirtualHid,
+        2 => TrackpadBackend::QuartzCompatible,
+        3 => TrackpadBackend::SimulatedPhysics,
+        _ => TrackpadBackend::Unknown,
+    }
+}
+
+pub(crate) fn control_opcode_from_u8(v: u8) -> Option<ControlOpcode> {
+    ControlOpcode::from_u8(v)
+}
+
+pub(crate) fn session_state_to_u8(s: SessionState) -> u8 {
+    s as u8
 }
 
 // ---------------------------------------------------------------------------
@@ -494,24 +501,54 @@ pub struct DmTabletTargetInfoMessage {
     pub target_height_px: u32,
 }
 
-impl From<TabletTargetInfoMessage> for DmTabletTargetInfoMessage {
-    fn from(m: TabletTargetInfoMessage) -> Self {
-        Self {
-            flags: m.flags,
-            target_width_px: m.target_width_px,
-            target_height_px: m.target_height_px,
-        }
-    }
-}
-
-impl From<DmTabletTargetInfoMessage> for TabletTargetInfoMessage {
-    fn from(m: DmTabletTargetInfoMessage) -> Self {
-        Self {
-            flags: m.flags,
-            target_width_px: m.target_width_px,
-            target_height_px: m.target_height_px,
-        }
-    }
+dm_from_fields! {
+    TabletTargetInfoMessage => DmTabletTargetInfoMessage |m| {
+        flags,
+        target_width_px,
+        target_height_px,
+    },
+    DmTabletTargetInfoMessage => TabletTargetInfoMessage |m| {
+        flags,
+        target_width_px,
+        target_height_px,
+    },
+    LanTransportFeedbackMessage => DmLanTransportFeedbackMessage |m| {
+        version,
+        flags,
+        rtt_us,
+        jitter_us,
+        loss_ppm,
+        fec_recovered_frames,
+        unrecoverable_frames,
+        rx_bitrate_kbps,
+    },
+    DmLanTransportFeedbackMessage => LanTransportFeedbackMessage |m| {
+        version,
+        flags,
+        rtt_us,
+        jitter_us,
+        loss_ppm,
+        fec_recovered_frames,
+        unrecoverable_frames,
+        rx_bitrate_kbps,
+    },
+    DisplayResolution => DmDisplayResolution |r| {
+        width,
+        height,
+        refresh_hz,
+    },
+    DmDisplayResolution => DisplayResolution |r| {
+        width,
+        height,
+        refresh_hz,
+    },
+    ClockEstimate => DmClockEstimate |e| {
+        offset_ns,
+        rtt_ns,
+        drift_ppb,
+        error_bound_ns,
+        sample_count,
+    },
 }
 
 #[repr(C)]
@@ -632,36 +669,6 @@ pub struct DmLanTransportFeedbackMessage {
     pub rx_bitrate_kbps: u32,
 }
 
-impl From<LanTransportFeedbackMessage> for DmLanTransportFeedbackMessage {
-    fn from(m: LanTransportFeedbackMessage) -> Self {
-        Self {
-            version: m.version,
-            flags: m.flags,
-            rtt_us: m.rtt_us,
-            jitter_us: m.jitter_us,
-            loss_ppm: m.loss_ppm,
-            fec_recovered_frames: m.fec_recovered_frames,
-            unrecoverable_frames: m.unrecoverable_frames,
-            rx_bitrate_kbps: m.rx_bitrate_kbps,
-        }
-    }
-}
-
-impl From<DmLanTransportFeedbackMessage> for LanTransportFeedbackMessage {
-    fn from(m: DmLanTransportFeedbackMessage) -> Self {
-        Self {
-            version: m.version,
-            flags: m.flags,
-            rtt_us: m.rtt_us,
-            jitter_us: m.jitter_us,
-            loss_ppm: m.loss_ppm,
-            fec_recovered_frames: m.fec_recovered_frames,
-            unrecoverable_frames: m.unrecoverable_frames,
-            rx_bitrate_kbps: m.rx_bitrate_kbps,
-        }
-    }
-}
-
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DmSessionReadinessMessage {
@@ -748,26 +755,6 @@ pub struct DmDisplayResolution {
     pub refresh_hz: u16,
 }
 
-impl From<DisplayResolution> for DmDisplayResolution {
-    fn from(r: DisplayResolution) -> Self {
-        Self {
-            width: r.width,
-            height: r.height,
-            refresh_hz: r.refresh_hz,
-        }
-    }
-}
-
-impl From<DmDisplayResolution> for DisplayResolution {
-    fn from(r: DmDisplayResolution) -> Self {
-        Self {
-            width: r.width,
-            height: r.height,
-            refresh_hz: r.refresh_hz,
-        }
-    }
-}
-
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct DmCapabilitySetView {
@@ -849,23 +836,11 @@ pub(crate) unsafe fn emit_capability_set(
     let pf: Vec<u8> = caps.pixel_formats.iter().map(|&p| p as u8).collect();
     let res: Vec<DmDisplayResolution> = caps.resolutions.iter().copied().map(Into::into).collect();
     let view = DmCapabilitySetView {
-        encoders: if enc.is_empty() {
-            ptr::null()
-        } else {
-            enc.as_ptr()
-        },
+        encoders: slice_ptr(&enc),
         encoders_len: enc.len(),
-        pixel_formats: if pf.is_empty() {
-            ptr::null()
-        } else {
-            pf.as_ptr()
-        },
+        pixel_formats: slice_ptr(&pf),
         pixel_formats_len: pf.len(),
-        resolutions: if res.is_empty() {
-            ptr::null()
-        } else {
-            res.as_ptr()
-        },
+        resolutions: slice_ptr(&res),
         resolutions_len: res.len(),
     };
     unsafe { cb(ctx, view) };
@@ -957,16 +932,138 @@ pub struct DmClockEstimate {
     pub sample_count: usize,
 }
 
-impl From<ClockEstimate> for DmClockEstimate {
-    fn from(e: ClockEstimate) -> Self {
-        Self {
-            offset_ns: e.offset_ns,
-            rtt_ns: e.rtt_ns,
-            drift_ppb: e.drift_ppb,
-            error_bound_ns: e.error_bound_ns,
-            sample_count: e.sample_count,
-        }
+trait ProtoEncodeBytes {
+    fn into_bytes_vec(self) -> Vec<u8>;
+}
+
+impl ProtoEncodeBytes for Vec<u8> {
+    fn into_bytes_vec(self) -> Vec<u8> {
+        self
     }
+}
+
+impl<const N: usize> ProtoEncodeBytes for [u8; N] {
+    fn into_bytes_vec(self) -> Vec<u8> {
+        self.to_vec()
+    }
+}
+
+macro_rules! dm_proto_encode_msg {
+    ($(
+        $name:ident {
+            c_type: $ctype:ty,
+            proto_type: $ptype:ty,
+            encode: $encoder:path,
+            convert: |$m:ident| $conv:expr,
+        },
+    )+) => {
+        $(
+            #[no_mangle]
+            pub unsafe extern "C" fn $name(
+                msg: *const $ctype,
+                out_bytes: *mut DmOwnedBytes,
+            ) -> DmProtoError {
+                if msg.is_null() || out_bytes.is_null() {
+                    return DmProtoError::invalid_local("null pointer");
+                }
+                let $m: $ctype = unsafe { *msg };
+                let proto: $ptype = match $conv {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                match $encoder(&proto) {
+                    Ok(buf) => {
+                        let bytes = ProtoEncodeBytes::into_bytes_vec(buf);
+                        unsafe { *out_bytes = DmOwnedBytes::from_vec(bytes) };
+                        DmProtoError::OK
+                    }
+                    Err(e) => DmProtoError::from_proto(e),
+                }
+            }
+        )+
+    };
+}
+
+macro_rules! dm_proto_decode_msg {
+    ($(
+        $name:ident {
+            c_type: $ctype:ty,
+            err: $err:literal,
+            decode: $decoder:path,
+            convert: |$m:ident| $conv:expr,
+        },
+    )+) => {
+        $(
+            #[no_mangle]
+            pub unsafe extern "C" fn $name(
+                body: DmSlice,
+                out: *mut $ctype,
+            ) -> DmProtoError {
+                if out.is_null() {
+                    return DmProtoError::invalid_local("null output pointer");
+                }
+                let Ok(slice) = (unsafe { body.as_bytes() }) else {
+                    return DmProtoError::invalid_local($err);
+                };
+                match $decoder(slice) {
+                    Ok($m) => {
+                        unsafe { *out = $conv };
+                        DmProtoError::OK
+                    }
+                    Err(e) => DmProtoError::from_proto(e),
+                }
+            }
+        )+
+    };
+}
+
+macro_rules! dm_proto_decode_cb {
+    ($(
+        $name:ident {
+            c_type: $ctype:ty,
+            decode: $decoder:path,
+            convert: |$v:ident| $view:expr,
+        },
+    )+) => {
+        $(
+            #[no_mangle]
+            pub unsafe extern "C" fn $name(
+                body: DmSlice,
+                ctx: *mut std::ffi::c_void,
+                cb: Option<
+                    unsafe extern "C" fn(*mut std::ffi::c_void, *const $ctype),
+                >,
+            ) -> DmProtoError {
+                let Ok(slice) = (unsafe { body.as_bytes() }) else {
+                    return DmProtoError::invalid_local("invalid slice");
+                };
+                match $decoder(slice) {
+                    Ok($v) => {
+                        if let Some(cb) = cb {
+                            let view: $ctype = $view;
+                            unsafe { cb(ctx, &view) };
+                        }
+                        DmProtoError::OK
+                    }
+                    Err(e) => DmProtoError::from_proto(e),
+                }
+            }
+        )+
+    };
+}
+
+macro_rules! dm_enum_name_opt {
+    ($($name:ident($from:path, $to_name:path));+ $(;)?) => {
+        $(
+            #[no_mangle]
+            pub extern "C" fn $name(v: u8) -> DmSlice {
+                match $from(v) {
+                    Some(e) => DmSlice::from_str($to_name(e)),
+                    None => DmSlice::from_str("unknown"),
+                }
+            }
+        )+
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -981,26 +1078,6 @@ pub unsafe extern "C" fn dm_proto_encode_header(header: *const Header, out_32: *
     let bytes = encode_header(unsafe { &*header });
     unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), out_32, K_WIRE_HEADER_SIZE) };
     true
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_decode_header(
-    bytes: DmSlice,
-    out_header: *mut Header,
-) -> DmProtoError {
-    if out_header.is_null() {
-        return DmProtoError::invalid_local("null header output pointer");
-    }
-    let Ok(slice) = (unsafe { bytes.as_bytes() }) else {
-        return DmProtoError::invalid_local("invalid header slice");
-    };
-    match decode_header(slice) {
-        Ok(h) => {
-            unsafe { *out_header = h };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
 }
 
 #[no_mangle]
@@ -1141,14 +1218,14 @@ pub extern "C" fn dm_proto_is_session_level_message(msg_type: u8) -> bool {
     is_session_level_message(msg_type)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_validate_header_structure(header: *const Header) -> DmProtoError {
-    if header.is_null() {
-        return DmProtoError::invalid_local("null header pointer");
-    }
-    match validate_header_structure(unsafe { &*header }) {
-        None => DmProtoError::OK,
-        Some(e) => DmProtoError::from_proto(e),
+dm_handle_const! {
+    dm_proto_validate_header_structure(
+        header: Header,
+    ) -> DmProtoError = DmProtoError::invalid_local("null header pointer") => |header| {
+        match validate_header_structure(header) {
+            None => DmProtoError::OK,
+            Some(e) => DmProtoError::from_proto(e),
+        }
     }
 }
 
@@ -1156,45 +1233,377 @@ pub unsafe extern "C" fn dm_proto_validate_header_structure(header: *const Heade
 // Input / Pen / Audio codecs
 // ---------------------------------------------------------------------------
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_encode_input_payload(
-    event: *const DmInputEvent,
-    out_bytes: *mut DmOwnedBytes,
-) -> DmProtoError {
-    if event.is_null() || out_bytes.is_null() {
-        return DmProtoError::invalid_local("null pointer");
-    }
-    let ev = match unsafe { (*event).to_proto() } {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    match encode_input_payload(&ev) {
-        Ok(buf) => {
-            unsafe { *out_bytes = DmOwnedBytes::from_vec(buf) };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
+dm_proto_encode_msg! {
+    dm_proto_encode_input_payload {
+        c_type: DmInputEvent,
+        proto_type: InputEvent,
+        encode: encode_input_payload,
+        convert: |m| m.to_proto(),
+    },
+    dm_proto_encode_pen_input_payload {
+        c_type: DmPenInputEvent,
+        proto_type: PenInputEvent,
+        encode: encode_pen_input_payload,
+        convert: |m| m.to_proto(),
+    },
+    dm_proto_encode_audio_payload {
+        c_type: DmAudioFrame,
+        proto_type: AudioFrame,
+        encode: encode_audio_payload,
+        convert: |m| unsafe { m.to_proto() },
+    },
+    dm_proto_encode_set_work_mode {
+        c_type: DmSetWorkModeMessage,
+        proto_type: SetWorkModeMessage,
+        encode: encode_set_work_mode,
+        convert: |m| {
+            let Some(mode) = work_mode_from_u8(m.mode) else {
+                return DmProtoError::invalid_local("invalid work mode");
+            };
+            Ok(SetWorkModeMessage { mode, flags: m.flags })
+        },
+    },
+    dm_proto_encode_stream_quality {
+        c_type: DmStreamQualityMessage,
+        proto_type: StreamQualityMessage,
+        encode: encode_stream_quality,
+        convert: |m| m.to_proto(),
+    },
+    dm_proto_encode_tablet_target_info {
+        c_type: DmTabletTargetInfoMessage,
+        proto_type: TabletTargetInfoMessage,
+        encode: encode_tablet_target_info,
+        convert: |m| Ok(m.into()),
+    },
+    dm_proto_encode_color_profile {
+        c_type: DmColorProfileMessage,
+        proto_type: ColorProfileMessage,
+        encode: encode_color_profile,
+        convert: |m| m.to_proto(),
+    },
+    dm_proto_encode_mic_control {
+        c_type: DmMicControlMessage,
+        proto_type: MicControlMessage,
+        encode: encode_mic_control,
+        convert: |m| m.to_proto(),
+    },
+    dm_proto_encode_lan_video_config {
+        c_type: DmLanVideoConfigMessage,
+        proto_type: LanVideoConfigMessage,
+        encode: encode_lan_video_config,
+        convert: |m| m.to_proto(),
+    },
+    dm_proto_encode_lan_transport_feedback {
+        c_type: DmLanTransportFeedbackMessage,
+        proto_type: LanTransportFeedbackMessage,
+        encode: encode_lan_transport_feedback,
+        convert: |m| Ok(m.into()),
+    },
+    dm_proto_encode_session_readiness {
+        c_type: DmSessionReadinessMessage,
+        proto_type: SessionReadinessMessage,
+        encode: encode_session_readiness,
+        convert: |m| m.to_proto(),
+    },
+    dm_proto_encode_input_share_control {
+        c_type: DmInputShareControlMessage,
+        proto_type: InputShareControlMessage,
+        encode: encode_input_share_control,
+        convert: |m| unsafe { m.to_proto() },
+    },
+    dm_proto_encode_capabilities {
+        c_type: DmCapabilitySetView,
+        proto_type: CapabilitySet,
+        encode: encode_capabilities,
+        convert: |m| unsafe { m.to_proto() },
+    },
+    dm_proto_encode_stream_profile {
+        c_type: DmStreamProfile,
+        proto_type: StreamProfile,
+        encode: encode_stream_profile,
+        convert: |m| m.to_proto(),
+    },
+    dm_proto_encode_clock_message {
+        c_type: DmClockMessage,
+        proto_type: ClockMessage,
+        encode: encode_clock_message,
+        convert: |m| {
+            let Some(kind) = clock_kind_from_u8(m.kind) else {
+                return DmProtoError::invalid_local("invalid clock message kind");
+            };
+            Ok(ClockMessage { kind, t0_ns: m.t0_ns, t1_ns: m.t1_ns, t2_ns: m.t2_ns })
+        },
+    },
+    dm_proto_encode_touch_bar_subscribe {
+        c_type: DmTouchBarSubscribeMessage,
+        proto_type: TouchBarSubscribeMessage,
+        encode: encode_touch_bar_subscribe,
+        convert: |m| {
+            Ok(TouchBarSubscribeMessage {
+                flags: m.flags,
+                feature_mask: m.feature_mask,
+                spectrum_hz: m.spectrum_hz,
+                spectrum_bands: m.spectrum_bands,
+                art_max_px: m.art_max_px,
+                system_stats_hz: m.system_stats_hz,
+            })
+        },
+    },
+    dm_proto_encode_touch_bar_system_state {
+        c_type: DmTouchBarSystemStateMessage,
+        proto_type: TouchBarSystemStateMessage,
+        encode: encode_touch_bar_system_state,
+        convert: |m| {
+            let Some(app_category) = tb_app_category_from_u8(m.app_category) else {
+                return DmProtoError::invalid_local("invalid app category");
+            };
+            let Some(ime_mode) = tb_ime_mode_from_u8(m.ime_mode) else {
+                return DmProtoError::invalid_local("invalid ime mode");
+            };
+            let (Ok(app_id), Ok(app_name), Ok(ime_label)) = (
+                unsafe { m.app_id.as_str() },
+                unsafe { m.app_name.as_str() },
+                unsafe { m.ime_label.as_str() },
+            ) else {
+                return DmProtoError::invalid_local("invalid utf-8");
+            };
+            Ok(TouchBarSystemStateMessage {
+                app_category,
+                state_flags: m.state_flags,
+                volume_pct: m.volume_pct,
+                brightness_pct: m.brightness_pct,
+                cpu_pct: m.cpu_pct,
+                mem_pct: m.mem_pct,
+                battery_pct: m.battery_pct,
+                ime_mode,
+                host_epoch_ms: m.host_epoch_ms,
+                app_id: app_id.to_string(),
+                app_name: app_name.to_string(),
+                ime_label: ime_label.to_string(),
+            })
+        },
+    },
+    dm_proto_encode_touch_bar_media_state {
+        c_type: DmTouchBarMediaStateMessage,
+        proto_type: TouchBarMediaStateMessage,
+        encode: encode_touch_bar_media_state,
+        convert: |m| {
+            let Some(playback_state) = tb_playback_state_from_u8(m.playback_state) else {
+                return DmProtoError::invalid_local("invalid playback state");
+            };
+            let (Ok(title), Ok(artist), Ok(album), Ok(source_app)) = (
+                unsafe { m.title.as_str() },
+                unsafe { m.artist.as_str() },
+                unsafe { m.album.as_str() },
+                unsafe { m.source_app.as_str() },
+            ) else {
+                return DmProtoError::invalid_local("invalid utf-8");
+            };
+            Ok(TouchBarMediaStateMessage {
+                playback_state,
+                media_flags: m.media_flags,
+                track_id: m.track_id,
+                duration_ms: m.duration_ms,
+                position_ms: m.position_ms,
+                playback_rate_x1000: m.playback_rate_x1000,
+                anchor_host_us: m.anchor_host_us,
+                title: title.to_string(),
+                artist: artist.to_string(),
+                album: album.to_string(),
+                source_app: source_app.to_string(),
+            })
+        },
+    },
+    dm_proto_encode_touch_bar_lyric_state {
+        c_type: DmTouchBarLyricStateMessage,
+        proto_type: TouchBarLyricStateMessage,
+        encode: encode_touch_bar_lyric_state,
+        convert: |m| {
+            let (Ok(text), Ok(sub_text), Ok(next_text)) = (
+                unsafe { m.text.as_str() },
+                unsafe { m.sub_text.as_str() },
+                unsafe { m.next_text.as_str() },
+            ) else {
+                return DmProtoError::invalid_local("invalid utf-8");
+            };
+            if m.word_spans_len > 0
+                && (m.word_spans.is_null()
+                    || !is_valid_slice_len::<DmTouchBarLyricWordSpan>(
+                        m.word_spans_len,
+                        K_TB_MAX_LYRIC_WORD_SPANS,
+                    ))
+            {
+                return DmProtoError::invalid_local("invalid word_spans slice");
+            }
+            let mut word_spans = Vec::with_capacity(m.word_spans_len);
+            if m.word_spans_len > 0 {
+                let s = unsafe { std::slice::from_raw_parts(m.word_spans, m.word_spans_len) };
+                for w in s {
+                    word_spans.push(TouchBarLyricWordSpan {
+                        offset_ms: w.offset_ms,
+                        duration_x10_ms: w.duration_x10_ms,
+                        utf8_byte_len: w.utf8_byte_len,
+                    });
+                }
+            }
+            Ok(TouchBarLyricStateMessage {
+                lyric_flags: m.lyric_flags,
+                track_id: m.track_id,
+                line_index: m.line_index,
+                line_start_ms: m.line_start_ms,
+                line_end_ms: m.line_end_ms,
+                text: text.to_string(),
+                sub_text: sub_text.to_string(),
+                next_text: next_text.to_string(),
+                word_spans,
+            })
+        },
+    },
+    dm_proto_encode_touch_bar_media_art {
+        c_type: DmTouchBarMediaArtMessage,
+        proto_type: TouchBarMediaArtMessage,
+        encode: encode_touch_bar_media_art,
+        convert: |m| {
+            let Some(image_format) = tb_art_format_from_u8(m.image_format) else {
+                return DmProtoError::invalid_local("invalid art format");
+            };
+            let Ok(image_bytes) = (unsafe { m.image_bytes.as_bytes() }) else {
+                return DmProtoError::invalid_local("invalid image bytes");
+            };
+            Ok(TouchBarMediaArtMessage {
+                image_format,
+                width: m.width,
+                height: m.height,
+                accent_r: m.accent_r,
+                accent_g: m.accent_g,
+                accent_b: m.accent_b,
+                track_id: m.track_id,
+                image_bytes: image_bytes.to_vec(),
+            })
+        },
+    },
+    dm_proto_encode_touch_bar_spectrum {
+        c_type: DmTouchBarSpectrumMessage,
+        proto_type: TouchBarSpectrumMessage,
+        encode: encode_touch_bar_spectrum,
+        convert: |m| {
+            let Ok(bands) = (unsafe { m.bands.as_bytes() }) else {
+                return DmProtoError::invalid_local("invalid bands slice");
+            };
+            Ok(TouchBarSpectrumMessage {
+                peak_level: m.peak_level,
+                flags: m.flags,
+                frame_seq: m.frame_seq,
+                bands: bands.to_vec(),
+            })
+        },
+    },
+    dm_proto_encode_touch_bar_action {
+        c_type: DmTouchBarActionMessage,
+        proto_type: TouchBarActionMessage,
+        encode: encode_touch_bar_action,
+        convert: |m| {
+            let Some(action_kind) = tb_action_kind_from_u8(m.action_kind) else {
+                return DmProtoError::invalid_local("invalid action kind");
+            };
+            let Ok(payload) = (unsafe { m.payload.as_str() }) else {
+                return DmProtoError::invalid_local("invalid utf-8 payload");
+            };
+            Ok(TouchBarActionMessage {
+                action_kind,
+                flags: m.flags,
+                param_i32: m.param_i32,
+                payload: payload.to_string(),
+            })
+        },
+    },
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_decode_input_payload(
-    payload: DmSlice,
-    out_event: *mut DmInputEvent,
-) -> DmProtoError {
-    if out_event.is_null() {
-        return DmProtoError::invalid_local("null output pointer");
-    }
-    let Ok(slice) = (unsafe { payload.as_bytes() }) else {
-        return DmProtoError::invalid_local("invalid payload slice");
-    };
-    match decode_input_payload(slice) {
-        Ok(ev) => {
-            unsafe { *out_event = ev.into() };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
+dm_proto_decode_msg! {
+    dm_proto_decode_input_payload {
+        c_type: DmInputEvent,
+        err: "invalid payload slice",
+        decode: decode_input_payload,
+        convert: |m| m.into(),
+    },
+    dm_proto_decode_pen_input_payload {
+        c_type: DmPenInputEvent,
+        err: "invalid payload slice",
+        decode: decode_pen_input_payload,
+        convert: |m| m.into(),
+    },
+    dm_proto_decode_header {
+        c_type: Header,
+        err: "invalid header slice",
+        decode: decode_header,
+        convert: |m| m,
+    },
+    dm_proto_decode_set_work_mode {
+        c_type: DmSetWorkModeMessage,
+        err: "invalid body slice",
+        decode: decode_set_work_mode,
+        convert: |m| DmSetWorkModeMessage { mode: m.mode as u8, flags: m.flags },
+    },
+    dm_proto_decode_stream_quality {
+        c_type: DmStreamQualityMessage,
+        err: "invalid body slice",
+        decode: decode_stream_quality,
+        convert: |m| m.into(),
+    },
+    dm_proto_decode_tablet_target_info {
+        c_type: DmTabletTargetInfoMessage,
+        err: "invalid body slice",
+        decode: decode_tablet_target_info,
+        convert: |m| m.into(),
+    },
+    dm_proto_decode_color_profile {
+        c_type: DmColorProfileMessage,
+        err: "invalid body slice",
+        decode: decode_color_profile,
+        convert: |m| m.into(),
+    },
+    dm_proto_decode_mic_control {
+        c_type: DmMicControlMessage,
+        err: "invalid body slice",
+        decode: decode_mic_control,
+        convert: |m| m.into(),
+    },
+    dm_proto_decode_lan_video_config {
+        c_type: DmLanVideoConfigMessage,
+        err: "invalid body slice",
+        decode: decode_lan_video_config,
+        convert: |m| m.into(),
+    },
+    dm_proto_decode_lan_transport_feedback {
+        c_type: DmLanTransportFeedbackMessage,
+        err: "invalid body slice",
+        decode: decode_lan_transport_feedback,
+        convert: |m| m.into(),
+    },
+    dm_proto_decode_session_readiness {
+        c_type: DmSessionReadinessMessage,
+        err: "invalid body slice",
+        decode: decode_session_readiness,
+        convert: |m| m.into(),
+    },
+    dm_proto_decode_clock_message {
+        c_type: DmClockMessage,
+        err: "invalid slice",
+        decode: decode_clock_message,
+        convert: |m| DmClockMessage { kind: m.kind as u8, t0_ns: m.t0_ns, t1_ns: m.t1_ns, t2_ns: m.t2_ns },
+    },
+    dm_proto_decode_stream_profile {
+        c_type: DmStreamProfile,
+        err: "invalid slice",
+        decode: decode_stream_profile,
+        convert: |m| m.into(),
+    },
+    dm_proto_decode_recovery_id {
+        c_type: u32,
+        err: "invalid slice",
+        decode: decode_recovery_id,
+        convert: |m| m,
+    },
 }
 
 #[no_mangle]
@@ -1203,68 +1612,6 @@ pub unsafe extern "C" fn dm_proto_is_pen_input_payload(payload: DmSlice) -> bool
         return false;
     };
     is_pen_input_payload(slice)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_encode_pen_input_payload(
-    event: *const DmPenInputEvent,
-    out_bytes: *mut DmOwnedBytes,
-) -> DmProtoError {
-    if event.is_null() || out_bytes.is_null() {
-        return DmProtoError::invalid_local("null pointer");
-    }
-    let ev = match unsafe { (*event).to_proto() } {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    match encode_pen_input_payload(&ev) {
-        Ok(buf) => {
-            unsafe { *out_bytes = DmOwnedBytes::from_vec(buf) };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_decode_pen_input_payload(
-    payload: DmSlice,
-    out_event: *mut DmPenInputEvent,
-) -> DmProtoError {
-    if out_event.is_null() {
-        return DmProtoError::invalid_local("null output pointer");
-    }
-    let Ok(slice) = (unsafe { payload.as_bytes() }) else {
-        return DmProtoError::invalid_local("invalid payload slice");
-    };
-    match decode_pen_input_payload(slice) {
-        Ok(ev) => {
-            unsafe { *out_event = ev.into() };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_encode_audio_payload(
-    frame: *const DmAudioFrame,
-    out_bytes: *mut DmOwnedBytes,
-) -> DmProtoError {
-    if frame.is_null() || out_bytes.is_null() {
-        return DmProtoError::invalid_local("null pointer");
-    }
-    let f = match unsafe { (*frame).to_proto() } {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    match encode_audio_payload(&f) {
-        Ok(buf) => {
-            unsafe { *out_bytes = DmOwnedBytes::from_vec(buf) };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
 }
 
 #[no_mangle]
@@ -1307,295 +1654,6 @@ pub unsafe extern "C" fn dm_proto_decode_audio_payload(
 // ---------------------------------------------------------------------------
 
 #[no_mangle]
-pub unsafe extern "C" fn dm_proto_encode_set_work_mode(
-    msg: *const DmSetWorkModeMessage,
-    out_bytes: *mut DmOwnedBytes,
-) -> DmProtoError {
-    if msg.is_null() || out_bytes.is_null() {
-        return DmProtoError::invalid_local("null pointer");
-    }
-    let m = unsafe { *msg };
-    let Some(mode) = work_mode_from_u8(m.mode) else {
-        return DmProtoError::invalid_local("invalid work mode");
-    };
-    match encode_set_work_mode(&SetWorkModeMessage {
-        mode,
-        flags: m.flags,
-    }) {
-        Ok(buf) => {
-            unsafe { *out_bytes = DmOwnedBytes::from_vec(buf) };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_decode_set_work_mode(
-    body: DmSlice,
-    out_msg: *mut DmSetWorkModeMessage,
-) -> DmProtoError {
-    if out_msg.is_null() {
-        return DmProtoError::invalid_local("null output pointer");
-    }
-    let Ok(slice) = (unsafe { body.as_bytes() }) else {
-        return DmProtoError::invalid_local("invalid body slice");
-    };
-    match decode_set_work_mode(slice) {
-        Ok(m) => {
-            unsafe {
-                *out_msg = DmSetWorkModeMessage {
-                    mode: m.mode as u8,
-                    flags: m.flags,
-                };
-            }
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_encode_stream_quality(
-    msg: *const DmStreamQualityMessage,
-    out_bytes: *mut DmOwnedBytes,
-) -> DmProtoError {
-    if msg.is_null() || out_bytes.is_null() {
-        return DmProtoError::invalid_local("null pointer");
-    }
-    let m = match unsafe { (*msg).to_proto() } {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    match encode_stream_quality(&m) {
-        Ok(buf) => {
-            unsafe { *out_bytes = DmOwnedBytes::from_vec(buf) };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_decode_stream_quality(
-    body: DmSlice,
-    out_msg: *mut DmStreamQualityMessage,
-) -> DmProtoError {
-    if out_msg.is_null() {
-        return DmProtoError::invalid_local("null output pointer");
-    }
-    let Ok(slice) = (unsafe { body.as_bytes() }) else {
-        return DmProtoError::invalid_local("invalid body slice");
-    };
-    match decode_stream_quality(slice) {
-        Ok(m) => {
-            unsafe { *out_msg = m.into() };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_encode_tablet_target_info(
-    msg: *const DmTabletTargetInfoMessage,
-    out_bytes: *mut DmOwnedBytes,
-) -> DmProtoError {
-    if msg.is_null() || out_bytes.is_null() {
-        return DmProtoError::invalid_local("null pointer");
-    }
-    let m: TabletTargetInfoMessage = unsafe { (*msg).into() };
-    match encode_tablet_target_info(&m) {
-        Ok(buf) => {
-            unsafe { *out_bytes = DmOwnedBytes::from_vec(buf) };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_decode_tablet_target_info(
-    body: DmSlice,
-    out_msg: *mut DmTabletTargetInfoMessage,
-) -> DmProtoError {
-    if out_msg.is_null() {
-        return DmProtoError::invalid_local("null output pointer");
-    }
-    let Ok(slice) = (unsafe { body.as_bytes() }) else {
-        return DmProtoError::invalid_local("invalid body slice");
-    };
-    match decode_tablet_target_info(slice) {
-        Ok(m) => {
-            unsafe { *out_msg = m.into() };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_encode_color_profile(
-    msg: *const DmColorProfileMessage,
-    out_bytes: *mut DmOwnedBytes,
-) -> DmProtoError {
-    if msg.is_null() || out_bytes.is_null() {
-        return DmProtoError::invalid_local("null pointer");
-    }
-    let m = match unsafe { (*msg).to_proto() } {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    match encode_color_profile(&m) {
-        Ok(buf) => {
-            unsafe { *out_bytes = DmOwnedBytes::from_vec(buf) };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_decode_color_profile(
-    body: DmSlice,
-    out_msg: *mut DmColorProfileMessage,
-) -> DmProtoError {
-    if out_msg.is_null() {
-        return DmProtoError::invalid_local("null output pointer");
-    }
-    let Ok(slice) = (unsafe { body.as_bytes() }) else {
-        return DmProtoError::invalid_local("invalid body slice");
-    };
-    match decode_color_profile(slice) {
-        Ok(m) => {
-            unsafe { *out_msg = m.into() };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_encode_mic_control(
-    msg: *const DmMicControlMessage,
-    out_bytes: *mut DmOwnedBytes,
-) -> DmProtoError {
-    if msg.is_null() || out_bytes.is_null() {
-        return DmProtoError::invalid_local("null pointer");
-    }
-    let m = match unsafe { (*msg).to_proto() } {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    match encode_mic_control(&m) {
-        Ok(buf) => {
-            unsafe { *out_bytes = DmOwnedBytes::from_vec(buf) };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_decode_mic_control(
-    body: DmSlice,
-    out_msg: *mut DmMicControlMessage,
-) -> DmProtoError {
-    if out_msg.is_null() {
-        return DmProtoError::invalid_local("null output pointer");
-    }
-    let Ok(slice) = (unsafe { body.as_bytes() }) else {
-        return DmProtoError::invalid_local("invalid body slice");
-    };
-    match decode_mic_control(slice) {
-        Ok(m) => {
-            unsafe { *out_msg = m.into() };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_encode_lan_video_config(
-    msg: *const DmLanVideoConfigMessage,
-    out_bytes: *mut DmOwnedBytes,
-) -> DmProtoError {
-    if msg.is_null() || out_bytes.is_null() {
-        return DmProtoError::invalid_local("null pointer");
-    }
-    let m = match unsafe { (*msg).to_proto() } {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    match encode_lan_video_config(&m) {
-        Ok(buf) => {
-            unsafe { *out_bytes = DmOwnedBytes::from_vec(buf) };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_decode_lan_video_config(
-    body: DmSlice,
-    out_msg: *mut DmLanVideoConfigMessage,
-) -> DmProtoError {
-    if out_msg.is_null() {
-        return DmProtoError::invalid_local("null output pointer");
-    }
-    let Ok(slice) = (unsafe { body.as_bytes() }) else {
-        return DmProtoError::invalid_local("invalid body slice");
-    };
-    match decode_lan_video_config(slice) {
-        Ok(m) => {
-            unsafe { *out_msg = m.into() };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_encode_lan_transport_feedback(
-    msg: *const DmLanTransportFeedbackMessage,
-    out_bytes: *mut DmOwnedBytes,
-) -> DmProtoError {
-    if msg.is_null() || out_bytes.is_null() {
-        return DmProtoError::invalid_local("null pointer");
-    }
-    let m: LanTransportFeedbackMessage = unsafe { (*msg).into() };
-    match encode_lan_transport_feedback(&m) {
-        Ok(buf) => {
-            unsafe { *out_bytes = DmOwnedBytes::from_vec(buf) };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_decode_lan_transport_feedback(
-    body: DmSlice,
-    out_msg: *mut DmLanTransportFeedbackMessage,
-) -> DmProtoError {
-    if out_msg.is_null() {
-        return DmProtoError::invalid_local("null output pointer");
-    }
-    let Ok(slice) = (unsafe { body.as_bytes() }) else {
-        return DmProtoError::invalid_local("invalid body slice");
-    };
-    match decode_lan_transport_feedback(slice) {
-        Ok(m) => {
-            unsafe { *out_msg = m.into() };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn dm_proto_encode_text_input(
     text: DmSlice,
     out_bytes: *mut DmOwnedBytes,
@@ -1631,68 +1689,6 @@ pub unsafe extern "C" fn dm_proto_decode_text_input(
     match decode_text_input(slice) {
         Ok(m) => {
             unsafe { *out_text = DmOwnedBytes::from_string(m.text) };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_encode_session_readiness(
-    msg: *const DmSessionReadinessMessage,
-    out_bytes: *mut DmOwnedBytes,
-) -> DmProtoError {
-    if msg.is_null() || out_bytes.is_null() {
-        return DmProtoError::invalid_local("null pointer");
-    }
-    let m = match unsafe { (*msg).to_proto() } {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    match encode_session_readiness(&m) {
-        Ok(buf) => {
-            unsafe { *out_bytes = DmOwnedBytes::from_vec(buf) };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_decode_session_readiness(
-    body: DmSlice,
-    out_msg: *mut DmSessionReadinessMessage,
-) -> DmProtoError {
-    if out_msg.is_null() {
-        return DmProtoError::invalid_local("null output pointer");
-    }
-    let Ok(slice) = (unsafe { body.as_bytes() }) else {
-        return DmProtoError::invalid_local("invalid body slice");
-    };
-    match decode_session_readiness(slice) {
-        Ok(m) => {
-            unsafe { *out_msg = m.into() };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_encode_input_share_control(
-    msg: *const DmInputShareControlMessage,
-    out_bytes: *mut DmOwnedBytes,
-) -> DmProtoError {
-    if msg.is_null() || out_bytes.is_null() {
-        return DmProtoError::invalid_local("null pointer");
-    }
-    let m = match unsafe { (*msg).to_proto() } {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    match encode_input_share_control(&m) {
-        Ok(buf) => {
-            unsafe { *out_bytes = DmOwnedBytes::from_vec(buf) };
             DmProtoError::OK
         }
         Err(e) => DmProtoError::from_proto(e),
@@ -1739,65 +1735,21 @@ pub unsafe extern "C" fn dm_proto_decode_input_share_control(
 // Name helpers
 // ---------------------------------------------------------------------------
 
-#[no_mangle]
-pub extern "C" fn dm_proto_stream_quality_preset_name(v: u8) -> DmSlice {
-    match stream_quality_preset_from_u8(v) {
-        Some(p) => DmSlice::from_str(stream_quality_preset_name(p)),
-        None => DmSlice::from_str("unknown"),
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn dm_proto_color_profile_mode_name(v: u8) -> DmSlice {
-    match color_profile_mode_from_u8(v) {
-        Some(m) => DmSlice::from_str(color_profile_mode_name(m)),
-        None => DmSlice::from_str("unknown"),
-    }
+dm_enum_name_opt! {
+    dm_proto_stream_quality_preset_name(stream_quality_preset_from_u8, stream_quality_preset_name);
+    dm_proto_color_profile_mode_name(color_profile_mode_from_u8, color_profile_mode_name);
+    dm_proto_mic_control_command_name(mic_control_command_from_u8, mic_control_command_name);
+    dm_proto_lan_fec_mode_name(lan_fec_mode_from_u8, lan_fec_mode_name);
+    dm_proto_readiness_stage_name(readiness_stage_from_u8, readiness_stage_name);
+    dm_proto_input_share_action_name(input_share_action_from_u8, input_share_action_name);
+    dm_proto_work_mode_name(work_mode_from_u8, work_mode_name);
+    dm_proto_session_failure_name(session_failure_from_u8, session_failure_name);
+    dm_proto_session_state_name(session_state_from_u8, session_state_name);
 }
 
 #[no_mangle]
 pub extern "C" fn dm_proto_dynamic_range_mode_name(v: u8) -> DmSlice {
     DmSlice::from_str(dynamic_range_mode_name(DynamicRangeMode::from_u8(v)))
-}
-
-#[no_mangle]
-pub extern "C" fn dm_proto_mic_control_command_name(v: u8) -> DmSlice {
-    match mic_control_command_from_u8(v) {
-        Some(c) => DmSlice::from_str(mic_control_command_name(c)),
-        None => DmSlice::from_str("unknown"),
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn dm_proto_lan_fec_mode_name(v: u8) -> DmSlice {
-    match lan_fec_mode_from_u8(v) {
-        Some(m) => DmSlice::from_str(lan_fec_mode_name(m)),
-        None => DmSlice::from_str("unknown"),
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn dm_proto_readiness_stage_name(v: u8) -> DmSlice {
-    match readiness_stage_from_u8(v) {
-        Some(s) => DmSlice::from_str(readiness_stage_name(s)),
-        None => DmSlice::from_str("unknown"),
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn dm_proto_input_share_action_name(v: u8) -> DmSlice {
-    match input_share_action_from_u8(v) {
-        Some(a) => DmSlice::from_str(input_share_action_name(a)),
-        None => DmSlice::from_str("unknown"),
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn dm_proto_work_mode_name(v: u8) -> DmSlice {
-    match work_mode_from_u8(v) {
-        Some(m) => DmSlice::from_str(work_mode_name(m)),
-        None => DmSlice::from_str("unknown"),
-    }
 }
 
 #[no_mangle]
@@ -1808,22 +1760,6 @@ pub extern "C" fn dm_proto_host_os_name(v: u8) -> DmSlice {
 #[no_mangle]
 pub extern "C" fn dm_proto_trackpad_backend_name(v: u8) -> DmSlice {
     DmSlice::from_str(trackpad_backend_name(trackpad_backend_from_u8(v)))
-}
-
-#[no_mangle]
-pub extern "C" fn dm_proto_session_failure_name(v: u8) -> DmSlice {
-    match session_failure_from_u8(v) {
-        Some(f) => DmSlice::from_str(session_failure_name(f)),
-        None => DmSlice::from_str("unknown"),
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn dm_proto_session_state_name(v: u8) -> DmSlice {
-    match session_state_from_u8(v) {
-        Some(s) => DmSlice::from_str(session_state_name(s)),
-        None => DmSlice::from_str("unknown"),
-    }
 }
 
 #[no_mangle]
@@ -1859,27 +1795,6 @@ pub unsafe extern "C" fn dm_proto_format_refresh_hz(raw: u16, out_text: *mut DmO
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn dm_proto_encode_capabilities(
-    caps: *const DmCapabilitySetView,
-    out_bytes: *mut DmOwnedBytes,
-) -> DmProtoError {
-    if caps.is_null() || out_bytes.is_null() {
-        return DmProtoError::invalid_local("null pointer");
-    }
-    let c = match unsafe { (*caps).to_proto() } {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    match encode_capabilities(&c) {
-        Ok(buf) => {
-            unsafe { *out_bytes = DmOwnedBytes::from_vec(buf) };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn dm_proto_decode_capabilities(
     bytes: DmSlice,
     ctx: *mut std::ffi::c_void,
@@ -1891,47 +1806,6 @@ pub unsafe extern "C" fn dm_proto_decode_capabilities(
     match decode_capabilities(slice) {
         Ok(caps) => {
             unsafe { emit_capability_set(&caps, ctx, on_caps) };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_encode_stream_profile(
-    profile: *const DmStreamProfile,
-    out_bytes: *mut DmOwnedBytes,
-) -> DmProtoError {
-    if profile.is_null() || out_bytes.is_null() {
-        return DmProtoError::invalid_local("null pointer");
-    }
-    let p = match unsafe { (*profile).to_proto() } {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    match encode_stream_profile(&p) {
-        Ok(buf) => {
-            unsafe { *out_bytes = DmOwnedBytes::from_vec(buf) };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_decode_stream_profile(
-    bytes: DmSlice,
-    out_profile: *mut DmStreamProfile,
-) -> DmProtoError {
-    if out_profile.is_null() {
-        return DmProtoError::invalid_local("null output pointer");
-    }
-    let Ok(slice) = (unsafe { bytes.as_bytes() }) else {
-        return DmProtoError::invalid_local("invalid slice");
-    };
-    match decode_stream_profile(slice) {
-        Ok(p) => {
-            unsafe { *out_profile = p.into() };
             DmProtoError::OK
         }
         Err(e) => DmProtoError::from_proto(e),
@@ -2007,26 +1881,6 @@ pub unsafe extern "C" fn dm_proto_encode_recovery_id(
     }
     unsafe { *out_bytes = DmOwnedBytes::from_vec(encode_recovery_id(recovery_id).to_vec()) };
     true
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_decode_recovery_id(
-    bytes: DmSlice,
-    out_recovery_id: *mut u32,
-) -> DmProtoError {
-    if out_recovery_id.is_null() {
-        return DmProtoError::invalid_local("null output pointer");
-    }
-    let Ok(slice) = (unsafe { bytes.as_bytes() }) else {
-        return DmProtoError::invalid_local("invalid slice");
-    };
-    match decode_recovery_id(slice) {
-        Ok(id) => {
-            unsafe { *out_recovery_id = id };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2203,18 +2057,12 @@ pub extern "C" fn dm_clipboard_reassembler_new() -> *mut DmClipboardReassembler 
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_clipboard_reassembler_free(ptr: *mut DmClipboardReassembler) {
-    if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
-    }
+dm_free_fn! {
+    dm_clipboard_reassembler_free(DmClipboardReassembler),
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_clipboard_reassembler_reset(ptr: *mut DmClipboardReassembler) {
-    if let Some(r) = unsafe { ptr.as_mut() } {
-        r.inner.reset();
-    }
+dm_handle_mut! {
+    dm_clipboard_reassembler_reset(ptr: DmClipboardReassembler) -> () = () => |r| { r.inner.reset(); }
 }
 
 #[no_mangle]
@@ -2281,59 +2129,6 @@ pub unsafe extern "C" fn dm_clipboard_reassembler_feed_encoded(
 // Clock sync codec & estimator
 // ---------------------------------------------------------------------------
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_encode_clock_message(
-    msg: *const DmClockMessage,
-    out_bytes: *mut DmOwnedBytes,
-) -> DmProtoError {
-    if msg.is_null() || out_bytes.is_null() {
-        return DmProtoError::invalid_local("null pointer");
-    }
-    let m = unsafe { *msg };
-    let Some(kind) = clock_kind_from_u8(m.kind) else {
-        return DmProtoError::invalid_local("invalid clock message kind");
-    };
-    match encode_clock_message(&ClockMessage {
-        kind,
-        t0_ns: m.t0_ns,
-        t1_ns: m.t1_ns,
-        t2_ns: m.t2_ns,
-    }) {
-        Ok(buf) => {
-            unsafe { *out_bytes = DmOwnedBytes::from_vec(buf.to_vec()) };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_decode_clock_message(
-    bytes: DmSlice,
-    out_msg: *mut DmClockMessage,
-) -> DmProtoError {
-    if out_msg.is_null() {
-        return DmProtoError::invalid_local("null output pointer");
-    }
-    let Ok(slice) = (unsafe { bytes.as_bytes() }) else {
-        return DmProtoError::invalid_local("invalid slice");
-    };
-    match decode_clock_message(slice) {
-        Ok(m) => {
-            unsafe {
-                *out_msg = DmClockMessage {
-                    kind: m.kind as u8,
-                    t0_ns: m.t0_ns,
-                    t1_ns: m.t1_ns,
-                    t2_ns: m.t2_ns,
-                };
-            }
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
 pub struct DmClockSyncEstimator {
     inner: ClockSyncEstimator,
 }
@@ -2345,11 +2140,8 @@ pub extern "C" fn dm_clock_sync_estimator_new() -> *mut DmClockSyncEstimator {
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_clock_sync_estimator_free(ptr: *mut DmClockSyncEstimator) {
-    if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
-    }
+dm_free_fn! {
+    dm_clock_sync_estimator_free(DmClockSyncEstimator),
 }
 
 #[no_mangle]
@@ -2368,21 +2160,11 @@ pub unsafe extern "C" fn dm_clock_sync_estimator_observe(
     })
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_clock_sync_estimator_estimate(
-    ptr: *const DmClockSyncEstimator,
-    out_est: *mut DmClockEstimate,
-) -> bool {
-    let (Some(e), Some(out)) = (unsafe { ptr.as_ref() }, unsafe { out_est.as_mut() }) else {
-        return false;
-    };
-    match e.inner.estimate() {
-        Some(est) => {
-            *out = (*est).into();
-            true
-        }
-        None => false,
-    }
+dm_opt_out_fn! {
+    dm_clock_sync_estimator_estimate(
+        ptr: *const DmClockSyncEstimator,
+        out_est: *mut DmClockEstimate,
+    ) [as_ref] => |e| e.inner.estimate(), |est| (*est).into();
 }
 
 // ---------------------------------------------------------------------------
@@ -2496,94 +2278,6 @@ pub struct DmTouchBarAppEntry {
     pub name: DmSlice,
 }
 
-fn tb_app_category_from_u8(v: u8) -> Option<TouchBarAppCategory> {
-    match v {
-        0 => Some(TouchBarAppCategory::General),
-        1 => Some(TouchBarAppCategory::Ide),
-        2 => Some(TouchBarAppCategory::Browser),
-        3 => Some(TouchBarAppCategory::Terminal),
-        4 => Some(TouchBarAppCategory::Media),
-        5 => Some(TouchBarAppCategory::Design),
-        6 => Some(TouchBarAppCategory::Office),
-        7 => Some(TouchBarAppCategory::Chat),
-        _ => None,
-    }
-}
-
-fn tb_ime_mode_from_u8(v: u8) -> Option<TouchBarImeMode> {
-    match v {
-        0 => Some(TouchBarImeMode::Unknown),
-        1 => Some(TouchBarImeMode::Ascii),
-        2 => Some(TouchBarImeMode::Zh),
-        3 => Some(TouchBarImeMode::Ja),
-        4 => Some(TouchBarImeMode::Ko),
-        5 => Some(TouchBarImeMode::Other),
-        _ => None,
-    }
-}
-
-fn tb_playback_state_from_u8(v: u8) -> Option<TouchBarPlaybackState> {
-    match v {
-        0 => Some(TouchBarPlaybackState::Stopped),
-        1 => Some(TouchBarPlaybackState::Playing),
-        2 => Some(TouchBarPlaybackState::Paused),
-        3 => Some(TouchBarPlaybackState::Buffering),
-        _ => None,
-    }
-}
-
-fn tb_art_format_from_u8(v: u8) -> Option<TouchBarArtFormat> {
-    match v {
-        1 => Some(TouchBarArtFormat::WebP),
-        2 => Some(TouchBarArtFormat::Jpeg),
-        3 => Some(TouchBarArtFormat::Png),
-        _ => None,
-    }
-}
-
-fn tb_action_kind_from_u8(v: u8) -> Option<TouchBarActionKind> {
-    match v {
-        1 => Some(TouchBarActionKind::SetVolumeAbsolute),
-        2 => Some(TouchBarActionKind::SetBrightnessAbsolute),
-        3 => Some(TouchBarActionKind::ToggleMute),
-        4 => Some(TouchBarActionKind::MediaPlayPause),
-        5 => Some(TouchBarActionKind::MediaNext),
-        6 => Some(TouchBarActionKind::MediaPrev),
-        7 => Some(TouchBarActionKind::MediaSeekMs),
-        8 => Some(TouchBarActionKind::CopyTextToClipboard),
-        9 => Some(TouchBarActionKind::SwitchInputMethod),
-        10 => Some(TouchBarActionKind::LockScreen),
-        11 => Some(TouchBarActionKind::TriggerScreenshot),
-        12 => Some(TouchBarActionKind::ActivateApp),
-        _ => None,
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_encode_touch_bar_subscribe(
-    msg: *const DmTouchBarSubscribeMessage,
-    out_bytes: *mut DmOwnedBytes,
-) -> DmProtoError {
-    if msg.is_null() || out_bytes.is_null() {
-        return DmProtoError::invalid_local("null pointer");
-    }
-    let m = unsafe { *msg };
-    match encode_touch_bar_subscribe(&TouchBarSubscribeMessage {
-        flags: m.flags,
-        feature_mask: m.feature_mask,
-        spectrum_hz: m.spectrum_hz,
-        spectrum_bands: m.spectrum_bands,
-        art_max_px: m.art_max_px,
-        system_stats_hz: m.system_stats_hz,
-    }) {
-        Ok(buf) => {
-            unsafe { *out_bytes = DmOwnedBytes::from_vec(buf) };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn dm_proto_decode_touch_bar_subscribe(
     body: DmSlice,
@@ -2607,218 +2301,6 @@ pub unsafe extern "C" fn dm_proto_decode_touch_bar_subscribe(
                     system_stats_hz: m.system_stats_hz,
                 };
             }
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_encode_touch_bar_system_state(
-    msg: *const DmTouchBarSystemStateMessage,
-    out_bytes: *mut DmOwnedBytes,
-) -> DmProtoError {
-    if msg.is_null() || out_bytes.is_null() {
-        return DmProtoError::invalid_local("null pointer");
-    }
-    let m = unsafe { *msg };
-    let Some(app_category) = tb_app_category_from_u8(m.app_category) else {
-        return DmProtoError::invalid_local("invalid app category");
-    };
-    let Some(ime_mode) = tb_ime_mode_from_u8(m.ime_mode) else {
-        return DmProtoError::invalid_local("invalid ime mode");
-    };
-    let (Ok(app_id), Ok(app_name), Ok(ime_label)) = (
-        unsafe { m.app_id.as_str() },
-        unsafe { m.app_name.as_str() },
-        unsafe { m.ime_label.as_str() },
-    ) else {
-        return DmProtoError::invalid_local("invalid utf-8");
-    };
-    let proto = TouchBarSystemStateMessage {
-        app_category,
-        state_flags: m.state_flags,
-        volume_pct: m.volume_pct,
-        brightness_pct: m.brightness_pct,
-        cpu_pct: m.cpu_pct,
-        mem_pct: m.mem_pct,
-        battery_pct: m.battery_pct,
-        ime_mode,
-        host_epoch_ms: m.host_epoch_ms,
-        app_id: app_id.to_string(),
-        app_name: app_name.to_string(),
-        ime_label: ime_label.to_string(),
-    };
-    match encode_touch_bar_system_state(&proto) {
-        Ok(buf) => {
-            unsafe { *out_bytes = DmOwnedBytes::from_vec(buf) };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_decode_touch_bar_system_state(
-    body: DmSlice,
-    ctx: *mut std::ffi::c_void,
-    on_msg: Option<
-        unsafe extern "C" fn(*mut std::ffi::c_void, *const DmTouchBarSystemStateMessage),
-    >,
-) -> DmProtoError {
-    let Ok(slice) = (unsafe { body.as_bytes() }) else {
-        return DmProtoError::invalid_local("invalid slice");
-    };
-    match decode_touch_bar_system_state(slice) {
-        Ok(m) => {
-            if let Some(cb) = on_msg {
-                let view = DmTouchBarSystemStateMessage {
-                    app_category: m.app_category as u8,
-                    state_flags: m.state_flags,
-                    volume_pct: m.volume_pct,
-                    brightness_pct: m.brightness_pct,
-                    cpu_pct: m.cpu_pct,
-                    mem_pct: m.mem_pct,
-                    battery_pct: m.battery_pct,
-                    ime_mode: m.ime_mode as u8,
-                    host_epoch_ms: m.host_epoch_ms,
-                    app_id: DmSlice::from_str(&m.app_id),
-                    app_name: DmSlice::from_str(&m.app_name),
-                    ime_label: DmSlice::from_str(&m.ime_label),
-                };
-                unsafe { cb(ctx, &view) };
-            }
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_encode_touch_bar_media_state(
-    msg: *const DmTouchBarMediaStateMessage,
-    out_bytes: *mut DmOwnedBytes,
-) -> DmProtoError {
-    if msg.is_null() || out_bytes.is_null() {
-        return DmProtoError::invalid_local("null pointer");
-    }
-    let m = unsafe { *msg };
-    let Some(playback_state) = tb_playback_state_from_u8(m.playback_state) else {
-        return DmProtoError::invalid_local("invalid playback state");
-    };
-    let (Ok(title), Ok(artist), Ok(album), Ok(source_app)) = (
-        unsafe { m.title.as_str() },
-        unsafe { m.artist.as_str() },
-        unsafe { m.album.as_str() },
-        unsafe { m.source_app.as_str() },
-    ) else {
-        return DmProtoError::invalid_local("invalid utf-8");
-    };
-    let proto = TouchBarMediaStateMessage {
-        playback_state,
-        media_flags: m.media_flags,
-        track_id: m.track_id,
-        duration_ms: m.duration_ms,
-        position_ms: m.position_ms,
-        playback_rate_x1000: m.playback_rate_x1000,
-        anchor_host_us: m.anchor_host_us,
-        title: title.to_string(),
-        artist: artist.to_string(),
-        album: album.to_string(),
-        source_app: source_app.to_string(),
-    };
-    match encode_touch_bar_media_state(&proto) {
-        Ok(buf) => {
-            unsafe { *out_bytes = DmOwnedBytes::from_vec(buf) };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_decode_touch_bar_media_state(
-    body: DmSlice,
-    ctx: *mut std::ffi::c_void,
-    on_msg: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *const DmTouchBarMediaStateMessage)>,
-) -> DmProtoError {
-    let Ok(slice) = (unsafe { body.as_bytes() }) else {
-        return DmProtoError::invalid_local("invalid slice");
-    };
-    match decode_touch_bar_media_state(slice) {
-        Ok(m) => {
-            if let Some(cb) = on_msg {
-                let view = DmTouchBarMediaStateMessage {
-                    playback_state: m.playback_state as u8,
-                    media_flags: m.media_flags,
-                    track_id: m.track_id,
-                    duration_ms: m.duration_ms,
-                    position_ms: m.position_ms,
-                    playback_rate_x1000: m.playback_rate_x1000,
-                    anchor_host_us: m.anchor_host_us,
-                    title: DmSlice::from_str(&m.title),
-                    artist: DmSlice::from_str(&m.artist),
-                    album: DmSlice::from_str(&m.album),
-                    source_app: DmSlice::from_str(&m.source_app),
-                };
-                unsafe { cb(ctx, &view) };
-            }
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_encode_touch_bar_lyric_state(
-    msg: *const DmTouchBarLyricStateMessage,
-    out_bytes: *mut DmOwnedBytes,
-) -> DmProtoError {
-    if msg.is_null() || out_bytes.is_null() {
-        return DmProtoError::invalid_local("null pointer");
-    }
-    let m = unsafe { *msg };
-    let (Ok(text), Ok(sub_text), Ok(next_text)) = (
-        unsafe { m.text.as_str() },
-        unsafe { m.sub_text.as_str() },
-        unsafe { m.next_text.as_str() },
-    ) else {
-        return DmProtoError::invalid_local("invalid utf-8");
-    };
-    if m.word_spans_len > 0
-        && (m.word_spans.is_null()
-            || !is_valid_slice_len::<DmTouchBarLyricWordSpan>(
-                m.word_spans_len,
-                K_TB_MAX_LYRIC_WORD_SPANS,
-            ))
-    {
-        return DmProtoError::invalid_local("invalid word_spans slice");
-    }
-    let mut word_spans = Vec::with_capacity(m.word_spans_len);
-    if m.word_spans_len > 0 {
-        let s = unsafe { std::slice::from_raw_parts(m.word_spans, m.word_spans_len) };
-        for w in s {
-            word_spans.push(TouchBarLyricWordSpan {
-                offset_ms: w.offset_ms,
-                duration_x10_ms: w.duration_x10_ms,
-                utf8_byte_len: w.utf8_byte_len,
-            });
-        }
-    }
-    let proto = TouchBarLyricStateMessage {
-        lyric_flags: m.lyric_flags,
-        track_id: m.track_id,
-        line_index: m.line_index,
-        line_start_ms: m.line_start_ms,
-        line_end_ms: m.line_end_ms,
-        text: text.to_string(),
-        sub_text: sub_text.to_string(),
-        next_text: next_text.to_string(),
-        word_spans,
-    };
-    match encode_touch_bar_lyric_state(&proto) {
-        Ok(buf) => {
-            unsafe { *out_bytes = DmOwnedBytes::from_vec(buf) };
             DmProtoError::OK
         }
         Err(e) => DmProtoError::from_proto(e),
@@ -2855,11 +2337,7 @@ pub unsafe extern "C" fn dm_proto_decode_touch_bar_lyric_state(
                     text: DmSlice::from_str(&m.text),
                     sub_text: DmSlice::from_str(&m.sub_text),
                     next_text: DmSlice::from_str(&m.next_text),
-                    word_spans: if spans.is_empty() {
-                        ptr::null()
-                    } else {
-                        spans.as_ptr()
-                    },
+                    word_spans: slice_ptr(&spans),
                     word_spans_len: spans.len(),
                 };
                 unsafe { cb(ctx, &view) };
@@ -2870,177 +2348,76 @@ pub unsafe extern "C" fn dm_proto_decode_touch_bar_lyric_state(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_encode_touch_bar_media_art(
-    msg: *const DmTouchBarMediaArtMessage,
-    out_bytes: *mut DmOwnedBytes,
-) -> DmProtoError {
-    if msg.is_null() || out_bytes.is_null() {
-        return DmProtoError::invalid_local("null pointer");
-    }
-    let m = unsafe { *msg };
-    let Some(image_format) = tb_art_format_from_u8(m.image_format) else {
-        return DmProtoError::invalid_local("invalid art format");
-    };
-    let Ok(image_bytes) = (unsafe { m.image_bytes.as_bytes() }) else {
-        return DmProtoError::invalid_local("invalid image bytes");
-    };
-    let proto = TouchBarMediaArtMessage {
-        image_format,
-        width: m.width,
-        height: m.height,
-        accent_r: m.accent_r,
-        accent_g: m.accent_g,
-        accent_b: m.accent_b,
-        track_id: m.track_id,
-        image_bytes: image_bytes.to_vec(),
-    };
-    match encode_touch_bar_media_art(&proto) {
-        Ok(buf) => {
-            unsafe { *out_bytes = DmOwnedBytes::from_vec(buf) };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_decode_touch_bar_media_art(
-    body: DmSlice,
-    ctx: *mut std::ffi::c_void,
-    on_msg: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *const DmTouchBarMediaArtMessage)>,
-) -> DmProtoError {
-    let Ok(slice) = (unsafe { body.as_bytes() }) else {
-        return DmProtoError::invalid_local("invalid slice");
-    };
-    match decode_touch_bar_media_art(slice) {
-        Ok(m) => {
-            if let Some(cb) = on_msg {
-                let view = DmTouchBarMediaArtMessage {
-                    image_format: m.image_format as u8,
-                    width: m.width,
-                    height: m.height,
-                    accent_r: m.accent_r,
-                    accent_g: m.accent_g,
-                    accent_b: m.accent_b,
-                    track_id: m.track_id,
-                    image_bytes: DmSlice::from_bytes(&m.image_bytes),
-                };
-                unsafe { cb(ctx, &view) };
-            }
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_encode_touch_bar_spectrum(
-    msg: *const DmTouchBarSpectrumMessage,
-    out_bytes: *mut DmOwnedBytes,
-) -> DmProtoError {
-    if msg.is_null() || out_bytes.is_null() {
-        return DmProtoError::invalid_local("null pointer");
-    }
-    let m = unsafe { *msg };
-    let Ok(bands) = (unsafe { m.bands.as_bytes() }) else {
-        return DmProtoError::invalid_local("invalid bands slice");
-    };
-    let proto = TouchBarSpectrumMessage {
-        peak_level: m.peak_level,
-        flags: m.flags,
-        frame_seq: m.frame_seq,
-        bands: bands.to_vec(),
-    };
-    match encode_touch_bar_spectrum(&proto) {
-        Ok(buf) => {
-            unsafe { *out_bytes = DmOwnedBytes::from_vec(buf) };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_decode_touch_bar_spectrum(
-    body: DmSlice,
-    ctx: *mut std::ffi::c_void,
-    on_msg: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *const DmTouchBarSpectrumMessage)>,
-) -> DmProtoError {
-    let Ok(slice) = (unsafe { body.as_bytes() }) else {
-        return DmProtoError::invalid_local("invalid slice");
-    };
-    match decode_touch_bar_spectrum(slice) {
-        Ok(m) => {
-            if let Some(cb) = on_msg {
-                let view = DmTouchBarSpectrumMessage {
-                    peak_level: m.peak_level,
-                    flags: m.flags,
-                    frame_seq: m.frame_seq,
-                    bands: DmSlice::from_bytes(&m.bands),
-                };
-                unsafe { cb(ctx, &view) };
-            }
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_encode_touch_bar_action(
-    msg: *const DmTouchBarActionMessage,
-    out_bytes: *mut DmOwnedBytes,
-) -> DmProtoError {
-    if msg.is_null() || out_bytes.is_null() {
-        return DmProtoError::invalid_local("null pointer");
-    }
-    let m = unsafe { *msg };
-    let Some(action_kind) = tb_action_kind_from_u8(m.action_kind) else {
-        return DmProtoError::invalid_local("invalid action kind");
-    };
-    let Ok(payload) = (unsafe { m.payload.as_str() }) else {
-        return DmProtoError::invalid_local("invalid utf-8 payload");
-    };
-    let proto = TouchBarActionMessage {
-        action_kind,
-        flags: m.flags,
-        param_i32: m.param_i32,
-        payload: payload.to_string(),
-    };
-    match encode_touch_bar_action(&proto) {
-        Ok(buf) => {
-            unsafe { *out_bytes = DmOwnedBytes::from_vec(buf) };
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_proto_decode_touch_bar_action(
-    body: DmSlice,
-    ctx: *mut std::ffi::c_void,
-    on_msg: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *const DmTouchBarActionMessage)>,
-) -> DmProtoError {
-    let Ok(slice) = (unsafe { body.as_bytes() }) else {
-        return DmProtoError::invalid_local("invalid slice");
-    };
-    match decode_touch_bar_action(slice) {
-        Ok(m) => {
-            if let Some(cb) = on_msg {
-                let view = DmTouchBarActionMessage {
-                    action_kind: m.action_kind as u8,
-                    flags: m.flags,
-                    param_i32: m.param_i32,
-                    payload: DmSlice::from_str(&m.payload),
-                };
-                unsafe { cb(ctx, &view) };
-            }
-            DmProtoError::OK
-        }
-        Err(e) => DmProtoError::from_proto(e),
-    }
+dm_proto_decode_cb! {
+    dm_proto_decode_touch_bar_system_state {
+        c_type: DmTouchBarSystemStateMessage,
+        decode: decode_touch_bar_system_state,
+        convert: |m| DmTouchBarSystemStateMessage {
+            app_category: m.app_category as u8,
+            state_flags: m.state_flags,
+            volume_pct: m.volume_pct,
+            brightness_pct: m.brightness_pct,
+            cpu_pct: m.cpu_pct,
+            mem_pct: m.mem_pct,
+            battery_pct: m.battery_pct,
+            ime_mode: m.ime_mode as u8,
+            host_epoch_ms: m.host_epoch_ms,
+            app_id: DmSlice::from_str(&m.app_id),
+            app_name: DmSlice::from_str(&m.app_name),
+            ime_label: DmSlice::from_str(&m.ime_label),
+        },
+    },
+    dm_proto_decode_touch_bar_media_state {
+        c_type: DmTouchBarMediaStateMessage,
+        decode: decode_touch_bar_media_state,
+        convert: |m| DmTouchBarMediaStateMessage {
+            playback_state: m.playback_state as u8,
+            media_flags: m.media_flags,
+            track_id: m.track_id,
+            duration_ms: m.duration_ms,
+            position_ms: m.position_ms,
+            playback_rate_x1000: m.playback_rate_x1000,
+            anchor_host_us: m.anchor_host_us,
+            title: DmSlice::from_str(&m.title),
+            artist: DmSlice::from_str(&m.artist),
+            album: DmSlice::from_str(&m.album),
+            source_app: DmSlice::from_str(&m.source_app),
+        },
+    },
+    dm_proto_decode_touch_bar_media_art {
+        c_type: DmTouchBarMediaArtMessage,
+        decode: decode_touch_bar_media_art,
+        convert: |m| DmTouchBarMediaArtMessage {
+            image_format: m.image_format as u8,
+            width: m.width,
+            height: m.height,
+            accent_r: m.accent_r,
+            accent_g: m.accent_g,
+            accent_b: m.accent_b,
+            track_id: m.track_id,
+            image_bytes: DmSlice::from_bytes(&m.image_bytes),
+        },
+    },
+    dm_proto_decode_touch_bar_spectrum {
+        c_type: DmTouchBarSpectrumMessage,
+        decode: decode_touch_bar_spectrum,
+        convert: |m| DmTouchBarSpectrumMessage {
+            peak_level: m.peak_level,
+            flags: m.flags,
+            frame_seq: m.frame_seq,
+            bands: DmSlice::from_bytes(&m.bands),
+        },
+    },
+    dm_proto_decode_touch_bar_action {
+        c_type: DmTouchBarActionMessage,
+        decode: decode_touch_bar_action,
+        convert: |m| DmTouchBarActionMessage {
+            action_kind: m.action_kind as u8,
+            flags: m.flags,
+            param_i32: m.param_i32,
+            payload: DmSlice::from_str(&m.payload),
+        },
+    },
 }
 
 #[no_mangle]

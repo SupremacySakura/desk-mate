@@ -731,7 +731,9 @@ void copy_utf8_to_clipboard(std::string_view text) {
   CloseClipboard();
 }
 
-bool read_master_volume(std::uint8_t& volume_pct, bool& muted) {
+#ifdef _WIN32
+bool get_default_render_endpoint_volume(
+    ComRef<IAudioEndpointVolume>& ep) {
   ComRef<IMMDeviceEnumerator> enumerator;
   if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
                               CLSCTX_ALL, IID_PPV_ARGS(enumerator.put())))) {
@@ -742,9 +744,15 @@ bool read_master_volume(std::uint8_t& volume_pct, bool& muted) {
                                                  device.put()))) {
     return false;
   }
+  return SUCCEEDED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL,
+                                    nullptr,
+                                    reinterpret_cast<void**>(ep.put())));
+}
+#endif
+
+bool read_master_volume(std::uint8_t& volume_pct, bool& muted) {
   ComRef<IAudioEndpointVolume> ep;
-  if (FAILED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL,
-                              nullptr, reinterpret_cast<void**>(ep.put())))) {
+  if (!get_default_render_endpoint_volume(ep)) {
     return false;
   }
   float scalar = 0.0f;
@@ -761,19 +769,8 @@ bool read_master_volume(std::uint8_t& volume_pct, bool& muted) {
 
 void set_master_volume_pct(std::int32_t pct) {
   const float scalar = std::clamp(static_cast<float>(pct) / 100.0f, 0.0f, 1.0f);
-  ComRef<IMMDeviceEnumerator> enumerator;
-  if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
-                              CLSCTX_ALL, IID_PPV_ARGS(enumerator.put())))) {
-    return;
-  }
-  ComRef<IMMDevice> device;
-  if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole,
-                                                 device.put()))) {
-    return;
-  }
   ComRef<IAudioEndpointVolume> ep;
-  if (FAILED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL,
-                              nullptr, reinterpret_cast<void**>(ep.put())))) {
+  if (!get_default_render_endpoint_volume(ep)) {
     return;
   }
   (void)ep->SetMasterVolumeLevelScalar(scalar, nullptr);
@@ -783,19 +780,8 @@ void set_master_volume_pct(std::int32_t pct) {
 }
 
 void toggle_master_mute() {
-  ComRef<IMMDeviceEnumerator> enumerator;
-  if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
-                              CLSCTX_ALL, IID_PPV_ARGS(enumerator.put())))) {
-    return;
-  }
-  ComRef<IMMDevice> device;
-  if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole,
-                                                 device.put()))) {
-    return;
-  }
   ComRef<IAudioEndpointVolume> ep;
-  if (FAILED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL,
-                              nullptr, reinterpret_cast<void**>(ep.put())))) {
+  if (!get_default_render_endpoint_volume(ep)) {
     return;
   }
   BOOL is_muted = FALSE;

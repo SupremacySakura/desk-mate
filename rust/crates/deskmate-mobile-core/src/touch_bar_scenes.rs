@@ -866,46 +866,58 @@ fn normalize_category_list(raw: Vec<i32>) -> Vec<i32> {
     out
 }
 
+macro_rules! sc {
+    ($id:expr, $label:expr, $icon:expr, $accent:expr, $primary:expr, $mods:expr, $usage:expr) => {
+        sc!($id, $label, $icon, $accent, $primary, $mods, $usage, None)
+    };
+    (
+        $id:expr, $label:expr, $icon:expr, $accent:expr, $primary:expr, $mods:expr, $usage:expr,
+        $win:expr
+    ) => {
+        TouchBarSlot::shortcut(
+            $id,
+            $label,
+            $icon,
+            $accent,
+            $primary,
+            $mods,
+            $usage,
+            $win.map(|(m, u)| WinOverride::new(m, u)),
+        )
+    };
+}
+
+macro_rules! sys {
+    ($id:expr, $label:expr, $icon:expr, $accent:expr, $kind:expr) => {
+        TouchBarSlot::system_action($id, $label, $icon, $accent, $kind)
+    };
+}
+
 fn default_fallback_slots(scene_id: &str) -> Vec<TouchBarSlot> {
-    vec![
-        TouchBarSlot::shortcut(
-            &format!("{scene_id}_undo"),
-            "撤销",
-            "back",
+    let mut slots = Vec::with_capacity(4);
+    for (suffix, label, icon, usage) in [
+        ("undo", "撤销", "back", 0x1D),
+        ("copy", "复制", "copy", 0x06),
+        ("paste", "粘贴", "edit", 0x19),
+    ] {
+        slots.push(sc!(
+            format!("{scene_id}_{suffix}").as_str(),
+            label,
+            icon,
             ACCENT_NEUTRAL,
             true,
             0,
-            0x1D,
-            None,
-        ),
-        TouchBarSlot::shortcut(
-            &format!("{scene_id}_copy"),
-            "复制",
-            "copy",
-            ACCENT_NEUTRAL,
-            true,
-            0,
-            0x06,
-            None,
-        ),
-        TouchBarSlot::shortcut(
-            &format!("{scene_id}_paste"),
-            "粘贴",
-            "edit",
-            ACCENT_NEUTRAL,
-            true,
-            0,
-            0x19,
-            None,
-        ),
-        TouchBarSlot::system_action(
-            &format!("{scene_id}_shot"),
-            "截屏",
-            "screenshot",
-            ACCENT_COBALT,
-            TB_ACTION_TRIGGER_SCREENSHOT,
-        ),
-    ]
+            usage
+        ));
+    }
+    slots.push(sys!(
+        format!("{scene_id}_shot").as_str(),
+        "截屏",
+        "screenshot",
+        ACCENT_COBALT,
+        TB_ACTION_TRIGGER_SCREENSHOT
+    ));
+    slots
 }
 
 fn normalize_slots(raw: Vec<TouchBarSlot>, scene_id: &str) -> Vec<TouchBarSlot> {
@@ -928,160 +940,89 @@ fn normalize_slots(raw: Vec<TouchBarSlot>, scene_id: &str) -> Vec<TouchBarSlot> 
 // =========================================================================
 
 pub fn create_built_in_scene(scene_id: &str) -> Option<TouchBarScene> {
-    match scene_id {
-        SCENE_ID_GENERAL => Some(TouchBarScene::new(
-            SCENE_ID_GENERAL,
+    let (name, categories, slots): (&str, Vec<i32>, Vec<TouchBarSlot>) = match scene_id {
+        SCENE_ID_GENERAL => (
             "通用效率",
-            true,
-            true,
-            Vec::new(),
             vec![0, 6, 7],
             vec![
-                TouchBarSlot::shortcut(
-                    "gen_undo",
-                    "撤销",
-                    "back",
-                    ACCENT_NEUTRAL,
-                    true,
-                    0,
-                    0x1D,
-                    None,
-                ),
-                TouchBarSlot::shortcut(
-                    "gen_all",
-                    "全选",
-                    "check",
-                    ACCENT_NEUTRAL,
-                    true,
-                    0,
-                    0x04,
-                    None,
-                ),
-                TouchBarSlot::shortcut(
-                    "gen_copy",
-                    "复制",
-                    "copy",
-                    ACCENT_NEUTRAL,
-                    true,
-                    0,
-                    0x06,
-                    None,
-                ),
-                TouchBarSlot::shortcut(
-                    "gen_paste",
-                    "粘贴",
-                    "edit",
-                    ACCENT_NEUTRAL,
-                    true,
-                    0,
-                    0x19,
-                    None,
-                ),
-                TouchBarSlot::system_action(
+                sc!("gen_undo", "撤销", "back", ACCENT_NEUTRAL, true, 0, 0x1D),
+                sc!("gen_all", "全选", "check", ACCENT_NEUTRAL, true, 0, 0x04),
+                sc!("gen_copy", "复制", "copy", ACCENT_NEUTRAL, true, 0, 0x06),
+                sc!("gen_paste", "粘贴", "edit", ACCENT_NEUTRAL, true, 0, 0x19),
+                sys!(
                     "gen_shot",
                     "截屏",
                     "screenshot",
                     ACCENT_COBALT,
-                    TB_ACTION_TRIGGER_SCREENSHOT,
+                    TB_ACTION_TRIGGER_SCREENSHOT
                 ),
-                TouchBarSlot::system_action(
+                sys!(
                     "gen_lock",
                     "锁屏",
                     "power",
                     ACCENT_CORAL,
-                    TB_ACTION_LOCK_SCREEN,
+                    TB_ACTION_LOCK_SCREEN
                 ),
             ],
-        )),
-        SCENE_ID_IDE => Some(TouchBarScene::new(
-            SCENE_ID_IDE,
+        ),
+        SCENE_ID_IDE => (
             "IDE 开发",
-            true,
-            true,
-            Vec::new(),
             vec![1, 3],
             vec![
-                TouchBarSlot::shortcut(
+                sc!(
                     "ide_cmd",
                     "命令面板",
                     "settings",
                     ACCENT_COBALT,
                     true,
                     HID_MOD_SHIFT,
-                    0x13,
-                    None,
+                    0x13
                 ),
-                TouchBarSlot::shortcut(
+                sc!(
                     "ide_find",
                     "页内搜索",
                     "info",
                     ACCENT_NEUTRAL,
                     true,
                     0,
-                    0x09,
-                    None,
+                    0x09
                 ),
-                TouchBarSlot::shortcut(
+                sc!(
                     "ide_grep",
                     "全局搜索",
                     "display",
                     ACCENT_NEUTRAL,
                     true,
                     HID_MOD_SHIFT,
-                    0x09,
-                    None,
+                    0x09
                 ),
-                TouchBarSlot::shortcut(
-                    "ide_run",
-                    "运行",
-                    "play",
-                    ACCENT_EMERALD,
-                    false,
-                    0,
-                    0x3E,
-                    None,
-                ),
-                TouchBarSlot::shortcut(
+                sc!("ide_run", "运行", "play", ACCENT_EMERALD, false, 0, 0x3E),
+                sc!(
                     "ide_term",
                     "终端",
                     "performance",
                     ACCENT_NEUTRAL,
                     false,
                     HID_MOD_CTRL,
-                    0x35,
-                    None,
+                    0x35
                 ),
-                TouchBarSlot::shortcut(
+                sc!(
                     "ide_fmt",
                     "格式化",
                     "edit",
                     ACCENT_NEUTRAL,
                     false,
                     HID_MOD_SHIFT | HID_MOD_ALT,
-                    0x09,
-                    None,
+                    0x09
                 ),
-                TouchBarSlot::shortcut(
-                    "ide_cmt",
-                    "注释",
-                    "check",
-                    ACCENT_NEUTRAL,
-                    true,
-                    0,
-                    0x38,
-                    None,
-                ),
+                sc!("ide_cmt", "注释", "check", ACCENT_NEUTRAL, true, 0, 0x38),
             ],
-        )),
-        SCENE_ID_BROWSER => Some(TouchBarScene::new(
-            SCENE_ID_BROWSER,
+        ),
+        SCENE_ID_BROWSER => (
             "浏览器",
-            true,
-            true,
-            Vec::new(),
             vec![2],
             vec![
-                TouchBarSlot::shortcut(
+                sc!(
                     "br_back",
                     "后退",
                     "arrow-left",
@@ -1089,9 +1030,9 @@ pub fn create_built_in_scene(scene_id: &str) -> Option<TouchBarScene> {
                     true,
                     0,
                     0x2F,
-                    Some(WinOverride::new(HID_MOD_ALT, 0x50)),
+                    Some((HID_MOD_ALT, 0x50))
                 ),
-                TouchBarSlot::shortcut(
+                sc!(
                     "br_fwd",
                     "前进",
                     "arrow-right",
@@ -1099,101 +1040,69 @@ pub fn create_built_in_scene(scene_id: &str) -> Option<TouchBarScene> {
                     true,
                     0,
                     0x30,
-                    Some(WinOverride::new(HID_MOD_ALT, 0x4F)),
+                    Some((HID_MOD_ALT, 0x4F))
                 ),
-                TouchBarSlot::shortcut(
+                sc!(
                     "br_reload",
                     "刷新",
                     "refresh",
                     ACCENT_NEUTRAL,
                     true,
                     0,
-                    0x15,
-                    None,
+                    0x15
                 ),
-                TouchBarSlot::shortcut(
-                    "br_new",
-                    "新标签",
-                    "display",
-                    ACCENT_COBALT,
-                    true,
-                    0,
-                    0x17,
-                    None,
-                ),
-                TouchBarSlot::shortcut(
-                    "br_close",
-                    "关标签",
-                    "power",
-                    ACCENT_NEUTRAL,
-                    true,
-                    0,
-                    0x1A,
-                    None,
-                ),
-                TouchBarSlot::shortcut(
-                    "br_addr",
-                    "地址栏",
-                    "edit",
-                    ACCENT_NEUTRAL,
-                    true,
-                    0,
-                    0x0F,
-                    None,
-                ),
+                sc!("br_new", "新标签", "display", ACCENT_COBALT, true, 0, 0x17),
+                sc!("br_close", "关标签", "power", ACCENT_NEUTRAL, true, 0, 0x1A),
+                sc!("br_addr", "地址栏", "edit", ACCENT_NEUTRAL, true, 0, 0x0F),
             ],
-        )),
-        SCENE_ID_MEDIA_EDIT => Some(TouchBarScene::new(
-            SCENE_ID_MEDIA_EDIT,
+        ),
+        SCENE_ID_MEDIA_EDIT => (
             "媒体与剪辑",
-            true,
-            true,
-            Vec::new(),
             vec![4, 5],
             vec![
-                TouchBarSlot::system_action(
+                sys!(
                     "me_play",
                     "播停",
                     "play",
                     ACCENT_EMERALD,
-                    TB_ACTION_MEDIA_PLAY_PAUSE,
+                    TB_ACTION_MEDIA_PLAY_PAUSE
                 ),
-                TouchBarSlot::system_action(
+                sys!(
                     "me_mute",
                     "静音",
                     "audio-off",
                     ACCENT_NEUTRAL,
-                    TB_ACTION_TOGGLE_MUTE,
+                    TB_ACTION_TOGGLE_MUTE
                 ),
-                TouchBarSlot::system_action(
+                sys!(
                     "me_prev",
                     "上一首",
                     "skip-back",
                     ACCENT_NEUTRAL,
-                    TB_ACTION_MEDIA_PREV,
+                    TB_ACTION_MEDIA_PREV
                 ),
-                TouchBarSlot::system_action(
+                sys!(
                     "me_next",
                     "下一首",
                     "skip-forward",
                     ACCENT_NEUTRAL,
-                    TB_ACTION_MEDIA_NEXT,
+                    TB_ACTION_MEDIA_NEXT
                 ),
-                TouchBarSlot::shortcut("me_cut", "剪切", "edit", ACCENT_AMBER, true, 0, 0x1B, None),
-                TouchBarSlot::shortcut(
-                    "me_undo",
-                    "撤销",
-                    "back",
-                    ACCENT_NEUTRAL,
-                    true,
-                    0,
-                    0x1D,
-                    None,
-                ),
+                sc!("me_cut", "剪切", "edit", ACCENT_AMBER, true, 0, 0x1B),
+                sc!("me_undo", "撤销", "back", ACCENT_NEUTRAL, true, 0, 0x1D),
             ],
-        )),
-        _ => None,
-    }
+        ),
+        _ => return None,
+    };
+    Some(TouchBarScene::new(
+        scene_id,
+        name,
+        true,
+        true,
+        Vec::new(),
+        categories,
+        slots,
+    ))
 }
 
 pub fn create_default_built_in_scenes() -> Vec<TouchBarScene> {
@@ -1598,125 +1507,80 @@ pub fn format_slot_hint(slot: &TouchBarSlot, is_mac_layout: bool) -> String {
 // =========================================================================
 
 pub fn serialize_config(config: &TouchBarConfig) -> String {
-    let mut out = String::with_capacity(1024);
-    out.push_str("{\"schemaVersion\":");
-    out.push_str(&SCHEMA_VERSION.to_string());
-    out.push_str(",\"defaultSceneId\":");
-    mini_json::push_json_string(&mut out, &config.default_scene_id);
-    out.push_str(",\"pinnedSceneId\":");
-    mini_json::push_json_string(&mut out, &config.pinned_scene_id);
-    out.push_str(",\"preferAppSceneOverLyrics\":");
-    out.push_str(if config.prefer_app_scene_over_lyrics {
-        "true"
-    } else {
-        "false"
-    });
-    out.push_str(",\"scenes\":[");
-    for (i, scene) in config.scenes.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+    let mut w = mini_json::JsonWriter::with_capacity(1024);
+    w.begin_object();
+    w.i64("schemaVersion", i64::from(SCHEMA_VERSION));
+    w.str("defaultSceneId", &config.default_scene_id);
+    w.str("pinnedSceneId", &config.pinned_scene_id);
+    w.bool(
+        "preferAppSceneOverLyrics",
+        config.prefer_app_scene_over_lyrics,
+    );
+    w.key("scenes");
+    w.begin_array();
+    for scene in &config.scenes {
+        w.begin_object();
+        w.str("id", &scene.id);
+        w.str("name", &scene.name);
+        w.bool("isBuiltIn", scene.is_built_in);
+        w.bool("autoSwitchEnabled", scene.auto_switch_enabled);
+        w.str_array("autoMatchAppIds", &scene.auto_match_app_ids);
+        w.key("autoMatchCategories");
+        w.begin_array();
+        for &cat in &scene.auto_match_categories {
+            w.raw_i64(i64::from(cat));
         }
-        out.push_str("{\"id\":");
-        mini_json::push_json_string(&mut out, &scene.id);
-        out.push_str(",\"name\":");
-        mini_json::push_json_string(&mut out, &scene.name);
-        out.push_str(",\"isBuiltIn\":");
-        out.push_str(if scene.is_built_in { "true" } else { "false" });
-        out.push_str(",\"autoSwitchEnabled\":");
-        out.push_str(if scene.auto_switch_enabled {
-            "true"
-        } else {
-            "false"
-        });
-        out.push_str(",\"autoMatchAppIds\":[");
-        for (j, app_id) in scene.auto_match_app_ids.iter().enumerate() {
-            if j > 0 {
-                out.push(',');
-            }
-            mini_json::push_json_string(&mut out, app_id);
-        }
-        out.push_str("],\"autoMatchCategories\":[");
-        for (j, cat) in scene.auto_match_categories.iter().enumerate() {
-            if j > 0 {
-                out.push(',');
-            }
-            out.push_str(&cat.to_string());
-        }
-        out.push_str("],\"slots\":[");
-        for (j, slot) in scene.slots.iter().enumerate() {
-            if j > 0 {
-                out.push(',');
-            }
-            out.push_str("{\"id\":");
-            mini_json::push_json_string(&mut out, &slot.id);
-            out.push_str(",\"label\":");
-            mini_json::push_json_string(&mut out, &slot.label);
-            out.push_str(",\"icon\":");
-            mini_json::push_json_string(&mut out, &slot.icon);
-            out.push_str(",\"accentColor\":");
-            mini_json::push_json_string(&mut out, &slot.accent_color);
-            out.push_str(",\"actionType\":");
-            mini_json::push_json_string(&mut out, &slot.action_type);
-            out.push_str(",\"usePrimaryMod\":");
-            out.push_str(if slot.use_primary_mod {
-                "true"
-            } else {
-                "false"
-            });
-            out.push_str(",\"modMask\":");
-            out.push_str(&slot.mod_mask.to_string());
-            out.push_str(",\"hidUsage\":");
-            out.push_str(&slot.hid_usage.to_string());
-            // Omit winOverride entirely when None.
+        w.end_array();
+        w.key("slots");
+        w.begin_array();
+        for slot in &scene.slots {
+            w.begin_object();
+            w.str("id", &slot.id);
+            w.str("label", &slot.label);
+            w.str("icon", &slot.icon);
+            w.str("accentColor", &slot.accent_color);
+            w.str("actionType", &slot.action_type);
+            w.bool("usePrimaryMod", slot.use_primary_mod);
+            w.i64("modMask", i64::from(slot.mod_mask));
+            w.i64("hidUsage", i64::from(slot.hid_usage));
             if let Some(win) = slot.win_override {
-                out.push_str(",\"winOverride\":{\"modMask\":");
-                out.push_str(&win.mod_mask.to_string());
-                out.push_str(",\"hidUsage\":");
-                out.push_str(&win.hid_usage.to_string());
-                out.push('}');
+                w.key("winOverride");
+                w.begin_object();
+                w.i64("modMask", i64::from(win.mod_mask));
+                w.i64("hidUsage", i64::from(win.hid_usage));
+                w.end_object();
             }
-            out.push_str(",\"systemActionKind\":");
-            out.push_str(&slot.system_action_kind.to_string());
-            out.push_str(",\"textSnippet\":");
-            mini_json::push_json_string(&mut out, &slot.text_snippet);
-            out.push_str(",\"autoPaste\":");
-            out.push_str(if slot.auto_paste { "true" } else { "false" });
-            out.push_str(",\"modifierUsage\":");
-            out.push_str(&slot.modifier_usage.to_string());
-            out.push('}');
+            w.i64("systemActionKind", i64::from(slot.system_action_kind));
+            w.str("textSnippet", &slot.text_snippet);
+            w.bool("autoPaste", slot.auto_paste);
+            w.i64("modifierUsage", i64::from(slot.modifier_usage));
+            w.end_object();
         }
-        out.push_str("]}");
+        w.end_array();
+        w.end_object();
     }
-    out.push_str("]}");
-    out
+    w.end_array();
+    w.end_object();
+    w.finish()
 }
 
 pub fn serialize_recent_apps(list: &[RecentAppRecord]) -> String {
-    let mut out = String::with_capacity(512);
-    out.push('[');
-    let mut written = 0;
+    let mut w = mini_json::JsonWriter::with_capacity(512);
+    w.begin_array();
     for rec in list.iter().take(MAX_RECENT_APPS) {
         if rec.app_id.is_empty() {
             continue;
         }
-        if written > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"hostOs\":");
-        mini_json::push_json_string(&mut out, &rec.host_os);
-        out.push_str(",\"appId\":");
-        mini_json::push_json_string(&mut out, &rec.app_id);
-        out.push_str(",\"appName\":");
-        mini_json::push_json_string(&mut out, &rec.app_name);
-        out.push_str(",\"appCategory\":");
-        out.push_str(&rec.app_category.to_string());
-        out.push_str(",\"lastSeenAt\":");
-        out.push_str(&rec.last_seen_at.to_string());
-        out.push('}');
-        written += 1;
+        w.begin_object();
+        w.str("hostOs", &rec.host_os);
+        w.str("appId", &rec.app_id);
+        w.str("appName", &rec.app_name);
+        w.i64("appCategory", i64::from(rec.app_category));
+        w.i64("lastSeenAt", rec.last_seen_at);
+        w.end_object();
     }
-    out.push(']');
-    out
+    w.end_array();
+    w.finish()
 }
 
 pub fn parse_config_json(json: &str) -> TouchBarConfig {

@@ -97,6 +97,120 @@ impl DmOwnedBytes {
     }
 }
 
+/// Generates null-tolerant `Box` handle destructors with C ABI linkage.
+macro_rules! dm_free_fn {
+    ($($name:ident($ty:ty)),+ $(,)?) => {
+        $(
+            #[no_mangle]
+            pub unsafe extern "C" fn $name(ptr: *mut $ty) {
+                if !ptr.is_null() {
+                    drop(unsafe { Box::from_raw(ptr) });
+                }
+            }
+        )+
+    };
+}
+
+/// Generates a `&mut T`-backed C entry point returning `$default` for null handles.
+/// The body block runs with `$s` bound to `&mut $hty` and evaluates to `$ret`.
+macro_rules! dm_handle_mut {
+    ($(
+        $name:ident($p:ident: $hty:ty $(, $arg:ident: $aty:ty)* $(,)?) -> $ret:ty
+            = $default:expr => |$s:ident| $body:block
+    )+)=> {
+        $(
+            #[no_mangle]
+            pub unsafe extern "C" fn $name($p: *mut $hty $(, $arg: $aty)*) -> $ret {
+                let Some($s) = (unsafe { $p.as_mut() }) else {
+                    let default_ret: $ret = $default;
+                    return default_ret;
+                };
+                $body
+            }
+        )+
+    };
+}
+
+/// Generates a `&T`-backed C entry point returning `$default` for null handles.
+macro_rules! dm_handle_const {
+    ($(
+        $name:ident($p:ident: $hty:ty $(, $arg:ident: $aty:ty)* $(,)?) -> $ret:ty
+            = $default:expr => |$s:ident| $body:block
+    )+)=> {
+        $(
+            #[no_mangle]
+            pub unsafe extern "C" fn $name($p: *const $hty $(, $arg: $aty)*) -> $ret {
+                let Some($s) = (unsafe { $p.as_ref() }) else {
+                    let default_ret: $ret = $default;
+                    return default_ret;
+                };
+                $body
+            }
+        )+
+    };
+}
+
+/// Generates a handle method writing an `Option<T>` result into a required out pointer.
+macro_rules! dm_opt_out_fn {
+    ($(
+        $name:ident($p:ident: $hp:ty, $out:ident: *mut $oty:ty $(, $arg:ident: $aty:ty)* $(,)?)
+            [$pm:ident] => |$s:ident| $opt:expr, |$v:ident| $conv:expr
+    );+ $(;)?) => {
+        $(
+            #[no_mangle]
+            pub unsafe extern "C" fn $name($p: $hp, $out: *mut $oty $(, $arg: $aty)*) -> bool {
+                let (Some($s), Some(out_ref)) = (unsafe { $p.$pm() }, unsafe { $out.as_mut() }) else {
+                    return false;
+                };
+                match $opt {
+                    Some($v) => {
+                        *out_ref = $conv;
+                        true
+                    }
+                    None => false,
+                }
+            }
+        )+
+    };
+}
+
+macro_rules! dm_field_val {
+    ($m:ident, $field:ident) => {
+        $m.$field
+    };
+    ($m:ident, $field:ident => $val:expr) => {
+        $val
+    };
+}
+pub(crate) use dm_field_val;
+
+/// Generates `From<$src> for $dst` (or reference source) field-wise conversions.
+/// Plain field names copy `m.field`; `field => expr` maps custom expressions.
+macro_rules! dm_from_fields {
+    ($($src:ty => $dst:ty |$m:ident| { $($field:ident $(=> $val:expr)?),+ $(,)? }),+ $(,)?) => {
+        $(
+            impl From<$src> for $dst {
+                fn from($m: $src) -> Self {
+                    Self {
+                        $($field: $crate::ffi_util::dm_field_val!($m, $field $(=> $val)?)),+
+                    }
+                }
+            }
+        )+
+    };
+}
+
+pub(crate) use {dm_free_fn, dm_from_fields, dm_handle_const, dm_handle_mut, dm_opt_out_fn};
+
+#[inline]
+pub(crate) fn slice_ptr<T>(slice: &[T]) -> *const T {
+    if slice.is_empty() {
+        ptr::null()
+    } else {
+        slice.as_ptr()
+    }
+}
+
 /// Frees a [`DmOwnedBytes`] previously allocated by `deskmate-cabi`.
 ///
 /// # Safety

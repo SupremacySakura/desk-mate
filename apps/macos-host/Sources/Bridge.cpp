@@ -107,11 +107,7 @@ void stop_other_active_mic_links_locked(
         (void)other->session->send_mic_control(stop_msg);
       }
     }
-    other->mic_enabled.store(false, std::memory_order_release);
-    other->mic_muted.store(false, std::memory_order_release);
-    other->mic_aec_ns_enabled.store(false, std::memory_order_release);
-    other->mic_rms_level.store(0.0F, std::memory_order_release);
-    other->mic_last_frame_ns.store(0ULL, std::memory_order_release);
+    store_link_mic_off_fields(*other);
     stopped_links_out.push_back(other);
   }
   if (switching_source || stopped_any_other) {
@@ -156,6 +152,37 @@ void clear_mic_owner_if_matches(DMBridge *bridge, std::uint64_t link_id) {
 
 namespace {
 
+void publish_taken_intents(
+    DMBridge *bridge, const std::shared_ptr<DeviceLink> &link,
+    std::pair<int32_t, int32_t> intents) {
+  if (intents.first >= 0 || intents.second >= 0) {
+    publish_authoritative_link_intent(bridge, link);
+  }
+}
+
+int32_t send_stream_reconfigure_locked(
+    const std::shared_ptr<DeviceLink> &link,
+    const deskmate::protocol::StreamProfile &profile,
+    std::uint32_t current_video_stream_id, int32_t success_value) {
+  std::uint32_t next_stream_id = random_nonzero_u32();
+  if (next_stream_id == current_video_stream_id) {
+    next_stream_id = (next_stream_id ^ 0x5A5A5A5AU) | 1U;
+  }
+  const std::uint32_t next_config_id = ++link->next_config_id;
+  if (link->session->reconfigure(profile, next_config_id, next_stream_id) !=
+      deskmate::protocol::SessionCommandStatus::Ok) {
+    return 0;
+  }
+  return success_value;
+}
+
+int32_t load_negotiated_field_for_link(
+    DMBridge *bridge, uint64_t link_id,
+    const std::atomic<int32_t> DeviceLink::*field) {
+  auto link = find_link(bridge, link_id);
+  return link != nullptr ? (link.get()->*field).load() : 0;
+}
+
 bool bridge_hdr10_p010_enabled(const DMBridge *bridge) noexcept {
   return bridge != nullptr && bridge->config.prefer_hevc != 0 &&
          bridge->config.supports_hdr10_p010 != 0;
@@ -185,6 +212,26 @@ const char *idr_reason_name(
   return "none";
 }
 
+}  // namespace
+
+namespace {
+template <typename Cb, typename CbMember, typename CtxMember>
+void store_callback_pair(DMBridge *bridge, CbMember cb_member,
+                         CtxMember ctx_member, Cb callback, void *context) {
+  if (bridge == nullptr) {
+    return;
+  }
+  (bridge->*cb_member) = callback;
+  (bridge->*ctx_member) = context;
+}
+}  // namespace
+
+namespace {
+int32_t load_negotiated_field_first(
+    DMBridge *bridge, std::atomic<int32_t> DeviceLink::*field) {
+  auto link = first_link(bridge);
+  return link != nullptr ? (link.get()->*field).load() : 0;
+}
 }  // namespace
 
 extern "C" {
@@ -285,8 +332,7 @@ int32_t dm_bridge_set_link_work_mode(DMBridge *bridge, uint64_t link_id,
     return -1;
   }
   int32_t result = -1;
-  int32_t dispatch_capture = -1;
-  int32_t dispatch_input = -1;
+  std::pair<int32_t, int32_t> dispatch_intents = {-1, -1};
   {
     std::lock_guard lock(link->session_mutex);
     if (link->session == nullptr) {
@@ -303,14 +349,9 @@ int32_t dm_bridge_set_link_work_mode(DMBridge *bridge, uint64_t link_id,
                deskmate::protocol::SessionCommandStatus::DisplayUnavailable) {
       result = -2;
     }
-    dispatch_capture = link->pending_capture_intent;
-    dispatch_input = link->pending_input_intent;
-    link->pending_capture_intent = -1;
-    link->pending_input_intent = -1;
+    dispatch_intents = take_pending_intents_locked(*link);
   }
-  if (dispatch_capture >= 0 || dispatch_input >= 0) {
-    publish_authoritative_link_intent(bridge, link);
-  }
+  publish_taken_intents(bridge, link, dispatch_intents);
   if (result == 0) {
     signal_link_tx_wakeup(link);
   }
@@ -448,11 +489,7 @@ int32_t dm_bridge_send_color_profile_ack_ex_for_link(
     }
   }
   if (result == 0) {
-    {
-      std::lock_guard video_lock(link->video_mutex);
-      link->tx_wakeup = true;
-    }
-    link->notify_wake();
+    signal_link_tx_wakeup(link);
   }
   return result;
 }
@@ -488,11 +525,7 @@ int32_t dm_bridge_send_mic_control_for_link(DMBridge *bridge, uint64_t link_id,
       bridge->log("[virtual-mic] cannot open shared ring before Start: " +
                   shm_error);
       dm_bridge_silence_virtual_mic(bridge);
-      link->mic_enabled.store(false, std::memory_order_release);
-      link->mic_muted.store(false, std::memory_order_release);
-      link->mic_aec_ns_enabled.store(false, std::memory_order_release);
-      link->mic_rms_level.store(0.0F, std::memory_order_release);
-      link->mic_last_frame_ns.store(0ULL, std::memory_order_release);
+      store_link_mic_off_fields(*link);
       return -2;
     }
 
@@ -577,11 +610,7 @@ int32_t dm_bridge_send_mic_control_for_link(DMBridge *bridge, uint64_t link_id,
     }
     if (result == 0) {
       if (cmd == deskmate::protocol::MicControlCommand::Stop) {
-        link->mic_enabled.store(false, std::memory_order_release);
-        link->mic_muted.store(false, std::memory_order_release);
-        link->mic_aec_ns_enabled.store(false, std::memory_order_release);
-        link->mic_rms_level.store(0.0F, std::memory_order_release);
-        link->mic_last_frame_ns.store(0ULL, std::memory_order_release);
+        store_link_mic_off_fields(*link);
         if (bridge->active_mic_link_id.load(std::memory_order_acquire) ==
             link_id) {
           bridge->active_mic_link_id.store(0ULL, std::memory_order_release);
@@ -777,16 +806,8 @@ int32_t dm_bridge_request_resolution_for_link(DMBridge *bridge,
     if (next_profile.resolution == negotiated->profile.resolution) {
       return 0;
     }
-    std::uint32_t next_stream_id = random_nonzero_u32();
-    if (next_stream_id == negotiated->video_stream_id) {
-      next_stream_id = (next_stream_id ^ 0x5A5A5A5AU) | 1U;
-    }
-    const std::uint32_t next_config_id = ++link->next_config_id;
-    if (link->session->reconfigure(next_profile, next_config_id,
-                                   next_stream_id) ==
-        deskmate::protocol::SessionCommandStatus::Ok) {
-      initiated = 1;
-    }
+    initiated = send_stream_reconfigure_locked(
+        link, next_profile, negotiated->video_stream_id, 1);
   }
   if (initiated != 0) {
     signal_link_tx_wakeup(link);
@@ -795,69 +816,48 @@ int32_t dm_bridge_request_resolution_for_link(DMBridge *bridge,
 }
 
 void dm_bridge_set_log(DMBridge *bridge, DMLogCallback callback, void *context) {
-  if (bridge == nullptr) {
-    return;
-  }
-  bridge->log_callback = callback;
-  bridge->log_context = context;
+  store_callback_pair(bridge, &DMBridge::log_callback,
+                      &DMBridge::log_context, callback, context);
 }
 
 void dm_bridge_set_intent_callback(DMBridge *bridge, DMIntentCallback callback,
                                    void *context) {
-  if (bridge == nullptr) {
-    return;
-  }
-  bridge->intent_callback = callback;
-  bridge->intent_context = context;
+  store_callback_pair(bridge, &DMBridge::intent_callback,
+                      &DMBridge::intent_context, callback, context);
 }
 
 void dm_bridge_set_input_callback(DMBridge *bridge, DMInputCallback callback,
                                   void *context) {
-  if (bridge == nullptr) {
-    return;
-  }
-  bridge->input_callback = callback;
-  bridge->input_context = context;
+  store_callback_pair(bridge, &DMBridge::input_callback,
+                      &DMBridge::input_context, callback, context);
 }
 
 void dm_bridge_set_link_intent_callback(DMBridge *bridge,
                                         DMLinkIntentCallback callback,
                                         void *context) {
-  if (bridge == nullptr) {
-    return;
-  }
-  bridge->link_intent_callback = callback;
-  bridge->link_intent_context = context;
+  store_callback_pair(bridge, &DMBridge::link_intent_callback,
+                      &DMBridge::link_intent_context, callback, context);
 }
 
 void dm_bridge_set_link_input_callback(DMBridge *bridge,
                                        DMLinkInputCallback callback,
                                        void *context) {
-  if (bridge == nullptr) {
-    return;
-  }
-  bridge->link_input_callback = callback;
-  bridge->link_input_context = context;
+  store_callback_pair(bridge, &DMBridge::link_input_callback,
+                      &DMBridge::link_input_context, callback, context);
 }
 
 void dm_bridge_set_link_clipboard_callback(DMBridge *bridge,
                                            DMLinkClipboardCallback callback,
                                            void *context) {
-  if (bridge == nullptr) {
-    return;
-  }
-  bridge->link_clipboard_callback = callback;
-  bridge->link_clipboard_context = context;
+  store_callback_pair(bridge, &DMBridge::link_clipboard_callback,
+                      &DMBridge::link_clipboard_context, callback, context);
 }
 
 void dm_bridge_set_link_text_input_callback(DMBridge *bridge,
                                             DMLinkTextInputCallback callback,
                                             void *context) {
-  if (bridge == nullptr) {
-    return;
-  }
-  bridge->link_text_input_callback = callback;
-  bridge->link_text_input_context = context;
+  store_callback_pair(bridge, &DMBridge::link_text_input_callback,
+                      &DMBridge::link_text_input_context, callback, context);
 }
 
 int32_t dm_bridge_start(DMBridge *bridge) {
@@ -886,11 +886,7 @@ void dm_bridge_stop(DMBridge *bridge) {
   dm_bridge_silence_virtual_mic(bridge);
   bridge->stop_requested.store(true);
   stop_lan_services(bridge);
-  {
-    std::lock_guard lock(bridge->discovery_mutex);
-    bridge->discovery_wakeup = true;
-  }
-  bridge->discovery_cv.notify_all();
+  signal_discovery_wakeup(bridge);
 
   if (bridge->discovery_worker.joinable()) {
     bridge->discovery_worker.join();
@@ -1383,11 +1379,7 @@ int32_t dm_bridge_send_clipboard_for_link(DMBridge *bridge, uint64_t link_id,
     result = map_clipboard_send_status(status);
   }
   if (result == 0) {
-    {
-      std::lock_guard video_lock(link->video_mutex);
-      link->tx_wakeup = true;
-    }
-    link->notify_wake();
+    signal_link_tx_wakeup(link);
   }
   return result;
 }
@@ -1420,11 +1412,7 @@ int32_t dm_bridge_broadcast_clipboard(DMBridge *bridge, const char *utf8_text,
       }
     }
     if (sent) {
-      {
-        std::lock_guard video_lock(link->video_mutex);
-        link->tx_wakeup = true;
-      }
-      link->notify_wake();
+      signal_link_tx_wakeup(link);
       ++sent_count;
     }
   }
@@ -1528,33 +1516,33 @@ uint32_t dm_bridge_keyframe_request_id(DMBridge *bridge) {
 }
 
 int32_t dm_bridge_negotiated_width_for_link(DMBridge *bridge,
-                                            uint64_t link_id) {
-  auto link = find_link(bridge, link_id);
-  return link != nullptr ? link->negotiated_width.load() : 0;
+                                             uint64_t link_id) {
+  return load_negotiated_field_for_link(
+      bridge, link_id, &DeviceLink::negotiated_width);
 }
 
 int32_t dm_bridge_negotiated_height_for_link(DMBridge *bridge,
                                              uint64_t link_id) {
-  auto link = find_link(bridge, link_id);
-  return link != nullptr ? link->negotiated_height.load() : 0;
+  return load_negotiated_field_for_link(
+      bridge, link_id, &DeviceLink::negotiated_height);
 }
 
 int32_t dm_bridge_negotiated_refresh_hz_for_link(DMBridge *bridge,
-                                                 uint64_t link_id) {
-  auto link = find_link(bridge, link_id);
-  return link != nullptr ? link->negotiated_refresh_hz.load() : 0;
+                                             uint64_t link_id) {
+  return load_negotiated_field_for_link(
+      bridge, link_id, &DeviceLink::negotiated_refresh_hz);
 }
 
 int32_t dm_bridge_negotiated_codec_for_link(DMBridge *bridge,
-                                            uint64_t link_id) {
-  auto link = find_link(bridge, link_id);
-  return link != nullptr ? link->negotiated_codec.load() : 0;
+                                             uint64_t link_id) {
+  return load_negotiated_field_for_link(
+      bridge, link_id, &DeviceLink::negotiated_codec);
 }
 
 int32_t dm_bridge_negotiated_pixel_format_for_link(DMBridge *bridge,
-                                                   uint64_t link_id) {
-  auto link = find_link(bridge, link_id);
-  return link != nullptr ? link->negotiated_pixel_format.load() : 0;
+                                             uint64_t link_id) {
+  return load_negotiated_field_for_link(
+      bridge, link_id, &DeviceLink::negotiated_pixel_format);
 }
 
 int32_t dm_bridge_request_pixel_format_for_link(DMBridge *bridge,
@@ -1602,23 +1590,11 @@ int32_t dm_bridge_request_pixel_format_for_link(DMBridge *bridge,
     }
     deskmate::protocol::StreamProfile next_profile = cur;
     next_profile.pixel_format = target_format;
-    std::uint32_t next_stream_id = random_nonzero_u32();
-    if (next_stream_id == negotiated->video_stream_id) {
-      next_stream_id = (next_stream_id ^ 0x5A5A5A5AU) | 1U;
-    }
-    const std::uint32_t next_config_id = ++link->next_config_id;
-    if (link->session->reconfigure(next_profile, next_config_id,
-                                   next_stream_id) ==
-        deskmate::protocol::SessionCommandStatus::Ok) {
-      initiated = 1;
-    }
+    initiated = send_stream_reconfigure_locked(
+        link, next_profile, negotiated->video_stream_id, 1);
   }
   if (initiated != 0) {
-    {
-      std::lock_guard video_lock(link->video_mutex);
-      link->tx_wakeup = true;
-    }
-    link->notify_wake();
+    signal_link_tx_wakeup(link);
   }
   return initiated;
 }
@@ -1680,16 +1656,9 @@ int32_t dm_bridge_request_refresh_hz_for_link(DMBridge *bridge,
     }
     deskmate::protocol::StreamProfile next_profile = cur;
     next_profile.resolution.refresh_hz = best_hz;
-    std::uint32_t next_stream_id = random_nonzero_u32();
-    if (next_stream_id == negotiated->video_stream_id) {
-      next_stream_id = (next_stream_id ^ 0x5A5A5A5AU) | 1U;
-    }
-    const std::uint32_t next_config_id = ++link->next_config_id;
-    if (link->session->reconfigure(next_profile, next_config_id,
-                                   next_stream_id) ==
-        deskmate::protocol::SessionCommandStatus::Ok) {
-      initiated_hz = static_cast<int32_t>(best_hz);
-    }
+    initiated_hz = send_stream_reconfigure_locked(
+        link, next_profile, negotiated->video_stream_id,
+        static_cast<int32_t>(best_hz));
   }
   if (initiated_hz > 0) {
     signal_link_tx_wakeup(link);
@@ -1698,28 +1667,23 @@ int32_t dm_bridge_request_refresh_hz_for_link(DMBridge *bridge,
 }
 
 int32_t dm_bridge_negotiated_width(DMBridge *bridge) {
-  auto link = first_link(bridge);
-  return link != nullptr ? link->negotiated_width.load() : 0;
+  return load_negotiated_field_first(bridge, &DeviceLink::negotiated_width);
 }
 
 int32_t dm_bridge_negotiated_height(DMBridge *bridge) {
-  auto link = first_link(bridge);
-  return link != nullptr ? link->negotiated_height.load() : 0;
+  return load_negotiated_field_first(bridge, &DeviceLink::negotiated_height);
 }
 
 int32_t dm_bridge_negotiated_refresh_hz(DMBridge *bridge) {
-  auto link = first_link(bridge);
-  return link != nullptr ? link->negotiated_refresh_hz.load() : 0;
+  return load_negotiated_field_first(bridge, &DeviceLink::negotiated_refresh_hz);
 }
 
 int32_t dm_bridge_negotiated_codec(DMBridge *bridge) {
-  auto link = first_link(bridge);
-  return link != nullptr ? link->negotiated_codec.load() : 0;
+  return load_negotiated_field_first(bridge, &DeviceLink::negotiated_codec);
 }
 
 int32_t dm_bridge_negotiated_pixel_format(DMBridge *bridge) {
-  auto link = first_link(bridge);
-  return link != nullptr ? link->negotiated_pixel_format.load() : 0;
+  return load_negotiated_field_first(bridge, &DeviceLink::negotiated_pixel_format);
 }
 
 int32_t dm_bridge_host_event(DMBridge *bridge, int32_t event) {
@@ -1758,17 +1722,9 @@ int32_t dm_bridge_host_event(DMBridge *bridge, int32_t event) {
       std::lock_guard lock(bridge->device_policy_mutex);
       bridge->sleep_started_at = std::chrono::steady_clock::now();
     }
-    {
-      std::lock_guard lock(bridge->discovery_mutex);
-      bridge->discovery_wakeup = true;
-    }
-    bridge->discovery_cv.notify_all();
+    signal_discovery_wakeup(bridge);
   } else if (event == DM_HOST_EVENT_SCREEN_UNLOCKED) {
-    {
-      std::lock_guard lock(bridge->discovery_mutex);
-      bridge->discovery_wakeup = true;
-    }
-    bridge->discovery_cv.notify_all();
+    signal_discovery_wakeup(bridge);
   }
   if (current_links.empty()) {
     return (event == DM_HOST_EVENT_WILL_SLEEP ||
@@ -1781,8 +1737,7 @@ int32_t dm_bridge_host_event(DMBridge *bridge, int32_t event) {
   bool any_session = false;
   for (const auto &link : current_links) {
     deskmate::protocol::SessionCommandStatus status;
-    int32_t dispatch_capture = -1;
-    int32_t dispatch_input = -1;
+    std::pair<int32_t, int32_t> dispatch_intents = {-1, -1};
     {
       std::lock_guard lock(link->session_mutex);
       if (link->session == nullptr) {
@@ -1790,10 +1745,7 @@ int32_t dm_bridge_host_event(DMBridge *bridge, int32_t event) {
       }
       any_session = true;
       status = link->session->handle_host_event(mapped);
-      dispatch_capture = link->pending_capture_intent;
-      dispatch_input = link->pending_input_intent;
-      link->pending_capture_intent = -1;
-      link->pending_input_intent = -1;
+      dispatch_intents = take_pending_intents_locked(*link);
     }
     if (event == DM_HOST_EVENT_WILL_SLEEP) {
       {
@@ -1805,9 +1757,7 @@ int32_t dm_bridge_host_event(DMBridge *bridge, int32_t event) {
     if (status == deskmate::protocol::SessionCommandStatus::Ok) {
       aggregate = 0;
     }
-    if (dispatch_capture >= 0 || dispatch_input >= 0) {
-      publish_authoritative_link_intent(bridge, link);
-    }
+    publish_taken_intents(bridge, link, dispatch_intents);
   }
   return any_session ? aggregate : -1;
 }
@@ -2531,19 +2481,6 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
   }
   links_json << "]";
 
-  auto encode_string_array = [](const std::vector<std::string> &items) {
-    std::ostringstream out;
-    out << "[";
-    for (std::size_t index = 0; index < items.size(); ++index) {
-      if (index > 0) {
-        out << ",";
-      }
-      out << "\"" << json_escape(items[index]) << "\"";
-    }
-    out << "]";
-    return out.str();
-  };
-
   std::size_t standby_count = 0;
   {
     std::lock_guard lock(bridge->links_mutex);
@@ -2640,13 +2577,13 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
        << ",\"standbyLinkCount\":" << standby_count
        << ",\"standbyStatus\":\"" << json_escape(standby_status) << "\""
        << ",\"links\":" << links_json.str()
-       << ",\"blockedDevices\":" << encode_string_array(blocked_names)
+       << ",\"blockedDevices\":" << encode_json_string_array(blocked_names)
        << ",\"pendingConnectDevices\":" << pending_json.str()
-       << ",\"manuallyDisconnectedIds\":" << encode_string_array(manual_ids)
-       << ",\"manuallyDisconnectedNames\":" << encode_string_array(manual_names)
-       << ",\"passivelyDisconnectedIds\":" << encode_string_array(passive_ids)
+       << ",\"manuallyDisconnectedIds\":" << encode_json_string_array(manual_ids)
+       << ",\"manuallyDisconnectedNames\":" << encode_json_string_array(manual_names)
+       << ",\"passivelyDisconnectedIds\":" << encode_json_string_array(passive_ids)
        << ",\"passivelyDisconnectedNames\":"
-       << encode_string_array(passive_names)
+       << encode_json_string_array(passive_names)
        << ",\"lastPassiveDisconnectError\":\"" << json_escape(passive_error)
        << "\",\"lastDisconnectValid\":"
        << (recent_disconnect.valid ? "true" : "false")
@@ -2694,13 +2631,7 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
        << ",\"faultSummary\":\"" << json_escape(fault.diagnostic_summary)
        << "\"}";
 
-  const std::string text = json.str();
-  auto *buffer = static_cast<char *>(std::malloc(text.size() + 1));
-  if (buffer == nullptr) {
-    return nullptr;
-  }
-  std::memcpy(buffer, text.c_str(), text.size() + 1);
-  return buffer;
+  return copy_json_to_c_string(json);
 }
 
 void dm_bridge_set_blocked_devices(DMBridge *bridge,
@@ -2722,26 +2653,8 @@ void dm_bridge_set_blocked_devices(DMBridge *bridge,
     bridge->blocked_device_ids = std::move(next_blocked);
   }
 
-  const auto current_links = snapshot_links(bridge);
-  for (const auto &link : current_links) {
-    bool should_disconnect = false;
-    {
-      std::lock_guard snap_lock(link->snapshot_mutex);
-      if (link->active_device_valid) {
-        should_disconnect = is_device_blocked(bridge, link->active_device.id);
-      }
-    }
-    if (should_disconnect) {
-      link->disconnect_requested.store(true);
-      link->notify_wake(true);
-    }
-  }
-  std::vector<std::shared_ptr<DeviceLink>> standby_snapshot;
-  {
-    std::lock_guard lock(bridge->links_mutex);
-    standby_snapshot = bridge->standby_links;
-  }
-  for (const auto &link : standby_snapshot) {
+  auto stop_if_blocked = [&bridge](const std::shared_ptr<DeviceLink> &link,
+                                   std::atomic<bool> DeviceLink::*flag) {
     bool should_stop = false;
     {
       std::lock_guard snap_lock(link->snapshot_mutex);
@@ -2750,15 +2663,22 @@ void dm_bridge_set_blocked_devices(DMBridge *bridge,
       }
     }
     if (should_stop) {
-      link->stop_requested.store(true);
+      (link.get()->*flag).store(true);
       link->notify_wake(true);
     }
+  };
+  for (const auto &link : snapshot_links(bridge)) {
+    stop_if_blocked(link, &DeviceLink::disconnect_requested);
   }
+  std::vector<std::shared_ptr<DeviceLink>> standby_snapshot;
   {
-    std::lock_guard lock(bridge->discovery_mutex);
-    bridge->discovery_wakeup = true;
+    std::lock_guard lock(bridge->links_mutex);
+    standby_snapshot = bridge->standby_links;
   }
-  bridge->discovery_cv.notify_one();
+  for (const auto &link : standby_snapshot) {
+    stop_if_blocked(link, &DeviceLink::stop_requested);
+  }
+  signal_discovery_wakeup(bridge, false);
 }
 
 void dm_bridge_set_auto_connect_on_plug(DMBridge *bridge, int32_t enabled) {
@@ -2766,11 +2686,7 @@ void dm_bridge_set_auto_connect_on_plug(DMBridge *bridge, int32_t enabled) {
     return;
   }
   bridge->auto_connect_on_plug.store(enabled != 0);
-  {
-    std::lock_guard lock(bridge->discovery_mutex);
-    bridge->discovery_wakeup = true;
-  }
-  bridge->discovery_cv.notify_all();
+  signal_discovery_wakeup(bridge);
 }
 
 void dm_bridge_set_manual_connect_devices(DMBridge *bridge,
@@ -2791,11 +2707,7 @@ void dm_bridge_set_manual_connect_devices(DMBridge *bridge,
     std::lock_guard lock(bridge->device_policy_mutex);
     bridge->manual_connect_device_ids = std::move(next_manual);
   }
-  {
-    std::lock_guard lock(bridge->discovery_mutex);
-    bridge->discovery_wakeup = true;
-  }
-  bridge->discovery_cv.notify_all();
+  signal_discovery_wakeup(bridge);
 }
 
 void dm_bridge_connect_pending_device(DMBridge *bridge, const char *device_id) {
@@ -2838,11 +2750,7 @@ void dm_bridge_connect_pending_device(DMBridge *bridge, const char *device_id) {
     bridge->port_busy_error = false;
   }
   bridge->clear_discovery_error();
-  {
-    std::lock_guard lock(bridge->discovery_mutex);
-    bridge->discovery_wakeup = true;
-  }
-  bridge->discovery_cv.notify_all();
+  signal_discovery_wakeup(bridge);
 }
 
 void dm_bridge_disconnect_device(DMBridge *bridge, const char *device_id) {
@@ -2931,21 +2839,10 @@ void dm_bridge_reconnect_device(DMBridge *bridge, const char *device_id) {
       bridge->last_passive_disconnect_error.clear();
     } else {
       const std::string target(device_id);
-      auto erase_pair = [&target](std::vector<std::string> &ids,
-                                  std::vector<std::string> &names) {
-        for (std::size_t i = ids.size(); i > 0; --i) {
-          if (ids[i - 1] == target) {
-            ids.erase(ids.begin() + static_cast<std::ptrdiff_t>(i - 1));
-            if (i - 1 < names.size()) {
-              names.erase(names.begin() + static_cast<std::ptrdiff_t>(i - 1));
-            }
-          }
-        }
-      };
-      erase_pair(bridge->manually_disconnected_device_ids,
-                 bridge->manually_disconnected_device_names);
-      erase_pair(bridge->passively_disconnected_device_ids,
-                 bridge->passively_disconnected_device_names);
+      erase_parallel_pair(bridge->manually_disconnected_device_ids,
+                          bridge->manually_disconnected_device_names, target);
+      erase_parallel_pair(bridge->passively_disconnected_device_ids,
+                          bridge->passively_disconnected_device_names, target);
       if (bridge->passively_disconnected_device_ids.empty()) {
         bridge->last_passive_disconnect_error.clear();
       }
@@ -2970,11 +2867,7 @@ void dm_bridge_reconnect_device(DMBridge *bridge, const char *device_id) {
       link->notify_wake(true);
     }
   }
-  {
-    std::lock_guard lock(bridge->discovery_mutex);
-    bridge->discovery_wakeup = true;
-  }
-  bridge->discovery_cv.notify_all();
+  signal_discovery_wakeup(bridge);
 }
 
 void dm_bridge_handle_system_wake(DMBridge *bridge) {
@@ -3038,11 +2931,7 @@ void dm_bridge_handle_system_wake(DMBridge *bridge) {
   bridge->wake_recovery_pending.store(true);
   bridge->discovery_reload_requested.store(true);
   bridge->system_sleeping.store(false);
-  {
-    std::lock_guard lock(bridge->discovery_mutex);
-    bridge->discovery_wakeup = true;
-  }
-  bridge->discovery_cv.notify_all();
+  signal_discovery_wakeup(bridge);
 }
 
 char *dm_bridge_scan_devices(DMBridge *bridge) {
@@ -3115,13 +3004,7 @@ char *dm_bridge_scan_devices(DMBridge *bridge) {
          << (item.in_accessory_mode ? "true" : "false") << "}";
   }
   json << "]";
-  const std::string text = json.str();
-  auto *buffer = static_cast<char *>(std::malloc(text.size() + 1));
-  if (buffer == nullptr) {
-    return nullptr;
-  }
-  std::memcpy(buffer, text.c_str(), text.size() + 1);
-  return buffer;
+  return copy_json_to_c_string(json);
 }
 
 }  // extern "C"

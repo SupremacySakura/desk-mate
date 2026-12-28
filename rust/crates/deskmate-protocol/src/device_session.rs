@@ -7,38 +7,40 @@ use std::sync::Arc;
 
 use crate::io::{ByteIo, IoStatus, MonotonicClock};
 use crate::lifecycle::{
-    decode_clock_message, ClockEstimate, ClockMessage, ClockMessageKind, ClockSample,
-    ClockSyncEstimator, SurfaceLease, SurfaceOwner,
+    decode_clock_message, ClockMessage, ClockMessageKind, ClockSample, ClockSyncEstimator,
+    SurfaceLease, SurfaceOwner,
 };
 use crate::message_stream::StreamEvent;
 use crate::protocol::{
     decode_audio_payload, decode_input_share_control, decode_session_readiness,
     decode_set_work_mode, decode_stream_prepare_body, decode_stream_quality,
     decode_tablet_target_info, encode_audio_payload, encode_capabilities, encode_client_platform,
-    encode_input_payload, encode_input_share_control, encode_packet, encode_pen_input_payload,
-    encode_session_readiness, encode_set_work_mode, encode_stream_profile, encode_stream_quality,
-    encode_text_input, is_touch_bar_opcode, AudioFrame, ColorProfileMessage, ControlMessage,
-    ControlOpcode, ErrorAction, ErrorCode, Header, HostCapabilities, InputEvent,
-    InputShareControlMessage, LanTransportFeedbackMessage, LanVideoConfigMessage, MessageType,
-    MicControlMessage, Packet, PenInputEvent, ProtocolError, ProtocolResult,
-    SessionReadinessMessage, SetWorkModeMessage, StreamProfile, StreamQualityMessage,
-    TabletTargetInfoMessage, TextInputMessage, WorkMode, K_AUDIO_FLAG_UPLINK_MIC,
-    K_CLIENT_CONFIG_FLAG_CLIPBOARD_SYNC, K_CLIENT_CONFIG_FLAG_EXTENDED_PREPARE,
-    K_CLIENT_CONFIG_FLAG_INPUT_SHARE, K_CLIENT_CONFIG_FLAG_READINESS_FEEDBACK, K_FLAG_KEY_FRAME,
-    K_FLAG_RECOVERY_IDR, K_INPUT_CAP_CLIPBOARD_SYNC, K_INPUT_CAP_INPUT_SHARE,
-    K_INPUT_CAP_READINESS_FEEDBACK, K_INPUT_CAP_TEXT_INPUT, K_MAX_NON_VIDEO_PAYLOAD,
-    K_WORK_MODE_FLAG_REJECTED,
+    encode_input_payload, encode_packet, encode_pen_input_payload, encode_set_work_mode,
+    encode_stream_profile, encode_stream_quality, encode_text_input, is_touch_bar_opcode,
+    AudioFrame, ColorProfileMessage, ControlMessage, ControlOpcode, ErrorAction, ErrorCode, Header,
+    HostCapabilities, InputEvent, InputShareControlMessage, LanTransportFeedbackMessage,
+    LanVideoConfigMessage, MessageType, MicControlMessage, Packet, PenInputEvent, ProtocolError,
+    ProtocolResult, SessionReadinessMessage, SetWorkModeMessage, StreamProfile,
+    StreamQualityMessage, TabletTargetInfoMessage, TextInputMessage, WorkMode,
+    K_AUDIO_FLAG_UPLINK_MIC, K_CLIENT_CONFIG_FLAG_CLIPBOARD_SYNC,
+    K_CLIENT_CONFIG_FLAG_EXTENDED_PREPARE, K_CLIENT_CONFIG_FLAG_INPUT_SHARE,
+    K_CLIENT_CONFIG_FLAG_READINESS_FEEDBACK, K_FLAG_KEY_FRAME, K_FLAG_RECOVERY_IDR,
+    K_INPUT_CAP_CLIPBOARD_SYNC, K_INPUT_CAP_INPUT_SHARE, K_INPUT_CAP_READINESS_FEEDBACK,
+    K_INPUT_CAP_TEXT_INPUT, K_WORK_MODE_FLAG_REJECTED,
 };
 use crate::recovery::{encode_recovery_id, DeviceRecoveryGate, RecoveryFrameAction};
 use crate::session::{
     commit_ack_body, decode_failure_body, decode_stream_id_body, supports_mirror_profile,
     supports_profile, validate_capabilities_for_start, validate_limits, AudioSendStatus,
     BoundaryResult, ClipboardSendStatus, DecodedEndpointEvent, DeviceBoundary, DeviceSessionConfig,
-    EndpointCore, NegotiatedStream, ReceivedAudioFrame, ReceivedClipboardText,
-    ReceivedTouchBarMessage, ReceivedVideoFrame, ReconfigurationPhase, ReconfigurationStatus,
-    SessionCommandStatus, SessionFailure, SessionState, K_HEARTBEAT_INTERVAL_NS,
-    K_MAX_QUEUED_AUDIO_FRAMES, K_MAX_QUEUED_INPUT_SHARE_CONTROL_MESSAGES,
-    K_MAX_QUEUED_READINESS_MESSAGES, K_PEER_SILENCE_TIMEOUT_NS,
+    EndpointCore, NegotiatedStream, ReceivedAudioFrame, ReceivedTouchBarMessage,
+    ReceivedVideoFrame, ReconfigurationPhase, ReconfigurationStatus, SessionCommandStatus,
+    SessionFailure, SessionState, K_HEARTBEAT_INTERVAL_NS, K_MAX_QUEUED_AUDIO_FRAMES,
+    K_MAX_QUEUED_INPUT_SHARE_CONTROL_MESSAGES, K_MAX_QUEUED_READINESS_MESSAGES,
+    K_PEER_SILENCE_TIMEOUT_NS,
+};
+use crate::session_shared_methods::{
+    dm_common_session_methods, dm_core_getters, dm_io_boundary_accessors,
 };
 
 struct PendingClockRequest {
@@ -173,22 +175,6 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
             readiness_messages: Vec::new(),
             input_share_control_messages: Vec::new(),
         }
-    }
-
-    pub fn io(&self) -> &I {
-        &self.io
-    }
-
-    pub fn io_mut(&mut self) -> &mut I {
-        &mut self.io
-    }
-
-    pub fn boundary(&self) -> &B {
-        &self.boundary
-    }
-
-    pub fn boundary_mut(&mut self) -> &mut B {
-        &mut self.boundary
     }
 
     pub fn start(&mut self) {
@@ -358,53 +344,26 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
         self.flush_outbound();
     }
 
+    dm_io_boundary_accessors!();
+
+    dm_core_getters! {
+        state -> SessionState,
+        is_terminal -> bool,
+        failure -> Option<SessionFailure>,
+        failure_detail -> &'static str,
+        session_nonce -> u32,
+        negotiated_stream -> Option<&NegotiatedStream>,
+    }
+
+    dm_common_session_methods!();
+
     // --- Accessors ---
-
-    #[must_use]
-    pub const fn state(&self) -> SessionState {
-        self.core.state()
-    }
-
-    #[must_use]
-    pub const fn is_terminal(&self) -> bool {
-        self.core.is_terminal()
-    }
-
-    #[must_use]
-    pub const fn failure(&self) -> Option<SessionFailure> {
-        self.core.failure()
-    }
-
-    #[must_use]
-    pub const fn failure_detail(&self) -> &'static str {
-        self.core.failure_detail()
-    }
-
-    #[must_use]
-    pub const fn session_nonce(&self) -> u32 {
-        self.core.session_nonce()
-    }
 
     #[must_use]
     pub fn video_stream_id(&self) -> u32 {
         self.core
             .negotiated_stream()
             .map_or(0, |s| s.video_stream_id)
-    }
-
-    #[must_use]
-    pub const fn negotiated_stream(&self) -> Option<&NegotiatedStream> {
-        self.core.negotiated_stream()
-    }
-
-    #[must_use]
-    pub const fn reconfiguration(&self) -> Option<&ReconfigurationStatus> {
-        self.reconfiguration.as_ref()
-    }
-
-    #[must_use]
-    pub const fn clock_estimate(&self) -> Option<&ClockEstimate> {
-        self.clock_estimator.estimate()
     }
 
     #[must_use]
@@ -423,11 +382,6 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
     }
 
     #[must_use]
-    pub const fn work_mode(&self) -> WorkMode {
-        self.work_mode
-    }
-
-    #[must_use]
     pub const fn last_work_mode_rejected(&self) -> bool {
         self.last_work_mode_rejected
     }
@@ -440,16 +394,6 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
     #[must_use]
     pub const fn work_mode_ack_revision(&self) -> u64 {
         self.work_mode_ack_revision
-    }
-
-    #[must_use]
-    pub const fn stream_quality(&self) -> StreamQualityMessage {
-        self.stream_quality
-    }
-
-    #[must_use]
-    pub const fn tablet_target_info(&self) -> Option<&TabletTargetInfoMessage> {
-        self.tablet_target_info.as_ref()
     }
 
     #[must_use]
@@ -591,11 +535,6 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
             .transition(SessionState::Stopped, None, self.clock.now_ns());
     }
 
-    pub fn stop(&mut self) {
-        self.request_stop();
-        self.complete_stop();
-    }
-
     pub fn take_video_frames(&mut self) -> Vec<ReceivedVideoFrame> {
         if self.surface.is_some() && !self.surface_available() {
             self.received_frames.clear();
@@ -656,49 +595,25 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
     }
 
     pub fn send_input(&mut self, event: &InputEvent) -> SessionCommandStatus {
-        let Some(stream_id) = self.committed_stream_id else {
-            return SessionCommandStatus::InvalidState;
-        };
-        if self.core.is_terminal() || self.core.state() != SessionState::Streaming {
-            return SessionCommandStatus::InvalidState;
-        }
-        let Ok(payload) = encode_input_payload(event) else {
-            return SessionCommandStatus::InvalidArgument;
-        };
-        let seq = self.next_input_seq;
-        self.next_input_seq = self.next_input_seq.wrapping_add(1);
-        let packet = Packet {
-            header: Header {
-                msg_type: MessageType::Input as u8,
-                session_nonce: self.config.session_nonce,
-                video_stream_id: stream_id,
-                seq,
-                timestamp_us: if event.timestamp_us != 0 {
-                    event.timestamp_us
-                } else {
-                    self.clock.now_ns() / 1_000
-                },
-                payload_len: payload.len() as u32,
-                ..Default::default()
-            },
-            payload,
-        };
-        let Ok(encoded) = encode_packet(&packet) else {
-            return SessionCommandStatus::InvalidArgument;
-        };
-        self.core.queue_outbound(encoded);
-        self.input_events_sent += 1;
-        SessionCommandStatus::Ok
+        self.send_input_packet(event.timestamp_us, || encode_input_payload(event))
     }
 
     pub fn send_pen_input(&mut self, event: &PenInputEvent) -> SessionCommandStatus {
+        self.send_input_packet(event.timestamp_us, || encode_pen_input_payload(event))
+    }
+
+    fn send_input_packet(
+        &mut self,
+        timestamp_us: u64,
+        encode: impl FnOnce() -> crate::protocol::ProtocolResult<Vec<u8>>,
+    ) -> SessionCommandStatus {
         let Some(stream_id) = self.committed_stream_id else {
             return SessionCommandStatus::InvalidState;
         };
         if self.core.is_terminal() || self.core.state() != SessionState::Streaming {
             return SessionCommandStatus::InvalidState;
         }
-        let Ok(payload) = encode_pen_input_payload(event) else {
+        let Ok(payload) = encode() else {
             return SessionCommandStatus::InvalidArgument;
         };
         let seq = self.next_input_seq;
@@ -709,8 +624,8 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
                 session_nonce: self.config.session_nonce,
                 video_stream_id: stream_id,
                 seq,
-                timestamp_us: if event.timestamp_us != 0 {
-                    event.timestamp_us
+                timestamp_us: if timestamp_us != 0 {
+                    timestamp_us
                 } else {
                     self.clock.now_ns() / 1_000
                 },
@@ -805,28 +720,6 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
         SessionCommandStatus::Ok
     }
 
-    pub fn send_touch_bar_message(
-        &mut self,
-        opcode: ControlOpcode,
-        body: &[u8],
-    ) -> SessionCommandStatus {
-        let Some(config_id) = self.core.negotiated_stream().map(|s| s.config_id) else {
-            return SessionCommandStatus::InvalidState;
-        };
-        if self.core.is_terminal() || self.core.state() != SessionState::Streaming {
-            return SessionCommandStatus::InvalidState;
-        }
-        if !is_touch_bar_opcode(opcode) || body.len() > K_MAX_NON_VIDEO_PAYLOAD - 10 {
-            return SessionCommandStatus::InvalidArgument;
-        }
-        self.queue_control(opcode, 0, config_id, body.to_vec(), 0);
-        SessionCommandStatus::Ok
-    }
-
-    pub fn take_touch_bar_messages(&mut self) -> Vec<ReceivedTouchBarMessage> {
-        std::mem::take(&mut self.received_touch_bar_messages)
-    }
-
     pub fn send_clipboard_text(&mut self, utf8: &str) -> ClipboardSendStatus {
         let config_id = self.core.negotiated_stream().map_or(0, |s| s.config_id);
         let negotiated = self.clipboard_sync_negotiated();
@@ -844,10 +737,6 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
         }
     }
 
-    pub fn take_clipboard_texts(&mut self) -> Vec<ReceivedClipboardText> {
-        self.core.take_clipboard_texts()
-    }
-
     pub fn send_color_profile(&mut self, message: &ColorProfileMessage) -> SessionCommandStatus {
         let config_id = self.core.negotiated_stream().map_or(0, |s| s.config_id);
         match self.core.build_color_profile_packet(message, config_id) {
@@ -859,20 +748,6 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
         }
     }
 
-    pub fn take_color_profile_messages(&mut self) -> Vec<ColorProfileMessage> {
-        self.core.take_color_profile_messages()
-    }
-
-    #[must_use]
-    pub const fn color_profile(&self) -> ColorProfileMessage {
-        self.core.color_profile()
-    }
-
-    #[must_use]
-    pub const fn color_profile_revision(&self) -> u64 {
-        self.core.color_profile_revision()
-    }
-
     pub fn send_mic_control(&mut self, message: &MicControlMessage) -> SessionCommandStatus {
         let config_id = self.core.negotiated_stream().map_or(0, |s| s.config_id);
         match self.core.build_mic_control_packet(message, config_id) {
@@ -882,10 +757,6 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
             }
             Err(status) => status,
         }
-    }
-
-    pub fn take_mic_control_messages(&mut self) -> Vec<MicControlMessage> {
-        self.core.take_mic_control_messages()
     }
 
     pub fn send_lan_video_config(
@@ -900,20 +771,6 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
             }
             Err(status) => status,
         }
-    }
-
-    pub fn take_lan_video_config_messages(&mut self) -> Vec<LanVideoConfigMessage> {
-        self.core.take_lan_video_config_messages()
-    }
-
-    #[must_use]
-    pub const fn lan_video_config(&self) -> Option<&LanVideoConfigMessage> {
-        self.core.lan_video_config()
-    }
-
-    #[must_use]
-    pub const fn lan_video_config_revision(&self) -> u64 {
-        self.core.lan_video_config_revision()
     }
 
     pub fn send_lan_transport_feedback(
@@ -931,75 +788,6 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
             }
             Err(status) => status,
         }
-    }
-
-    pub fn take_lan_transport_feedback_messages(&mut self) -> Vec<LanTransportFeedbackMessage> {
-        self.core.take_lan_transport_feedback_messages()
-    }
-
-    #[must_use]
-    pub const fn last_lan_transport_feedback(&self) -> Option<&LanTransportFeedbackMessage> {
-        self.core.last_lan_transport_feedback()
-    }
-
-    pub fn send_session_readiness(
-        &mut self,
-        message: &SessionReadinessMessage,
-    ) -> SessionCommandStatus {
-        let Some(config_id) = self.core.negotiated_stream().map(|s| s.config_id) else {
-            return SessionCommandStatus::InvalidState;
-        };
-        if self.core.is_terminal() || !self.readiness_feedback_negotiated() {
-            return SessionCommandStatus::InvalidState;
-        }
-        if !matches!(
-            self.core.state(),
-            SessionState::Streaming
-                | SessionState::AwaitingFirstIdr
-                | SessionState::Reconfiguring
-                | SessionState::Paused
-        ) {
-            return SessionCommandStatus::InvalidState;
-        }
-        let Ok(body) = encode_session_readiness(message) else {
-            return SessionCommandStatus::InvalidArgument;
-        };
-        self.queue_control(ControlOpcode::SessionReadiness, 0, config_id, body, 0);
-        SessionCommandStatus::Ok
-    }
-
-    pub fn take_session_readiness_messages(&mut self) -> Vec<SessionReadinessMessage> {
-        std::mem::take(&mut self.readiness_messages)
-    }
-
-    pub fn send_input_share_control(
-        &mut self,
-        message: &InputShareControlMessage,
-    ) -> SessionCommandStatus {
-        let Some(config_id) = self.core.negotiated_stream().map(|s| s.config_id) else {
-            return SessionCommandStatus::InvalidState;
-        };
-        if self.core.is_terminal() || !self.input_share_negotiated() {
-            return SessionCommandStatus::InvalidState;
-        }
-        if !matches!(
-            self.core.state(),
-            SessionState::Streaming
-                | SessionState::AwaitingFirstIdr
-                | SessionState::Reconfiguring
-                | SessionState::Paused
-        ) {
-            return SessionCommandStatus::InvalidState;
-        }
-        let Ok(body) = encode_input_share_control(message) else {
-            return SessionCommandStatus::InvalidArgument;
-        };
-        self.queue_control(ControlOpcode::InputShareControl, 0, config_id, body, 0);
-        SessionCommandStatus::Ok
-    }
-
-    pub fn take_input_share_control_messages(&mut self) -> Vec<InputShareControlMessage> {
-        std::mem::take(&mut self.input_share_control_messages)
     }
 
     pub fn request_idr(&mut self) -> SessionCommandStatus {

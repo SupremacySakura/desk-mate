@@ -38,6 +38,7 @@ final class VibeCodingEditorModal extends FrameLayout {
     private final boolean isPhone;
     private final Callbacks callbacks;
     private StudioDrawables.Palette palette;
+    private final EditorModalUi ui;
 
     private VibeCodingModel.Settings workingSettings = VibeCodingModel.Settings.defaults();
     private boolean isWindowsHost;
@@ -51,6 +52,7 @@ final class VibeCodingEditorModal extends FrameLayout {
         this.isPhone = isPhone;
         this.callbacks = callbacks;
         this.palette = StudioDrawables.palette(context);
+        ui = new EditorModalUi(context, this.palette);
 
         setBackgroundColor(0x88000000);
         setClickable(true);
@@ -85,6 +87,7 @@ final class VibeCodingEditorModal extends FrameLayout {
 
     void updatePalette(StudioDrawables.Palette newPalette) {
         this.palette = newPalette;
+        ui.palette = newPalette;
         if (card != null) {
             card.setBackground(StudioDrawables.card(
                 getContext(), palette.cardSolid, palette.hairline, 20f, 1f));
@@ -132,7 +135,7 @@ final class VibeCodingEditorModal extends FrameLayout {
         header.setGravity(Gravity.CENTER_VERTICAL);
 
         if (showBackToMain) {
-            final ImageButton back = makeIconBtn(ctx, R.drawable.ic_quiet_back, "返回");
+            final ImageButton back = ui.makeIconBtn(ctx, R.drawable.ic_quiet_back, "返回");
             back.setOnClickListener(v -> {
                 editingSlotIndex = -1;
                 rebuild();
@@ -149,7 +152,7 @@ final class VibeCodingEditorModal extends FrameLayout {
         titleView.setTextColor(palette.ink);
         header.addView(titleView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        final ImageButton close = makeIconBtn(ctx, R.drawable.ic_quiet_close, "关闭");
+        final ImageButton close = ui.makeIconBtn(ctx, R.drawable.ic_quiet_close, "关闭");
         close.setOnClickListener(v -> closeModal());
         header.addView(close, new LinearLayout.LayoutParams(dp(30f), dp(30f)));
 
@@ -163,8 +166,8 @@ final class VibeCodingEditorModal extends FrameLayout {
         addHeader(ctx, "Vibe Coding 设置", false);
 
         // 1. Voice & Mic settings card
-        final LinearLayout micSection = makeSectionCard(ctx);
-        addToggleRow(ctx, micSection, "使用手机麦克风",
+        final LinearLayout micSection = ui.makeSectionCard(ctx);
+        ui.addToggleRow(ctx, micSection, "使用手机麦克风",
             "关闭或电脑无虚拟麦驱动时，仅发送听写热键",
             workingSettings.phoneMicEnabled, () -> {
                 workingSettings.phoneMicEnabled = !workingSettings.phoneMicEnabled;
@@ -172,7 +175,7 @@ final class VibeCodingEditorModal extends FrameLayout {
                 rebuild();
             });
         micSection.addView(UiModels.makeHairlineDivider(ctx, palette.softHairline, 0.7f));
-        addToggleRow(ctx, micSection, "左滑取消同时发送 Esc",
+        ui.addToggleRow(ctx, micSection, "左滑取消同时发送 Esc",
             "取消本次听写时补发 Esc 关闭输入法候选",
             workingSettings.cancelSendsEsc, () -> {
                 workingSettings.cancelSendsEsc = !workingSettings.cancelSendsEsc;
@@ -225,10 +228,10 @@ final class VibeCodingEditorModal extends FrameLayout {
         delayRow.addView(delaySeek, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         micSection.addView(delayRow);
-        addSection(ctx, "语音与上屏", micSection);
+        ui.addSection(body, ctx, "语音与上屏", micSection);
 
         // 2. Dictation hotkey presets
-        final LinearLayout presetSection = makeSectionCard(ctx);
+        final LinearLayout presetSection = ui.makeSectionCard(ctx);
         final VibeCodingModel.HotkeyConfig eff = workingSettings.resolveEffectiveHotkey(isWindowsHost);
         final TextView effLabel = new TextView(ctx);
         effLabel.setText("当前生效：" + eff.displayLabel(isWindowsHost) + " · " + eff.triggerMode.label
@@ -242,12 +245,12 @@ final class VibeCodingEditorModal extends FrameLayout {
             final LinearLayout pair = new LinearLayout(ctx);
             pair.setOrientation(LinearLayout.HORIZONTAL);
             pair.addView(makePresetChip(ctx, VibeCodingModel.DICTATION_PRESETS[i]),
-                weightLp(0, 1f, dp(4f)));
+                ui.weightLp(0, 1f, dp(4f)));
             if (i + 1 < VibeCodingModel.DICTATION_PRESETS.length) {
                 pair.addView(makePresetChip(ctx, VibeCodingModel.DICTATION_PRESETS[i + 1]),
-                    weightLp(dp(4f), 1f, 0));
+                    ui.weightLp(dp(4f), 1f, 0));
             } else {
-                pair.addView(new View(ctx), weightLp(dp(4f), 1f, 0));
+                pair.addView(new View(ctx), ui.weightLp(dp(4f), 1f, 0));
             }
             final LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -258,11 +261,11 @@ final class VibeCodingEditorModal extends FrameLayout {
         if (VibeCodingModel.PRESET_CUSTOM.equals(workingSettings.activePresetId)) {
             presetSection.addView(buildCustomHotkeyControls(ctx));
         }
-        addSection(ctx, "听写热键预设", presetSection);
+        ui.addSection(body, ctx, "听写热键预设", presetSection);
 
         // 3. Profile switching & slots
-        final LinearLayout profSection = makeSectionCard(ctx);
-        addToggleRow(ctx, profSection, "按前台应用自动切换方案",
+        final LinearLayout profSection = ui.makeSectionCard(ctx);
+        ui.addToggleRow(ctx, profSection, "按前台应用自动切换方案",
             "识别终端 / IDE 后 350 ms 防抖切换",
             workingSettings.autoSwitchProfile, () -> {
                 workingSettings.autoSwitchProfile = !workingSettings.autoSwitchProfile;
@@ -270,7 +273,7 @@ final class VibeCodingEditorModal extends FrameLayout {
                 rebuild();
             });
         profSection.addView(UiModels.makeHairlineDivider(ctx, palette.softHairline, 0.7f));
-        addToggleRow(ctx, profSection, "锁定当前方案",
+        ui.addToggleRow(ctx, profSection, "锁定当前方案",
             "手动锁定后忽略前台应用变化",
             workingSettings.profileLocked, () -> {
                 workingSettings.profileLocked = !workingSettings.profileLocked;
@@ -285,7 +288,7 @@ final class VibeCodingEditorModal extends FrameLayout {
         for (int i = 0; i < workingSettings.profiles.size(); i++) {
             final VibeCodingModel.ActionProfile p = workingSettings.profiles.get(i);
             final boolean active = p.id.equals(workingSettings.activeProfileId);
-            final TextView chip = makePillChip(ctx, p.name, active);
+            final TextView chip = ui.makePillChip(ctx, p.name, active);
             chip.setOnClickListener(v -> {
                 workingSettings.activeProfileId = p.id;
                 commit();
@@ -303,11 +306,11 @@ final class VibeCodingEditorModal extends FrameLayout {
             for (int i = 0; i < slots.size(); i += 2) {
                 final LinearLayout row = new LinearLayout(ctx);
                 row.setOrientation(LinearLayout.HORIZONTAL);
-                row.addView(makeEditableSlotCard(ctx, i, slots.get(i)), weightLp(0, 1f, dp(4f)));
+                row.addView(makeEditableSlotCard(ctx, i, slots.get(i)), ui.weightLp(0, 1f, dp(4f)));
                 if (i + 1 < slots.size()) {
-                    row.addView(makeEditableSlotCard(ctx, i + 1, slots.get(i + 1)), weightLp(dp(4f), 1f, 0));
+                    row.addView(makeEditableSlotCard(ctx, i + 1, slots.get(i + 1)), ui.weightLp(dp(4f), 1f, 0));
                 } else {
-                    row.addView(new View(ctx), weightLp(dp(4f), 1f, 0));
+                    row.addView(new View(ctx), ui.weightLp(dp(4f), 1f, 0));
                 }
                 final LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -335,7 +338,7 @@ final class VibeCodingEditorModal extends FrameLayout {
             rsLp.topMargin = dp(4f);
             profSection.addView(resetBtn, rsLp);
         }
-        addSection(ctx, "AI 动作方案（点击槽位编辑）", profSection);
+        ui.addSection(body, ctx, "AI 动作方案（点击槽位编辑）", profSection);
     }
 
     private View buildCustomHotkeyControls(Context ctx) {
@@ -343,7 +346,7 @@ final class VibeCodingEditorModal extends FrameLayout {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(0, dp(6f), 0, 0);
 
-        final TextView keyLbl = makeMiniLabel(ctx, "自定义按键");
+        final TextView keyLbl = ui.makeMiniLabel(ctx, "自定义按键");
         box.addView(keyLbl);
         final HorizontalScrollView hsv = new HorizontalScrollView(ctx);
         hsv.setHorizontalScrollBarEnabled(false);
@@ -351,7 +354,7 @@ final class VibeCodingEditorModal extends FrameLayout {
         keyRow.setOrientation(LinearLayout.HORIZONTAL);
         for (final VibeCodingModel.KeyOption opt : VibeCodingModel.CUSTOM_KEY_OPTIONS) {
             final boolean sel = workingSettings.customHotkey.hidUsage == opt.hidUsage;
-            final TextView chip = makePillChip(ctx, opt.label, sel);
+            final TextView chip = ui.makePillChip(ctx, opt.label, sel);
             chip.setPadding(dp(10f), 0, dp(10f), 0);
             chip.setOnClickListener(v -> {
                 workingSettings.customHotkey.hidUsage = opt.hidUsage;
@@ -366,21 +369,21 @@ final class VibeCodingEditorModal extends FrameLayout {
         hsv.addView(keyRow);
         box.addView(hsv, UiModels.bottomMarginLp(ctx, 8f));
 
-        box.addView(makeMiniLabel(ctx, "修饰键"));
+        box.addView(ui.makeMiniLabel(ctx, "修饰键"));
         box.addView(makeModifierRow(ctx, workingSettings.customHotkey.modifiers, nextMask -> {
             workingSettings.customHotkey.modifiers = nextMask;
             commit();
             rebuild();
         }), UiModels.bottomMarginLp(ctx, 8f));
 
-        box.addView(makeMiniLabel(ctx, "触发模式"));
+        box.addView(ui.makeMiniLabel(ctx, "触发模式"));
         final LinearLayout trigRow = new LinearLayout(ctx);
         trigRow.setOrientation(LinearLayout.HORIZONTAL);
         final VibeCodingModel.DictationTriggerMode[] modes = VibeCodingModel.DictationTriggerMode.values();
         for (int i = 0; i < modes.length; i++) {
             final VibeCodingModel.DictationTriggerMode m = modes[i];
             final boolean sel = workingSettings.customHotkey.triggerMode == m;
-            final TextView chip = makePillChip(ctx, m.label, sel);
+            final TextView chip = ui.makePillChip(ctx, m.label, sel);
             chip.setOnClickListener(v -> {
                 workingSettings.customHotkey.triggerMode = m;
                 commit();
@@ -405,18 +408,18 @@ final class VibeCodingEditorModal extends FrameLayout {
         final VibeCodingModel.ActionSlot slot = profile.slots.get(slotIdx);
         addHeader(ctx, "编辑槽位 " + (slotIdx + 1) + " · " + profile.name, true);
 
-        final LinearLayout cardBox = makeSectionCard(ctx);
+        final LinearLayout cardBox = ui.makeSectionCard(ctx);
 
-        cardBox.addView(makeMiniLabel(ctx, "按钮名称"));
-        final EditText labelInput = makeTextInput(ctx, slot.label, "例如：审查改动", false);
+        cardBox.addView(ui.makeMiniLabel(ctx, "按钮名称"));
+        final EditText labelInput = ui.makeTextInput(ctx, slot.label, "例如：审查改动", false);
         cardBox.addView(labelInput, UiModels.bottomMarginLp(ctx, 10f));
 
-        cardBox.addView(makeMiniLabel(ctx, "动作类型"));
+        cardBox.addView(ui.makeMiniLabel(ctx, "动作类型"));
         final LinearLayout typeRow = new LinearLayout(ctx);
         typeRow.setOrientation(LinearLayout.HORIZONTAL);
-        final TextView shortcutTab = makePillChip(ctx, "快捷键组合",
+        final TextView shortcutTab = ui.makePillChip(ctx, "快捷键组合",
             slot.type == VibeCodingModel.ActionType.HID_COMBO);
-        final TextView promptTab = makePillChip(ctx, "Prompt 文本宏",
+        final TextView promptTab = ui.makePillChip(ctx, "Prompt 文本宏",
             slot.type == VibeCodingModel.ActionType.PROMPT_MACRO);
         shortcutTab.setOnClickListener(v -> {
             slot.label = labelInput.getText().toString().trim();
@@ -429,15 +432,15 @@ final class VibeCodingEditorModal extends FrameLayout {
             slot.type = VibeCodingModel.ActionType.PROMPT_MACRO;
             rebuild();
         });
-        typeRow.addView(shortcutTab, weightLp(0, 1f, dp(4f)));
-        typeRow.addView(promptTab, weightLp(dp(4f), 1f, 0));
+        typeRow.addView(shortcutTab, ui.weightLp(0, 1f, dp(4f)));
+        typeRow.addView(promptTab, ui.weightLp(dp(4f), 1f, 0));
         cardBox.addView(typeRow, UiModels.bottomMarginLp(ctx, 10f));
 
         final EditText promptInput;
         final TextView promptErrorView;
         if (slot.type == VibeCodingModel.ActionType.PROMPT_MACRO) {
-            cardBox.addView(makeMiniLabel(ctx, "发送文本（通过 0x1D UTF-8 注入）"));
-            promptInput = makeTextInput(ctx, slot.promptText, "例如：/compact 或 运行测试", true);
+            cardBox.addView(ui.makeMiniLabel(ctx, "发送文本（通过 0x1D UTF-8 注入）"));
+            promptInput = ui.makeTextInput(ctx, slot.promptText, "例如：/compact 或 运行测试", true);
             cardBox.addView(promptInput, UiModels.bottomMarginLp(ctx, 4f));
 
             final LinearLayout metaRow = new LinearLayout(ctx);
@@ -476,7 +479,7 @@ final class VibeCodingEditorModal extends FrameLayout {
                 }
             });
 
-            addToggleRow(ctx, cardBox, "自动发送回车", "注入文本后补发 Enter",
+            ui.addToggleRow(ctx, cardBox, "自动发送回车", "注入文本后补发 Enter",
                 slot.autoEnter, () -> {
                     slot.label = labelInput.getText().toString().trim();
                     slot.promptText = promptInput.getText().toString();
@@ -486,7 +489,7 @@ final class VibeCodingEditorModal extends FrameLayout {
         } else {
             promptInput = null;
             promptErrorView = null;
-            cardBox.addView(makeMiniLabel(ctx, "主键"));
+            cardBox.addView(ui.makeMiniLabel(ctx, "主键"));
             final int[] keyChoices = new int[] {
                 VibeCodingModel.HID_TAB, VibeCodingModel.HID_ESC, VibeCodingModel.HID_ENTER,
                 VibeCodingModel.HID_SPACE, VibeCodingModel.HID_UP, VibeCodingModel.HID_DOWN,
@@ -501,7 +504,7 @@ final class VibeCodingEditorModal extends FrameLayout {
             kRow.setOrientation(LinearLayout.HORIZONTAL);
             for (final int usage : keyChoices) {
                 final boolean sel = slot.hidUsage == usage;
-                final TextView chip = makePillChip(ctx, VibeCodingModel.keyName(usage, isWindowsHost), sel);
+                final TextView chip = ui.makePillChip(ctx, VibeCodingModel.keyName(usage, isWindowsHost), sel);
                 chip.setPadding(dp(11f), 0, dp(11f), 0);
                 chip.setOnClickListener(v -> {
                     slot.label = labelInput.getText().toString().trim();
@@ -516,14 +519,14 @@ final class VibeCodingEditorModal extends FrameLayout {
             khsv.addView(kRow);
             cardBox.addView(khsv, UiModels.bottomMarginLp(ctx, 8f));
 
-            cardBox.addView(makeMiniLabel(ctx, "修饰键"));
+            cardBox.addView(ui.makeMiniLabel(ctx, "修饰键"));
             cardBox.addView(makeModifierRow(ctx, slot.modifiers, nextMask -> {
                 slot.label = labelInput.getText().toString().trim();
                 slot.modifiers = nextMask;
                 rebuild();
             }), UiModels.bottomMarginLp(ctx, 8f));
 
-            addToggleRow(ctx, cardBox, "Win 自动将 ⌘ 映射为 Ctrl",
+            ui.addToggleRow(ctx, cardBox, "Win 自动将 ⌘ 映射为 Ctrl",
                 "同一套快捷键在 macOS / Windows 通用",
                 slot.adaptPrimaryMod, () -> {
                     slot.label = labelInput.getText().toString().trim();
@@ -586,7 +589,7 @@ final class VibeCodingEditorModal extends FrameLayout {
         for (int i = 0; i < bits.length; i++) {
             final int bit = bits[i];
             final boolean on = (currentMask & bit) != 0;
-            final TextView chip = makePillChip(ctx, names[i], on);
+            final TextView chip = ui.makePillChip(ctx, names[i], on);
             chip.setOnClickListener(v -> onChange.accept(currentMask ^ bit));
             final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(28f), 1f);
             if (i < bits.length - 1) lp.rightMargin = dp(6f);
@@ -666,128 +669,6 @@ final class VibeCodingEditorModal extends FrameLayout {
         final ImageView editIcon = UiIcons.decorativeImage(ctx, R.drawable.ic_quiet_edit, palette.inkMuted, 13f);
         box.addView(editIcon, new LinearLayout.LayoutParams(dp(13f), dp(13f)));
         return box;
-    }
-
-    private void addToggleRow(Context ctx, LinearLayout parent, String title, String subtitle,
-                              boolean checked, Runnable onToggle) {
-        final LinearLayout row = new LinearLayout(ctx);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, dp(7f), 0, dp(7f));
-        row.setOnClickListener(v -> onToggle.run());
-
-        final LinearLayout textCol = new LinearLayout(ctx);
-        textCol.setOrientation(LinearLayout.VERTICAL);
-        final TextView tv = new TextView(ctx);
-        tv.setText(title);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setTextColor(palette.ink);
-        textCol.addView(tv);
-        if (subtitle != null && !subtitle.isEmpty()) {
-            final TextView sv = new TextView(ctx);
-            sv.setText(subtitle);
-            sv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-            sv.setTextColor(palette.inkMuted);
-            textCol.addView(sv);
-        }
-        row.addView(textCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        final FrameLayout pill = new FrameLayout(ctx);
-        pill.setBackground(StudioDrawables.pill(
-            ctx, checked ? palette.accent : palette.subtle,
-            checked ? Color.TRANSPARENT : palette.hairline, checked ? 0f : 0.7f));
-        final View knob = new View(ctx);
-        knob.setBackground(StudioDrawables.circleDot(checked ? palette.accentFg : palette.inkMuted));
-        final LayoutParams kLp = new LayoutParams(dp(16f), dp(16f),
-            (checked ? Gravity.END : Gravity.START) | Gravity.CENTER_VERTICAL);
-        kLp.setMargins(dp(3f), 0, dp(3f), 0);
-        pill.addView(knob, kLp);
-        final LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(dp(40f), dp(22f));
-        pLp.leftMargin = dp(10f);
-        row.addView(pill, pLp);
-
-        parent.addView(row);
-    }
-
-    private LinearLayout makeSectionCard(Context ctx) {
-        final LinearLayout cardBox = new LinearLayout(ctx);
-        cardBox.setOrientation(LinearLayout.VERTICAL);
-        cardBox.setPadding(dp(12f), dp(10f), dp(12f), dp(10f));
-        cardBox.setBackground(StudioDrawables.card(ctx, palette.surface, palette.hairline, 14f, 0.7f));
-        return cardBox;
-    }
-
-    private void addSection(Context ctx, String title, View content) {
-        final TextView lbl = makeMiniLabel(ctx, title);
-        body.addView(lbl, UiModels.bottomMarginLp(ctx, 5f));
-        body.addView(content, UiModels.bottomMarginLp(ctx, 12f));
-    }
-
-    private TextView makeMiniLabel(Context ctx, String text) {
-        final TextView tv = new TextView(ctx);
-        tv.setText(text);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setTextColor(palette.inkMuted);
-        return tv;
-    }
-
-    private TextView makePillChip(Context ctx, String text, boolean active) {
-        final TextView tv = new TextView(ctx);
-        tv.setText(text);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        tv.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-        tv.setTextColor(active ? palette.accentFg : palette.inkSecondary);
-        tv.setGravity(Gravity.CENTER);
-        tv.setMaxLines(1);
-        tv.setEllipsize(TextUtils.TruncateAt.END);
-        tv.setBackground(StudioDrawables.card(
-            ctx, active ? palette.accent : palette.subtle,
-            active ? Color.TRANSPARENT : palette.softHairline, 8f, active ? 0f : 0.6f));
-        UiModels.attachPressScale(tv);
-        return tv;
-    }
-
-    private EditText makeTextInput(Context ctx, String initial, String hint, boolean multiLine) {
-        final EditText et = new EditText(ctx);
-        et.setText(initial != null ? initial : "");
-        et.setHint(hint);
-        et.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
-        et.setTextColor(palette.ink);
-        et.setHintTextColor(palette.inkMuted);
-        et.setPadding(dp(11f), dp(9f), dp(11f), dp(9f));
-        et.setBackground(StudioDrawables.card(ctx, palette.subtle, palette.hairline, 10f, 0.8f));
-        if (multiLine) {
-            et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
-            et.setMinLines(2);
-            et.setMaxLines(4);
-            et.setGravity(Gravity.TOP | Gravity.START);
-        } else {
-            et.setSingleLine(true);
-            et.setInputType(InputType.TYPE_CLASS_TEXT);
-        }
-        return et;
-    }
-
-    private ImageButton makeIconBtn(Context ctx, int iconRes, String desc) {
-        final ImageButton btn = new ImageButton(ctx);
-        btn.setImageResource(iconRes);
-        btn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        btn.setPadding(dp(6f), dp(6f), dp(6f), dp(6f));
-        btn.setContentDescription(desc);
-        UiIcons.tint(btn, palette.inkSecondary);
-        btn.setBackground(StudioDrawables.card(ctx, palette.subtle, Color.TRANSPARENT, 9f, 0f));
-        UiModels.attachPressScale(btn);
-        return btn;
-    }
-
-    private LinearLayout.LayoutParams weightLp(int leftMargin, float weight, int rightMargin) {
-        final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.WRAP_CONTENT, weight);
-        lp.leftMargin = leftMargin;
-        lp.rightMargin = rightMargin;
-        return lp;
     }
 
     private int dp(float v) {

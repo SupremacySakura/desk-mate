@@ -777,29 +777,14 @@ final class DrawingTabletView extends FrameLayout {
 
     private void sendShortcutSpec(CanvasGestureRecognizer.ShortcutSpec spec) {
         if (isDisposed || nativeHandle == 0L || spec == null || spec.hidUsage == 0) return;
+        sendChordTap(spec.modMask, spec.hidUsage);
+    }
+
+    private void sendChordTap(int modMask, int hidUsage) {
         final int[] modUsages = new int[4];
         final int[] modBits = new int[4];
-        int count = 0;
-        if ((spec.modMask & TabletExpressKeys.HID_MOD_CTRL) != 0
-                && (heldModMask & TabletExpressKeys.HID_MOD_CTRL) == 0) {
-            modUsages[count] = TabletExpressKeys.HID_KEY_LCTRL;
-            modBits[count++] = TabletExpressKeys.HID_MOD_CTRL;
-        }
-        if ((spec.modMask & TabletExpressKeys.HID_MOD_ALT) != 0
-                && (heldModMask & TabletExpressKeys.HID_MOD_ALT) == 0) {
-            modUsages[count] = TabletExpressKeys.HID_KEY_LALT;
-            modBits[count++] = TabletExpressKeys.HID_MOD_ALT;
-        }
-        if ((spec.modMask & TabletExpressKeys.HID_MOD_SHIFT) != 0
-                && (heldModMask & TabletExpressKeys.HID_MOD_SHIFT) == 0) {
-            modUsages[count] = TabletExpressKeys.HID_KEY_LSHIFT;
-            modBits[count++] = TabletExpressKeys.HID_MOD_SHIFT;
-        }
-        if ((spec.modMask & TabletExpressKeys.HID_MOD_META) != 0
-                && (heldModMask & TabletExpressKeys.HID_MOD_META) == 0) {
-            modUsages[count] = TabletExpressKeys.HID_KEY_LMETA;
-            modBits[count++] = TabletExpressKeys.HID_MOD_META;
-        }
+        final int count = TabletExpressKeys.collectMissingModifiers(
+            modMask, heldModMask, 0, modUsages, modBits);
 
         int runningMask = heldModMask;
         for (int i = 0; i < count; i++) {
@@ -808,9 +793,9 @@ final class DrawingTabletView extends FrameLayout {
                 runningMask | TabletExpressKeys.HID_FLAG_KEY_DOWN, 0f, 0f, 0f, 0f, modUsages[i]);
         }
         NativeBridge.sendInput(nativeHandle, TabletExpressKeys.KEY_KIND, 0,
-            runningMask | TabletExpressKeys.HID_FLAG_KEY_DOWN, 0f, 0f, 0f, 0f, spec.hidUsage);
+            runningMask | TabletExpressKeys.HID_FLAG_KEY_DOWN, 0f, 0f, 0f, 0f, hidUsage);
         NativeBridge.sendInput(nativeHandle, TabletExpressKeys.KEY_KIND, 0,
-            runningMask, 0f, 0f, 0f, 0f, spec.hidUsage);
+            runningMask, 0f, 0f, 0f, 0f, hidUsage);
         for (int i = count - 1; i >= 0; i--) {
             runningMask &= ~modBits[i];
             NativeBridge.sendInput(nativeHandle, TabletExpressKeys.KEY_KIND, 0,
@@ -848,45 +833,7 @@ final class DrawingTabletView extends FrameLayout {
         if (resolved.hidUsage == 0) {
             return;
         }
-        final int[] modUsages = new int[4];
-        final int[] modBits = new int[4];
-        int count = 0;
-        if ((resolved.modMask & TabletExpressKeys.HID_MOD_CTRL) != 0
-                && (heldModMask & TabletExpressKeys.HID_MOD_CTRL) == 0) {
-            modUsages[count] = TabletExpressKeys.HID_KEY_LCTRL;
-            modBits[count++] = TabletExpressKeys.HID_MOD_CTRL;
-        }
-        if ((resolved.modMask & TabletExpressKeys.HID_MOD_ALT) != 0
-                && (heldModMask & TabletExpressKeys.HID_MOD_ALT) == 0) {
-            modUsages[count] = TabletExpressKeys.HID_KEY_LALT;
-            modBits[count++] = TabletExpressKeys.HID_MOD_ALT;
-        }
-        if ((resolved.modMask & TabletExpressKeys.HID_MOD_SHIFT) != 0
-                && (heldModMask & TabletExpressKeys.HID_MOD_SHIFT) == 0) {
-            modUsages[count] = TabletExpressKeys.HID_KEY_LSHIFT;
-            modBits[count++] = TabletExpressKeys.HID_MOD_SHIFT;
-        }
-        if ((resolved.modMask & TabletExpressKeys.HID_MOD_META) != 0
-                && (heldModMask & TabletExpressKeys.HID_MOD_META) == 0) {
-            modUsages[count] = TabletExpressKeys.HID_KEY_LMETA;
-            modBits[count++] = TabletExpressKeys.HID_MOD_META;
-        }
-
-        int runningMask = heldModMask;
-        for (int i = 0; i < count; i++) {
-            runningMask |= modBits[i];
-            NativeBridge.sendInput(nativeHandle, TabletExpressKeys.KEY_KIND, 0,
-                runningMask | TabletExpressKeys.HID_FLAG_KEY_DOWN, 0f, 0f, 0f, 0f, modUsages[i]);
-        }
-        NativeBridge.sendInput(nativeHandle, TabletExpressKeys.KEY_KIND, 0,
-            runningMask | TabletExpressKeys.HID_FLAG_KEY_DOWN, 0f, 0f, 0f, 0f, resolved.hidUsage);
-        NativeBridge.sendInput(nativeHandle, TabletExpressKeys.KEY_KIND, 0,
-            runningMask, 0f, 0f, 0f, 0f, resolved.hidUsage);
-        for (int i = count - 1; i >= 0; i--) {
-            runningMask &= ~modBits[i];
-            NativeBridge.sendInput(nativeHandle, TabletExpressKeys.KEY_KIND, 0,
-                runningMask, 0f, 0f, 0f, 0f, modUsages[i]);
-        }
+        sendChordTap(resolved.modMask, resolved.hidUsage);
     }
 
     private void setHoldExpressKey(TabletExpressKeys.KeySlot slot, boolean down) {
@@ -1917,26 +1864,7 @@ final class DrawingTabletView extends FrameLayout {
     }
 
     private FrameLayout makePlusIcon(int color) {
-        final FrameLayout box = new FrameLayout(getContext());
-        final int armPx = dp(10f);
-        final int thickPx = Math.max(2, dp(1.5f));
-
-        final View hBar = new View(getContext());
-        final GradientDrawable hg = new GradientDrawable();
-        hg.setColor(color);
-        hg.setCornerRadius(2f);
-        hBar.setBackground(hg);
-        box.addView(hBar, new FrameLayout.LayoutParams(armPx, thickPx, Gravity.CENTER));
-
-        final View vBar = new View(getContext());
-        final GradientDrawable vg = new GradientDrawable();
-        vg.setColor(color);
-        vg.setCornerRadius(2f);
-        vBar.setBackground(vg);
-        box.addView(vBar, new FrameLayout.LayoutParams(thickPx, armPx, Gravity.CENTER));
-
-        box.setLayoutParams(new LinearLayout.LayoutParams(dp(13f), dp(13f)));
-        return box;
+        return EditorModalUi.plusIconView(getContext(), color, 13f, 10f);
     }
 
     private boolean handleCanvasTouch(MotionEvent event) {

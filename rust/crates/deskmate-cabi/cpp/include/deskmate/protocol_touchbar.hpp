@@ -229,130 +229,148 @@ struct TouchBarAppListMessage {
                          const TouchBarAppListMessage&) = default;
 };
 
-[[nodiscard]] inline Result<std::vector<std::uint8_t>>
-encode_touch_bar_subscribe(const TouchBarSubscribeMessage& m) {
-  const DmTouchBarSubscribeMessage c{m.flags, m.feature_mask, m.spectrum_hz,
-                                     m.spectrum_bands, m.art_max_px,
-                                     m.system_stats_hz};
-  cabi_detail::OwnedBytesGuard out;
-  const DmProtoError err = dm_proto_encode_touch_bar_subscribe(&c, &out.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
+
+namespace detail {
+[[nodiscard]] inline DmTouchBarSubscribeMessage to_c_tbs(
+    const TouchBarSubscribeMessage& m) noexcept {
+  return DmTouchBarSubscribeMessage{m.flags, m.feature_mask, m.spectrum_hz,
+                                    m.spectrum_bands, m.art_max_px,
+                                    m.system_stats_hz};
+}
+[[nodiscard]] inline TouchBarSubscribeMessage from_c_tbs(
+    const DmTouchBarSubscribeMessage& m) noexcept {
+  return TouchBarSubscribeMessage{m.flags, m.feature_mask, m.spectrum_hz,
+                                  m.spectrum_bands, m.art_max_px,
+                                  m.system_stats_hz};
+}
+[[nodiscard]] inline DmTouchBarSystemStateMessage to_c_tbsys(
+    const TouchBarSystemStateMessage& m) noexcept {
+  return DmTouchBarSystemStateMessage{
+      static_cast<std::uint8_t>(m.app_category), m.state_flags, m.volume_pct,
+      m.brightness_pct, m.cpu_pct, m.mem_pct, m.battery_pct,
+      static_cast<std::uint8_t>(m.ime_mode), m.host_epoch_ms,
+      cabi_detail::to_slice(m.app_id), cabi_detail::to_slice(m.app_name),
+      cabi_detail::to_slice(m.ime_label)};
+}
+[[nodiscard]] inline TouchBarSystemStateMessage from_c_tbsys(
+    const DmTouchBarSystemStateMessage* m) {
+  return TouchBarSystemStateMessage{
+      static_cast<TouchBarAppCategory>(m->app_category),
+      m->state_flags, m->volume_pct, m->brightness_pct, m->cpu_pct, m->mem_pct,
+      m->battery_pct, static_cast<TouchBarImeMode>(m->ime_mode), m->host_epoch_ms,
+      cabi_detail::to_string(m->app_id), cabi_detail::to_string(m->app_name),
+      cabi_detail::to_string(m->ime_label)};
+}
+[[nodiscard]] inline DmTouchBarMediaStateMessage to_c_tbm(
+    const TouchBarMediaStateMessage& m) noexcept {
+  return DmTouchBarMediaStateMessage{
+      static_cast<std::uint8_t>(m.playback_state), m.media_flags, m.track_id,
+      m.duration_ms, m.position_ms, m.playback_rate_x1000, m.anchor_host_us,
+      cabi_detail::to_slice(m.title), cabi_detail::to_slice(m.artist),
+      cabi_detail::to_slice(m.album), cabi_detail::to_slice(m.source_app)};
+}
+[[nodiscard]] inline TouchBarMediaStateMessage from_c_tbm(
+    const DmTouchBarMediaStateMessage* m) {
+  return TouchBarMediaStateMessage{
+      static_cast<TouchBarPlaybackState>(m->playback_state), m->media_flags,
+      m->track_id, m->duration_ms, m->position_ms, m->playback_rate_x1000,
+      m->anchor_host_us, cabi_detail::to_string(m->title),
+      cabi_detail::to_string(m->artist), cabi_detail::to_string(m->album),
+      cabi_detail::to_string(m->source_app)};
+}
+[[nodiscard]] inline TouchBarLyricStateMessage from_c_tbl(
+    const DmTouchBarLyricStateMessage* m) {
+  TouchBarLyricStateMessage out{
+      m->lyric_flags, m->track_id, m->line_index, m->line_start_ms,
+      m->line_end_ms, cabi_detail::to_string(m->text),
+      cabi_detail::to_string(m->sub_text), cabi_detail::to_string(m->next_text),
+      {}};
+  if (m->word_spans != nullptr && m->word_spans_len > 0) {
+    out.word_spans.reserve(m->word_spans_len);
+    for (std::size_t i = 0; i < m->word_spans_len; ++i) {
+      const auto& w = m->word_spans[i];
+      out.word_spans.push_back(TouchBarLyricWordSpan{
+          w.offset_ms, w.duration_x10_ms, w.utf8_byte_len});
+    }
   }
-  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+  return out;
+}
+[[nodiscard]] inline DmTouchBarMediaArtMessage to_c_tba(
+    const TouchBarMediaArtMessage& m) noexcept {
+  return DmTouchBarMediaArtMessage{
+      static_cast<std::uint8_t>(m.image_format), m.width, m.height, m.accent_r,
+      m.accent_g, m.accent_b, m.track_id, cabi_detail::to_slice(m.image_bytes)};
+}
+[[nodiscard]] inline TouchBarMediaArtMessage from_c_tba(
+    const DmTouchBarMediaArtMessage* m) {
+  return TouchBarMediaArtMessage{
+      static_cast<TouchBarArtFormat>(m->image_format), m->width, m->height,
+      m->accent_r, m->accent_g, m->accent_b, m->track_id,
+      cabi_detail::to_vector(m->image_bytes)};
+}
+[[nodiscard]] inline DmTouchBarSpectrumMessage to_c_tbsp(
+    const TouchBarSpectrumMessage& m) noexcept {
+  return DmTouchBarSpectrumMessage{
+      m.peak_level, m.flags, m.frame_seq, cabi_detail::to_slice(m.bands)};
+}
+[[nodiscard]] inline TouchBarSpectrumMessage from_c_tbsp(
+    const DmTouchBarSpectrumMessage* m) {
+  return TouchBarSpectrumMessage{
+      m->peak_level, m->flags, m->frame_seq, cabi_detail::to_vector(m->bands)};
+}
+[[nodiscard]] inline DmTouchBarActionMessage to_c_tbact(
+    const TouchBarActionMessage& m) noexcept {
+  return DmTouchBarActionMessage{
+      static_cast<std::uint8_t>(m.action_kind), m.flags, m.param_i32,
+      cabi_detail::to_slice(m.payload)};
+}
+[[nodiscard]] inline TouchBarActionMessage from_c_tbact(
+    const DmTouchBarActionMessage* m) {
+  return TouchBarActionMessage{
+      static_cast<TouchBarActionKind>(m->action_kind), m->flags, m->param_i32,
+      cabi_detail::to_string(m->payload)};
+}
+}  // namespace detail
+
+[[nodiscard]] inline Result<std::vector<std::uint8_t>>
+encode_touch_bar_subscribe(const TouchBarSubscribeMessage& m)  {
+  const DmTouchBarSubscribeMessage c = detail::to_c_tbs(m);
+  return detail::encode_bytes(dm_proto_encode_touch_bar_subscribe, &c);
 }
 
 [[nodiscard]] inline Result<TouchBarSubscribeMessage>
-decode_touch_bar_subscribe(std::span<const std::uint8_t> body) {
-  DmTouchBarSubscribeMessage c{};
-  const DmProtoError err =
-      dm_proto_decode_touch_bar_subscribe(cabi_detail::to_slice(body), &c);
-  if (err.code != 0) {
-    return Result<TouchBarSubscribeMessage>::failure(detail::from_c_error(err));
-  }
-  return Result<TouchBarSubscribeMessage>::success(TouchBarSubscribeMessage{
-      c.flags, c.feature_mask, c.spectrum_hz, c.spectrum_bands, c.art_max_px,
-      c.system_stats_hz});
+decode_touch_bar_subscribe(std::span<const std::uint8_t> body)  {
+  return detail::decode_value<TouchBarSubscribeMessage, DmTouchBarSubscribeMessage>(
+      body, dm_proto_decode_touch_bar_subscribe,
+      detail::from_c_tbs);
 }
 
 [[nodiscard]] inline Result<std::vector<std::uint8_t>>
-encode_touch_bar_system_state(const TouchBarSystemStateMessage& m) {
-  const DmTouchBarSystemStateMessage c{
-      static_cast<std::uint8_t>(m.app_category),
-      m.state_flags,
-      m.volume_pct,
-      m.brightness_pct,
-      m.cpu_pct,
-      m.mem_pct,
-      m.battery_pct,
-      static_cast<std::uint8_t>(m.ime_mode),
-      m.host_epoch_ms,
-      cabi_detail::to_slice(m.app_id),
-      cabi_detail::to_slice(m.app_name),
-      cabi_detail::to_slice(m.ime_label)};
-  cabi_detail::OwnedBytesGuard out;
-  const DmProtoError err = dm_proto_encode_touch_bar_system_state(&c, &out.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
-  }
-  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+encode_touch_bar_system_state(const TouchBarSystemStateMessage& m)  {
+  const DmTouchBarSystemStateMessage c = detail::to_c_tbsys(m);
+  return detail::encode_bytes(dm_proto_encode_touch_bar_system_state, &c);
 }
 
 [[nodiscard]] inline Result<TouchBarSystemStateMessage>
-decode_touch_bar_system_state(std::span<const std::uint8_t> body) {
-  TouchBarSystemStateMessage out{};
-  auto cb = [](void* ctx, const DmTouchBarSystemStateMessage* m) {
-    auto* d = static_cast<TouchBarSystemStateMessage*>(ctx);
-    d->app_category = static_cast<TouchBarAppCategory>(m->app_category);
-    d->state_flags = m->state_flags;
-    d->volume_pct = m->volume_pct;
-    d->brightness_pct = m->brightness_pct;
-    d->cpu_pct = m->cpu_pct;
-    d->mem_pct = m->mem_pct;
-    d->battery_pct = m->battery_pct;
-    d->ime_mode = static_cast<TouchBarImeMode>(m->ime_mode);
-    d->host_epoch_ms = m->host_epoch_ms;
-    d->app_id = cabi_detail::to_string(m->app_id);
-    d->app_name = cabi_detail::to_string(m->app_name);
-    d->ime_label = cabi_detail::to_string(m->ime_label);
-  };
-  const DmProtoError err = dm_proto_decode_touch_bar_system_state(
-      cabi_detail::to_slice(body), &out, cb);
-  if (err.code != 0) {
-    return Result<TouchBarSystemStateMessage>::failure(detail::from_c_error(err));
-  }
-  return Result<TouchBarSystemStateMessage>::success(std::move(out));
+decode_touch_bar_system_state(std::span<const std::uint8_t> body)  {
+  return detail::decode_cb<TouchBarSystemStateMessage, DmTouchBarSystemStateMessage, detail::from_c_tbsys>(
+      body, dm_proto_decode_touch_bar_system_state);
 }
 
 [[nodiscard]] inline Result<std::vector<std::uint8_t>>
-encode_touch_bar_media_state(const TouchBarMediaStateMessage& m) {
-  const DmTouchBarMediaStateMessage c{
-      static_cast<std::uint8_t>(m.playback_state),
-      m.media_flags,
-      m.track_id,
-      m.duration_ms,
-      m.position_ms,
-      m.playback_rate_x1000,
-      m.anchor_host_us,
-      cabi_detail::to_slice(m.title),
-      cabi_detail::to_slice(m.artist),
-      cabi_detail::to_slice(m.album),
-      cabi_detail::to_slice(m.source_app)};
-  cabi_detail::OwnedBytesGuard out;
-  const DmProtoError err = dm_proto_encode_touch_bar_media_state(&c, &out.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
-  }
-  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+encode_touch_bar_media_state(const TouchBarMediaStateMessage& m)  {
+  const DmTouchBarMediaStateMessage c = detail::to_c_tbm(m);
+  return detail::encode_bytes(dm_proto_encode_touch_bar_media_state, &c);
 }
 
 [[nodiscard]] inline Result<TouchBarMediaStateMessage>
-decode_touch_bar_media_state(std::span<const std::uint8_t> body) {
-  TouchBarMediaStateMessage out{};
-  auto cb = [](void* ctx, const DmTouchBarMediaStateMessage* m) {
-    auto* d = static_cast<TouchBarMediaStateMessage*>(ctx);
-    d->playback_state = static_cast<TouchBarPlaybackState>(m->playback_state);
-    d->media_flags = m->media_flags;
-    d->track_id = m->track_id;
-    d->duration_ms = m->duration_ms;
-    d->position_ms = m->position_ms;
-    d->playback_rate_x1000 = m->playback_rate_x1000;
-    d->anchor_host_us = m->anchor_host_us;
-    d->title = cabi_detail::to_string(m->title);
-    d->artist = cabi_detail::to_string(m->artist);
-    d->album = cabi_detail::to_string(m->album);
-    d->source_app = cabi_detail::to_string(m->source_app);
-  };
-  const DmProtoError err = dm_proto_decode_touch_bar_media_state(
-      cabi_detail::to_slice(body), &out, cb);
-  if (err.code != 0) {
-    return Result<TouchBarMediaStateMessage>::failure(detail::from_c_error(err));
-  }
-  return Result<TouchBarMediaStateMessage>::success(std::move(out));
+decode_touch_bar_media_state(std::span<const std::uint8_t> body)  {
+  return detail::decode_cb<TouchBarMediaStateMessage, DmTouchBarMediaStateMessage, detail::from_c_tbm>(
+      body, dm_proto_decode_touch_bar_media_state);
 }
 
 [[nodiscard]] inline Result<std::vector<std::uint8_t>>
-encode_touch_bar_lyric_state(const TouchBarLyricStateMessage& m) {
+encode_touch_bar_lyric_state(const TouchBarLyricStateMessage& m)  {
   std::vector<DmTouchBarLyricWordSpan> spans;
   spans.reserve(m.word_spans.size());
   for (const auto& w : m.word_spans) {
@@ -360,159 +378,57 @@ encode_touch_bar_lyric_state(const TouchBarLyricStateMessage& m) {
         DmTouchBarLyricWordSpan{w.offset_ms, w.duration_x10_ms, w.utf8_byte_len});
   }
   const DmTouchBarLyricStateMessage c{
-      m.lyric_flags,
-      m.track_id,
-      m.line_index,
-      m.line_start_ms,
-      m.line_end_ms,
-      cabi_detail::to_slice(m.text),
-      cabi_detail::to_slice(m.sub_text),
+      m.lyric_flags, m.track_id, m.line_index, m.line_start_ms, m.line_end_ms,
+      cabi_detail::to_slice(m.text), cabi_detail::to_slice(m.sub_text),
       cabi_detail::to_slice(m.next_text),
-      spans.empty() ? nullptr : spans.data(),
-      spans.size()};
-  cabi_detail::OwnedBytesGuard out;
-  const DmProtoError err = dm_proto_encode_touch_bar_lyric_state(&c, &out.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
-  }
-  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+      spans.empty() ? nullptr : spans.data(), spans.size()};
+  return detail::encode_bytes(dm_proto_encode_touch_bar_lyric_state, &c);
 }
 
 [[nodiscard]] inline Result<TouchBarLyricStateMessage>
-decode_touch_bar_lyric_state(std::span<const std::uint8_t> body) {
-  TouchBarLyricStateMessage out{};
-  auto cb = [](void* ctx, const DmTouchBarLyricStateMessage* m) {
-    auto* d = static_cast<TouchBarLyricStateMessage*>(ctx);
-    d->lyric_flags = m->lyric_flags;
-    d->track_id = m->track_id;
-    d->line_index = m->line_index;
-    d->line_start_ms = m->line_start_ms;
-    d->line_end_ms = m->line_end_ms;
-    d->text = cabi_detail::to_string(m->text);
-    d->sub_text = cabi_detail::to_string(m->sub_text);
-    d->next_text = cabi_detail::to_string(m->next_text);
-    d->word_spans.clear();
-    if (m->word_spans != nullptr && m->word_spans_len > 0) {
-      d->word_spans.reserve(m->word_spans_len);
-      for (std::size_t i = 0; i < m->word_spans_len; ++i) {
-        const auto& w = m->word_spans[i];
-        d->word_spans.push_back(
-            TouchBarLyricWordSpan{w.offset_ms, w.duration_x10_ms, w.utf8_byte_len});
-      }
-    }
-  };
-  const DmProtoError err = dm_proto_decode_touch_bar_lyric_state(
-      cabi_detail::to_slice(body), &out, cb);
-  if (err.code != 0) {
-    return Result<TouchBarLyricStateMessage>::failure(detail::from_c_error(err));
-  }
-  return Result<TouchBarLyricStateMessage>::success(std::move(out));
+decode_touch_bar_lyric_state(std::span<const std::uint8_t> body)  {
+  return detail::decode_cb<TouchBarLyricStateMessage, DmTouchBarLyricStateMessage, detail::from_c_tbl>(
+      body, dm_proto_decode_touch_bar_lyric_state);
 }
 
 [[nodiscard]] inline Result<std::vector<std::uint8_t>>
-encode_touch_bar_media_art(const TouchBarMediaArtMessage& m) {
-  const DmTouchBarMediaArtMessage c{
-      static_cast<std::uint8_t>(m.image_format),
-      m.width,
-      m.height,
-      m.accent_r,
-      m.accent_g,
-      m.accent_b,
-      m.track_id,
-      cabi_detail::to_slice(m.image_bytes)};
-  cabi_detail::OwnedBytesGuard out;
-  const DmProtoError err = dm_proto_encode_touch_bar_media_art(&c, &out.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
-  }
-  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+encode_touch_bar_media_art(const TouchBarMediaArtMessage& m)  {
+  const DmTouchBarMediaArtMessage c = detail::to_c_tba(m);
+  return detail::encode_bytes(dm_proto_encode_touch_bar_media_art, &c);
 }
 
 [[nodiscard]] inline Result<TouchBarMediaArtMessage>
-decode_touch_bar_media_art(std::span<const std::uint8_t> body) {
-  TouchBarMediaArtMessage out{};
-  auto cb = [](void* ctx, const DmTouchBarMediaArtMessage* m) {
-    auto* d = static_cast<TouchBarMediaArtMessage*>(ctx);
-    d->image_format = static_cast<TouchBarArtFormat>(m->image_format);
-    d->width = m->width;
-    d->height = m->height;
-    d->accent_r = m->accent_r;
-    d->accent_g = m->accent_g;
-    d->accent_b = m->accent_b;
-    d->track_id = m->track_id;
-    d->image_bytes = cabi_detail::to_vector(m->image_bytes);
-  };
-  const DmProtoError err = dm_proto_decode_touch_bar_media_art(
-      cabi_detail::to_slice(body), &out, cb);
-  if (err.code != 0) {
-    return Result<TouchBarMediaArtMessage>::failure(detail::from_c_error(err));
-  }
-  return Result<TouchBarMediaArtMessage>::success(std::move(out));
+decode_touch_bar_media_art(std::span<const std::uint8_t> body)  {
+  return detail::decode_cb<TouchBarMediaArtMessage, DmTouchBarMediaArtMessage, detail::from_c_tba>(
+      body, dm_proto_decode_touch_bar_media_art);
 }
 
 [[nodiscard]] inline Result<std::vector<std::uint8_t>>
-encode_touch_bar_spectrum(const TouchBarSpectrumMessage& m) {
-  const DmTouchBarSpectrumMessage c{m.peak_level, m.flags, m.frame_seq,
-                                    cabi_detail::to_slice(m.bands)};
-  cabi_detail::OwnedBytesGuard out;
-  const DmProtoError err = dm_proto_encode_touch_bar_spectrum(&c, &out.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
-  }
-  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+encode_touch_bar_spectrum(const TouchBarSpectrumMessage& m)  {
+  const DmTouchBarSpectrumMessage c = detail::to_c_tbsp(m);
+  return detail::encode_bytes(dm_proto_encode_touch_bar_spectrum, &c);
 }
 
 [[nodiscard]] inline Result<TouchBarSpectrumMessage>
-decode_touch_bar_spectrum(std::span<const std::uint8_t> body) {
-  TouchBarSpectrumMessage out{};
-  auto cb = [](void* ctx, const DmTouchBarSpectrumMessage* m) {
-    auto* d = static_cast<TouchBarSpectrumMessage*>(ctx);
-    d->peak_level = m->peak_level;
-    d->flags = m->flags;
-    d->frame_seq = m->frame_seq;
-    d->bands = cabi_detail::to_vector(m->bands);
-  };
-  const DmProtoError err = dm_proto_decode_touch_bar_spectrum(
-      cabi_detail::to_slice(body), &out, cb);
-  if (err.code != 0) {
-    return Result<TouchBarSpectrumMessage>::failure(detail::from_c_error(err));
-  }
-  return Result<TouchBarSpectrumMessage>::success(std::move(out));
+decode_touch_bar_spectrum(std::span<const std::uint8_t> body)  {
+  return detail::decode_cb<TouchBarSpectrumMessage, DmTouchBarSpectrumMessage, detail::from_c_tbsp>(
+      body, dm_proto_decode_touch_bar_spectrum);
 }
 
 [[nodiscard]] inline Result<std::vector<std::uint8_t>> encode_touch_bar_action(
-    const TouchBarActionMessage& m) {
-  const DmTouchBarActionMessage c{static_cast<std::uint8_t>(m.action_kind),
-                                  m.flags, m.param_i32,
-                                  cabi_detail::to_slice(m.payload)};
-  cabi_detail::OwnedBytesGuard out;
-  const DmProtoError err = dm_proto_encode_touch_bar_action(&c, &out.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
-  }
-  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+    const TouchBarActionMessage& m)  {
+  const DmTouchBarActionMessage c = detail::to_c_tbact(m);
+  return detail::encode_bytes(dm_proto_encode_touch_bar_action, &c);
 }
 
 [[nodiscard]] inline Result<TouchBarActionMessage> decode_touch_bar_action(
-    std::span<const std::uint8_t> body) {
-  TouchBarActionMessage out{};
-  auto cb = [](void* ctx, const DmTouchBarActionMessage* m) {
-    auto* d = static_cast<TouchBarActionMessage*>(ctx);
-    d->action_kind = static_cast<TouchBarActionKind>(m->action_kind);
-    d->flags = m->flags;
-    d->param_i32 = m->param_i32;
-    d->payload = cabi_detail::to_string(m->payload);
-  };
-  const DmProtoError err =
-      dm_proto_decode_touch_bar_action(cabi_detail::to_slice(body), &out, cb);
-  if (err.code != 0) {
-    return Result<TouchBarActionMessage>::failure(detail::from_c_error(err));
-  }
-  return Result<TouchBarActionMessage>::success(std::move(out));
+    std::span<const std::uint8_t> body)  {
+  return detail::decode_cb<TouchBarActionMessage, DmTouchBarActionMessage, detail::from_c_tbact>(
+      body, dm_proto_decode_touch_bar_action);
 }
 
 [[nodiscard]] inline Result<std::vector<std::uint8_t>>
-encode_touch_bar_app_list(const TouchBarAppListMessage& m) {
+encode_touch_bar_app_list(const TouchBarAppListMessage& m)  {
   std::vector<DmTouchBarAppEntry> apps;
   apps.reserve(m.apps.size());
   for (const auto& a : m.apps) {
@@ -520,13 +436,7 @@ encode_touch_bar_app_list(const TouchBarAppListMessage& m) {
                                       cabi_detail::to_slice(a.app_id),
                                       cabi_detail::to_slice(a.name)});
   }
-  cabi_detail::OwnedBytesGuard out;
-  const DmProtoError err = dm_proto_encode_touch_bar_app_list(
-      apps.empty() ? nullptr : apps.data(), apps.size(), &out.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
-  }
-  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+  return detail::encode_bytes(dm_proto_encode_touch_bar_app_list, apps.empty() ? nullptr : apps.data(), apps.size());
 }
 
 [[nodiscard]] inline Result<TouchBarAppListMessage> decode_touch_bar_app_list(

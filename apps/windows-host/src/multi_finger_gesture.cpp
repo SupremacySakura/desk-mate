@@ -1,4 +1,5 @@
 #include "deskmate/windows/multi_finger_gesture.hpp"
+#include "host_util.hpp"
 #include "deskmate_desktop_core.h"
 
 #include <algorithm>
@@ -8,24 +9,8 @@
 namespace deskmate::windows {
 namespace {
 
-std::int32_t to_dm_mode(MultiFingerGestureMode mode) noexcept {
-  switch (mode) {
-    case MultiFingerGestureMode::ThreeOrFourFingers:
-      return DM_GESTURE_MODE_THREE_OR_FOUR;
-    case MultiFingerGestureMode::ThreeFingers:
-      return DM_GESTURE_MODE_THREE_ONLY;
-    case MultiFingerGestureMode::FourFingers:
-      return DM_GESTURE_MODE_FOUR_ONLY;
-  }
-  return DM_GESTURE_MODE_THREE_OR_FOUR;
-}
-
-std::uint64_t seconds_to_us(double seconds) noexcept {
-  if (!std::isfinite(seconds) || seconds <= 0.0) {
-    return 0;
-  }
-  return static_cast<std::uint64_t>(std::llround(seconds * 1.0e6));
-}
+using host_util::seconds_to_us;
+using host_util::to_dm_mode;
 
 DmGestureConfig to_dm_gesture_config(
     const MultiFingerGestureConfig& cfg) noexcept {

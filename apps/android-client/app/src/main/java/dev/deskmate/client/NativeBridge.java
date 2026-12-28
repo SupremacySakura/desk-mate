@@ -20,9 +20,7 @@ final class NativeBridge {
         RUST_MOBILE_CORE_AVAILABLE = rustMobileCoreAvailable;
         if (RUST_MOBILE_CORE_AVAILABLE) {
             PressureCurve.setRustEvaluator(NativeBridge::evalPressureCurveRust);
-            VibeCodingModel.setRustJsonInvoker(NativeBridge::invokeMobileCoreJson);
-            MobileWorkspaceModel.setRustJsonInvoker(NativeBridge::invokeMobileCoreJson);
-            ConnectionDiagnostics.setRustJsonInvoker(NativeBridge::invokeMobileCoreJson);
+            BridgeJson.setRustInvoker(NativeBridge::invokeMobileCoreJson);
         }
     }
 

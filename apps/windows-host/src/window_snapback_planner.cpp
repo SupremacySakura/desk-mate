@@ -1,5 +1,6 @@
 #include "deskmate/windows/window_snapback.hpp"
 #include "deskmate/platform/utf8_path.hpp"
+#include "json_dom.hpp"
 #include "deskmate_desktop_core.h"
 
 #include <algorithm>
@@ -210,361 +211,6 @@ SnapbackRect restore_rect_in_work_area(double rel_x, double rel_y, double rel_w,
   };
 }
 
-namespace detail {
-
-std::string snapback_json_escape(std::string_view value) {
-  std::string out;
-  out.reserve(value.size() + 8);
-  for (unsigned char ch : value) {
-    switch (ch) {
-      case '"':
-        out += "\\\"";
-        break;
-      case '\\':
-        out += "\\\\";
-        break;
-      case '\n':
-        out += "\\n";
-        break;
-      case '\r':
-        out += "\\r";
-        break;
-      case '\t':
-        out += "\\t";
-        break;
-      default:
-        if (ch < 0x20) {
-          char buf[8]{};
-          std::snprintf(buf, sizeof(buf), "\\u%04x", ch);
-          out += buf;
-        } else {
-          out.push_back(static_cast<char>(ch));
-        }
-        break;
-    }
-  }
-  return out;
-}
-
-struct SnapbackJsonValue {
-  enum class Type { Null, Bool, Number, String, Array, Object };
-  Type type{Type::Null};
-  bool bool_val{false};
-  double num_val{0.0};
-  std::string str_val;
-  std::vector<SnapbackJsonValue> arr_val;
-  std::vector<std::pair<std::string, std::unique_ptr<SnapbackJsonValue>>> obj_val;
-
-  [[nodiscard]] const SnapbackJsonValue* find(std::string_view key) const {
-    if (type != Type::Object) {
-      return nullptr;
-    }
-    for (const auto& [k, v] : obj_val) {
-      if (k == key) {
-        return v.get();
-      }
-    }
-    return nullptr;
-  }
-
-  [[nodiscard]] std::string get_string(std::string_view key,
-                                       const std::string& def = {}) const {
-    const auto* v = find(key);
-    return (v != nullptr && v->type == Type::String) ? v->str_val : def;
-  }
-
-  [[nodiscard]] bool get_bool(std::string_view key, bool def = false) const {
-    const auto* v = find(key);
-    return (v != nullptr && v->type == Type::Bool) ? v->bool_val : def;
-  }
-
-  [[nodiscard]] double get_double(std::string_view key,
-                                  double def = 0.0) const {
-    const auto* v = find(key);
-    return (v != nullptr && v->type == Type::Number) ? v->num_val : def;
-  }
-
-  [[nodiscard]] std::int64_t get_i64(std::string_view key,
-                                     std::int64_t def = 0) const {
-    const auto* v = find(key);
-    return (v != nullptr && v->type == Type::Number)
-               ? static_cast<std::int64_t>(v->num_val)
-               : def;
-  }
-
-  [[nodiscard]] std::uint64_t get_u64(std::string_view key,
-                                      std::uint64_t def = 0) const {
-    const auto* v = find(key);
-    if (v == nullptr) {
-      return def;
-    }
-    if (v->type == Type::String && !v->str_val.empty()) {
-      char* end = nullptr;
-      const unsigned long long parsed =
-          std::strtoull(v->str_val.c_str(), &end, 10);
-      if (end != v->str_val.c_str()) {
-        return static_cast<std::uint64_t>(parsed);
-      }
-    }
-    if (v->type == Type::Number && v->num_val >= 0.0) {
-      return static_cast<std::uint64_t>(v->num_val);
-    }
-    return def;
-  }
-};
-
-class SnapbackJsonParser {
- public:
-  explicit SnapbackJsonParser(std::string text) : src_(std::move(text)) {}
-
-  bool parse(SnapbackJsonValue& out) {
-    skip_ws();
-    if (!parse_value(out)) {
-      return false;
-    }
-    skip_ws();
-    return pos_ == src_.size();
-  }
-
- private:
-  void skip_ws() {
-    while (pos_ < src_.size() &&
-           std::isspace(static_cast<unsigned char>(src_[pos_])) != 0) {
-      ++pos_;
-    }
-  }
-
-  bool consume(char expected) {
-    skip_ws();
-    if (pos_ < src_.size() && src_[pos_] == expected) {
-      ++pos_;
-      return true;
-    }
-    return false;
-  }
-
-  bool parse_value(SnapbackJsonValue& out) {
-    skip_ws();
-    if (pos_ >= src_.size()) {
-      return false;
-    }
-    const char ch = src_[pos_];
-    if (ch == '"') {
-      out.type = SnapbackJsonValue::Type::String;
-      return parse_string(out.str_val);
-    }
-    if (ch == '{') {
-      return parse_object(out);
-    }
-    if (ch == '[') {
-      return parse_array(out);
-    }
-    if (ch == 't' && src_.compare(pos_, 4, "true") == 0) {
-      pos_ += 4;
-      out.type = SnapbackJsonValue::Type::Bool;
-      out.bool_val = true;
-      return true;
-    }
-    if (ch == 'f' && src_.compare(pos_, 5, "false") == 0) {
-      pos_ += 5;
-      out.type = SnapbackJsonValue::Type::Bool;
-      out.bool_val = false;
-      return true;
-    }
-    if (ch == 'n' && src_.compare(pos_, 4, "null") == 0) {
-      pos_ += 4;
-      out.type = SnapbackJsonValue::Type::Null;
-      return true;
-    }
-    if (ch == '-' || std::isdigit(static_cast<unsigned char>(ch)) != 0) {
-      return parse_number(out);
-    }
-    return false;
-  }
-
-  bool parse_string(std::string& out) {
-    if (pos_ >= src_.size() || src_[pos_] != '"') {
-      return false;
-    }
-    ++pos_;
-    out.clear();
-    while (pos_ < src_.size()) {
-      const char ch = src_[pos_++];
-      if (ch == '"') {
-        return true;
-      }
-      if (ch == '\\') {
-        if (pos_ >= src_.size()) {
-          return false;
-        }
-        const char esc = src_[pos_++];
-        switch (esc) {
-          case '"':
-            out.push_back('"');
-            break;
-          case '\\':
-            out.push_back('\\');
-            break;
-          case '/':
-            out.push_back('/');
-            break;
-          case 'b':
-            out.push_back('\b');
-            break;
-          case 'f':
-            out.push_back('\f');
-            break;
-          case 'n':
-            out.push_back('\n');
-            break;
-          case 'r':
-            out.push_back('\r');
-            break;
-          case 't':
-            out.push_back('\t');
-            break;
-          case 'u': {
-            if (pos_ + 4 > src_.size()) {
-              return false;
-            }
-            unsigned code = 0;
-            for (int i = 0; i < 4; ++i) {
-              const char hex = src_[pos_++];
-              code <<= 4U;
-              if (hex >= '0' && hex <= '9') {
-                code |= static_cast<unsigned>(hex - '0');
-              } else if (hex >= 'a' && hex <= 'f') {
-                code |= static_cast<unsigned>(hex - 'a' + 10);
-              } else if (hex >= 'A' && hex <= 'F') {
-                code |= static_cast<unsigned>(hex - 'A' + 10);
-              } else {
-                return false;
-              }
-            }
-            if (code < 0x80) {
-              out.push_back(static_cast<char>(code));
-            } else if (code < 0x800) {
-              out.push_back(static_cast<char>(0xC0 | (code >> 6U)));
-              out.push_back(static_cast<char>(0x80 | (code & 0x3FU)));
-            } else {
-              out.push_back(static_cast<char>(0xE0 | (code >> 12U)));
-              out.push_back(static_cast<char>(0x80 | ((code >> 6U) & 0x3FU)));
-              out.push_back(static_cast<char>(0x80 | (code & 0x3FU)));
-            }
-            break;
-          }
-          default:
-            return false;
-        }
-      } else {
-        out.push_back(ch);
-      }
-    }
-    return false;
-  }
-
-  bool parse_number(SnapbackJsonValue& out) {
-    const std::size_t start = pos_;
-    if (src_[pos_] == '-') {
-      ++pos_;
-    }
-    while (pos_ < src_.size() &&
-           std::isdigit(static_cast<unsigned char>(src_[pos_])) != 0) {
-      ++pos_;
-    }
-    if (pos_ < src_.size() && src_[pos_] == '.') {
-      ++pos_;
-      while (pos_ < src_.size() &&
-             std::isdigit(static_cast<unsigned char>(src_[pos_])) != 0) {
-        ++pos_;
-      }
-    }
-    if (pos_ < src_.size() && (src_[pos_] == 'e' || src_[pos_] == 'E')) {
-      ++pos_;
-      if (pos_ < src_.size() && (src_[pos_] == '+' || src_[pos_] == '-')) {
-        ++pos_;
-      }
-      while (pos_ < src_.size() &&
-             std::isdigit(static_cast<unsigned char>(src_[pos_])) != 0) {
-        ++pos_;
-      }
-    }
-    const std::string num_str = src_.substr(start, pos_ - start);
-    char* end = nullptr;
-    out.num_val = std::strtod(num_str.c_str(), &end);
-    if (end == num_str.c_str()) {
-      return false;
-    }
-    out.type = SnapbackJsonValue::Type::Number;
-    return true;
-  }
-
-  bool parse_array(SnapbackJsonValue& out) {
-    if (!consume('[')) {
-      return false;
-    }
-    out.type = SnapbackJsonValue::Type::Array;
-    out.arr_val.clear();
-    skip_ws();
-    if (pos_ < src_.size() && src_[pos_] == ']') {
-      ++pos_;
-      return true;
-    }
-    for (;;) {
-      SnapbackJsonValue elem;
-      if (!parse_value(elem)) {
-        return false;
-      }
-      out.arr_val.push_back(std::move(elem));
-      if (consume(']')) {
-        return true;
-      }
-      if (!consume(',')) {
-        return false;
-      }
-    }
-  }
-
-  bool parse_object(SnapbackJsonValue& out) {
-    if (!consume('{')) {
-      return false;
-    }
-    out.type = SnapbackJsonValue::Type::Object;
-    out.obj_val.clear();
-    skip_ws();
-    if (pos_ < src_.size() && src_[pos_] == '}') {
-      ++pos_;
-      return true;
-    }
-    for (;;) {
-      skip_ws();
-      std::string key;
-      if (!parse_string(key)) {
-        return false;
-      }
-      if (!consume(':')) {
-        return false;
-      }
-      SnapbackJsonValue val;
-      if (!parse_value(val)) {
-        return false;
-      }
-      out.obj_val.emplace_back(
-          std::move(key), std::make_unique<SnapbackJsonValue>(std::move(val)));
-      if (consume('}')) {
-        return true;
-      }
-      if (!consume(',')) {
-        return false;
-      }
-    }
-  }
-
-  std::string src_;
-  std::size_t pos_{0};
-};
-
-}  // namespace detail
 
 std::vector<WindowSnapbackMove> plan_window_snapback_moves(
     const WindowSnapbackSnapshot& snapshot,
@@ -753,20 +399,20 @@ bool WindowSnapbackStore::load() {
   }
   std::ostringstream ss;
   ss << in.rdbuf();
-  detail::SnapbackJsonValue root;
-  detail::SnapbackJsonParser parser(ss.str());
+  json_dom::JsonValue root;
+  json_dom::JsonParser parser(ss.str());
   if (!parser.parse(root) ||
-      root.type != detail::SnapbackJsonValue::Type::Object) {
+      root.type != json_dom::JsonValue::Type::Object) {
     return false;
   }
   const auto* devices = root.find("devices");
   if (devices == nullptr ||
-      devices->type != detail::SnapbackJsonValue::Type::Array) {
+      devices->type != json_dom::JsonValue::Type::Array) {
     return false;
   }
   std::unordered_map<std::string, WindowSnapbackSnapshot> loaded;
   for (const auto& dev_val : devices->arr_val) {
-    if (dev_val.type != detail::SnapbackJsonValue::Type::Object) {
+    if (dev_val.type != json_dom::JsonValue::Type::Object) {
       continue;
     }
     WindowSnapbackSnapshot snap;
@@ -777,9 +423,9 @@ bool WindowSnapbackStore::load() {
     snap.updated_epoch_s = dev_val.get_i64("updated_epoch_s", 0);
     const auto* wins = dev_val.find("windows");
     if (wins != nullptr &&
-        wins->type == detail::SnapbackJsonValue::Type::Array) {
+        wins->type == json_dom::JsonValue::Type::Array) {
       for (const auto& w_val : wins->arr_val) {
-        if (w_val.type != detail::SnapbackJsonValue::Type::Object) {
+        if (w_val.type != json_dom::JsonValue::Type::Object) {
           continue;
         }
         SavedDisplayWindow w;
@@ -841,16 +487,16 @@ bool WindowSnapbackStore::save() const {
     const auto& snap = *ordered[i];
     out << "    {\n";
     out << "      \"device_id\": \""
-        << detail::snapback_json_escape(snap.device_id) << "\",\n";
+        << json_dom::json_escape(snap.device_id) << "\",\n";
     out << "      \"updated_epoch_s\": " << snap.updated_epoch_s << ",\n";
     out << "      \"windows\": [\n";
     for (std::size_t j = 0; j < snap.windows.size(); ++j) {
       const auto& w = snap.windows[j];
       out << "        {\n";
       out << "          \"app_id\": \""
-          << detail::snapback_json_escape(w.app_id) << "\",\n";
+          << json_dom::json_escape(w.app_id) << "\",\n";
       out << "          \"title\": \""
-          << detail::snapback_json_escape(w.title) << "\",\n";
+          << json_dom::json_escape(w.title) << "\",\n";
       out << "          \"window_handle\": \"" << w.window_handle << "\",\n";
       out << "          \"rel_x\": " << w.rel_x << ",\n";
       out << "          \"rel_y\": " << w.rel_y << ",\n";

@@ -248,15 +248,12 @@ pub fn classify_connection_fault(
         || signals.has_healthy_active_session
     {
         result.kind = ConnectionFaultKind::None;
-        result.kind_id = connection_fault_kind_id(result.kind).to_string();
-        result.diagnostic_summary = format_connection_diagnostic_summary(signals, &result);
-        return result;
+        return finish_fault(signals, result);
     }
 
     // Priority 1 (Windows): 18D1:2D0x present without WinUSB/UsbDk driver.
     if signals.platform == DiagnosticHostPlatform::Windows && signals.windows_missing_winusb {
         result.kind = ConnectionFaultKind::WindowsMissingWinUsb;
-        result.kind_id = connection_fault_kind_id(result.kind).to_string();
         result.is_warning = true;
         result.action = ConnectionFaultAction::BindWinUsb;
         result.action_label = "可选：绑定 WinUSB".to_string();
@@ -265,8 +262,7 @@ pub fn classify_connection_fault(
 推荐在手机/平板中开启「USB 网络共享」，Windows 原生免驱即可高速直连；\
 仅在希望使用传统 USB AOA 通道时，才需点击「可选：绑定 WinUSB」或安装 UsbDk。"
             .to_string();
-        result.diagnostic_summary = format_connection_diagnostic_summary(signals, &result);
-        return result;
+        return finish_fault(signals, result);
     }
 
     // Priority 2: Port occupied — strictly gated on a real USB busy/exclusive
@@ -274,7 +270,6 @@ pub fn classify_connection_fault(
     // coexists cleanly on its own interface.
     if signals.port_busy_error {
         result.kind = ConnectionFaultKind::PortOccupied;
-        result.kind_id = connection_fault_kind_id(result.kind).to_string();
         result.is_warning = true;
         let proc_names = join_processes(&signals.occupying_processes);
         result.title = "USB 接口访问受阻".to_string();
@@ -313,14 +308,12 @@ pub fn classify_connection_fault(
 请关闭其他设备管理或调试工具，或重新插拔数据线后点击「重新扫描」。"
                 .to_string();
         }
-        result.diagnostic_summary = format_connection_diagnostic_summary(signals, &result);
-        return result;
+        return finish_fault(signals, result);
     }
 
     // Priority 3: Device switched to AOA and waiting for user consent >= 8s.
     if signals.in_awaiting_client_hello && signals.awaiting_client_hello_ms >= 8000 {
         result.kind = ConnectionFaultKind::DeviceAuthPending;
-        result.kind_id = connection_fault_kind_id(result.kind).to_string();
         result.is_warning = true;
         result.action = ConnectionFaultAction::RetryReconnect;
         result.action_label = "重新握手".to_string();
@@ -330,8 +323,7 @@ pub fn classify_connection_fault(
             "有线配件通道已建立，正在等待移动设备确认 USB 配件授权并启动桌伴副屏（已等待 {waited_sec} 秒）。\
 请解锁设备并在弹窗中点击「允许」或「确定」。"
         );
-        result.diagnostic_summary = format_connection_diagnostic_summary(signals, &result);
-        return result;
+        return finish_fault(signals, result);
     }
 
     // Priority 4: Mobile/candidate device repeatedly rejects AOA GET_PROTOCOL (51) >= 2 times.
@@ -341,7 +333,6 @@ pub fn classify_connection_fault(
         && signals.consecutive_aoa_protocol_failures >= 2
     {
         result.kind = ConnectionFaultKind::SuspectedNonAoa;
-        result.kind_id = connection_fault_kind_id(result.kind).to_string();
         result.is_warning = true;
         result.action = ConnectionFaultAction::CopyDiagnostic;
         result.action_label = "复制诊断摘要".to_string();
@@ -358,8 +349,7 @@ pub fn classify_connection_fault(
 部分系统精简了 AOA 配件支持；可复制诊断摘要用于排查反馈。",
             signals.consecutive_aoa_protocol_failures
         );
-        result.diagnostic_summary = format_connection_diagnostic_summary(signals, &result);
-        return result;
+        return finish_fault(signals, result);
     }
 
     // Priority 5: Gentle hint after grace period >= 6s when no mobile data path is present.
@@ -371,7 +361,6 @@ pub fn classify_connection_fault(
         && signals.waiting_elapsed_ms >= 6000
     {
         result.kind = ConnectionFaultKind::ChargingOnlyCable;
-        result.kind_id = connection_fault_kind_id(result.kind).to_string();
         result.is_warning = false;
         result.action = ConnectionFaultAction::RetryReconnect;
         result.action_label = "重新扫描".to_string();
@@ -379,11 +368,17 @@ pub fn classify_connection_fault(
         result.message = "服务已在监听 USB 连接，但未识别到支持数据传输的手机或平板。\
 请确认使用支持数据传输的 USB 线缆、重新插拔接头，并在手机通知栏切换为文件传输或 MIDI 模式。"
             .to_string();
-        result.diagnostic_summary = format_connection_diagnostic_summary(signals, &result);
-        return result;
+        return finish_fault(signals, result);
     }
 
     result.kind = ConnectionFaultKind::None;
+    finish_fault(signals, result)
+}
+
+fn finish_fault(
+    signals: &ConnectionDiagnosticSignals,
+    mut result: ConnectionFaultAttribution,
+) -> ConnectionFaultAttribution {
     result.kind_id = connection_fault_kind_id(result.kind).to_string();
     result.diagnostic_summary = format_connection_diagnostic_summary(signals, &result);
     result

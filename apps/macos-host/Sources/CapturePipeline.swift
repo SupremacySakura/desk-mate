@@ -500,6 +500,28 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    private func applySdr709ColorSpaceAndRange(
+        to configuration: SCStreamConfiguration,
+        effectiveColorSpace: EffectiveColorSpace
+    ) {
+        configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+        let targetSpace: CGColorSpace?
+        switch effectiveColorSpace {
+        case .displayP3:
+            targetSpace = CGColorSpace(name: CGColorSpace.displayP3)
+                ?? CGColorSpace(name: CGColorSpace.itur_709)
+        case .bt709:
+            targetSpace = CGColorSpace(name: CGColorSpace.itur_709)
+                ?? CGColorSpace(name: CGColorSpace.sRGB)
+        }
+        if let colorSpaceName = targetSpace?.name {
+            configuration.colorSpaceName = colorSpaceName
+        }
+        if #available(macOS 15.0, *) {
+            configuration.captureDynamicRange = .SDR
+        }
+    }
+
     private func makeStreamConfiguration(colorConfig: ResolvedStreamColorConfig) -> SCStreamConfiguration {
         let configuration = SCStreamConfiguration()
         configuration.width = width
@@ -533,41 +555,17 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                     configuration.captureDynamicRange = .hdrCanonicalDisplay
                 }
             } else {
-                configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
-                let targetSpace: CGColorSpace?
-                switch colorConfig.effectiveColorSpace {
-                case .displayP3:
-                    targetSpace = CGColorSpace(name: CGColorSpace.displayP3)
-                        ?? CGColorSpace(name: CGColorSpace.itur_709)
-                case .bt709:
-                    targetSpace = CGColorSpace(name: CGColorSpace.itur_709)
-                        ?? CGColorSpace(name: CGColorSpace.sRGB)
-                }
-                if let colorSpaceName = targetSpace?.name {
-                    configuration.colorSpaceName = colorSpaceName
-                }
-                if #available(macOS 15.0, *) {
-                    configuration.captureDynamicRange = .SDR
-                }
+                applySdr709ColorSpaceAndRange(
+                    to: configuration,
+                    effectiveColorSpace: colorConfig.effectiveColorSpace
+                )
             }
         } else {
             configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-            configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
-            let targetSpace: CGColorSpace?
-            switch colorConfig.effectiveColorSpace {
-            case .displayP3:
-                targetSpace = CGColorSpace(name: CGColorSpace.displayP3)
-                    ?? CGColorSpace(name: CGColorSpace.itur_709)
-            case .bt709:
-                targetSpace = CGColorSpace(name: CGColorSpace.itur_709)
-                    ?? CGColorSpace(name: CGColorSpace.sRGB)
-            }
-            if let colorSpaceName = targetSpace?.name {
-                configuration.colorSpaceName = colorSpaceName
-            }
-            if #available(macOS 15.0, *) {
-                configuration.captureDynamicRange = .SDR
-            }
+            applySdr709ColorSpaceAndRange(
+                to: configuration,
+                effectiveColorSpace: colorConfig.effectiveColorSpace
+            )
         }
         return configuration
     }
@@ -608,23 +606,39 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                 "\(error)"
             )
             let fallbackConfig = Self.makeFallback8BitConfig(from: desiredConfig)
-            let fallbackEncoder = try VideoEncoderCore(
-                codec: codec,
-                width: width,
-                height: height,
-                frameRate: frameRate,
-                qualityPreset: preset,
-                maxBitrateMbps: maxMbps,
+            let fallbackEncoder = try makeNV12Encoder(
+                preset: preset,
+                maxMbps: maxMbps,
+                token: token,
                 effectiveColorSpace: fallbackConfig.effectiveColorSpace,
-                pixelFormat: .nv12,
-                dynamicRangeMode: .sdr8Bit,
-                onFrame: frameHandler,
-                onFailure: { [weak self] message in
-                    self?.recordFailure(message, recoverable: true)
-                }
+                onFrame: frameHandler
             )
             return (fallbackEncoder, token, fallbackConfig, true)
         }
+    }
+
+    private func makeNV12Encoder(
+        preset: StreamQualityPreset,
+        maxMbps: Int,
+        token: UInt64,
+        effectiveColorSpace: EffectiveColorSpace,
+        onFrame customOnFrame: ((EncodedFrame) -> Void)? = nil
+    ) throws -> VideoEncoderCore {
+        try VideoEncoderCore(
+            codec: codec,
+            width: width,
+            height: height,
+            frameRate: frameRate,
+            qualityPreset: preset,
+            maxBitrateMbps: maxMbps,
+            effectiveColorSpace: effectiveColorSpace,
+            pixelFormat: .nv12,
+            dynamicRangeMode: .sdr8Bit,
+            onFrame: customOnFrame ?? makeEncoderFrameHandler(token: token),
+            onFailure: { [weak self] message in
+                self?.recordFailure(message, recoverable: true)
+            }
+        )
     }
 
     private func clearColorUpdateInFlightIfCurrent(_ token: UInt64) {
@@ -984,20 +998,11 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                         let fallbackConfig = Self.makeFallback8BitConfig(from: appliedConfig)
                         do {
                             let fbToken = self.nextEncoderToken()
-                            let fallbackEncoder = try VideoEncoderCore(
-                                codec: self.codec,
-                                width: self.width,
-                                height: self.height,
-                                frameRate: self.frameRate,
-                                qualityPreset: preset,
-                                maxBitrateMbps: maxMbps,
-                                effectiveColorSpace: fallbackConfig.effectiveColorSpace,
-                                pixelFormat: .nv12,
-                                dynamicRangeMode: .sdr8Bit,
-                                onFrame: self.makeEncoderFrameHandler(token: fbToken),
-                                onFailure: { [weak self] message in
-                                    self?.recordFailure(message, recoverable: true)
-                                }
+                            let fallbackEncoder = try self.makeNV12Encoder(
+                                preset: preset,
+                                maxMbps: maxMbps,
+                                token: fbToken,
+                                effectiveColorSpace: fallbackConfig.effectiveColorSpace
                             )
                             fallbackEncoder.requestKeyframe()
                             let nv12StreamConfig = self.makeStreamConfiguration(colorConfig: fallbackConfig)
@@ -1157,20 +1162,11 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             let fallbackEncoder: VideoEncoderCore
             let fbToken = nextEncoderToken()
             do {
-                fallbackEncoder = try VideoEncoderCore(
-                    codec: codec,
-                    width: width,
-                    height: height,
-                    frameRate: frameRate,
-                    qualityPreset: preset,
-                    maxBitrateMbps: maxMbps,
-                    effectiveColorSpace: fallbackConfig.effectiveColorSpace,
-                    pixelFormat: .nv12,
-                    dynamicRangeMode: .sdr8Bit,
-                    onFrame: makeEncoderFrameHandler(token: fbToken),
-                    onFailure: { [weak self] message in
-                        self?.recordFailure(message, recoverable: true)
-                    }
+                fallbackEncoder = try makeNV12Encoder(
+                    preset: preset,
+                    maxMbps: maxMbps,
+                    token: fbToken,
+                    effectiveColorSpace: fallbackConfig.effectiveColorSpace
                 )
             } catch let encError {
                 throw CaptureError.encoderCreation("\(encError)")

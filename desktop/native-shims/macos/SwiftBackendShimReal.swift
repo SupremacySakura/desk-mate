@@ -296,6 +296,15 @@ private final class EmbeddedMacBackend {
         return DmHostStatus(DM_HOST_OK)
     }
 
+    private func execOnMain(_ work: @escaping (AppController) -> Void) -> DmHostStatus {
+        DispatchQueue.main.async { [weak self] in
+            if let ctrl = self?.controller {
+                work(ctrl)
+            }
+        }
+        return DmHostStatus(DM_HOST_OK)
+    }
+
     func execCommand(id: String, argsJson: String) -> DmHostStatus {
         let parsed: [String: Any]
         if argsJson.isEmpty {
@@ -316,49 +325,40 @@ private final class EmbeddedMacBackend {
         // Other controller commands schedule work on the main queue.
         case "service.set_running":
             guard let enabled = parsed["enabled"] as? Bool else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in
-                guard let ctrl = self?.controller else { return }
+            return execOnMain { ctrl in
                 ctrl.setServiceRunning(enabled)
                 ctrl.syncWindow()
             }
-            return DmHostStatus(DM_HOST_OK)
 
         case "service.retry":
-            DispatchQueue.main.async { [weak self] in self?.controller?.retry() }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.retry() }
 
         case "service.set_auto_start":
             guard let enabled = parsed["enabled"] as? Bool else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setAutoStartService(enabled) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setAutoStartService(enabled) }
 
         case "service.set_auto_connect_on_plug":
             guard let enabled = parsed["enabled"] as? Bool else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setAutoConnectOnPlug(enabled) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setAutoConnectOnPlug(enabled) }
 
         case "service.set_launch_at_login":
             guard let enabled = parsed["enabled"] as? Bool else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setLaunchAtLogin(enabled) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setLaunchAtLogin(enabled) }
 
         case "display.refresh", "displays.refresh":
             return requestRefresh()
 
         case "display.set_auto_virtual":
             guard let enabled = parsed["enabled"] as? Bool else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setAutoVirtual(enabled) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setAutoVirtual(enabled) }
 
         case "display.set_window_snapback":
             guard let enabled = parsed["enabled"] as? Bool else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setWindowSnapbackEnabled(enabled) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setWindowSnapbackEnabled(enabled) }
 
         case "display.set_default_position":
             guard let pos = parsePosition(parsed["position"] as? String) else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setDefaultPosition(pos) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setDefaultPosition(pos) }
 
         case "display.set_idle_fps_policy", "capture.set_idle_fps_policy":
             let mode = (parsed["mode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -374,15 +374,13 @@ private final class EmbeddedMacBackend {
             } else {
                 policy = .fixedClamped(idleFps)
             }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setIdleFrameRatePolicy(policy) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setIdleFrameRatePolicy(policy) }
 
         case "perf.set_preset":
             guard let raw = parsed["preset"] as? String,
                   let preset = PerformancePreferencePreset(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
             else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setGlobalPerformancePreset(preset) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setGlobalPerformancePreset(preset) }
 
         case "perf.set_device_preset":
             let deviceID = (parsed["device_id"] as? String) ?? ""
@@ -403,10 +401,7 @@ private final class EmbeddedMacBackend {
             } else {
                 return DmHostStatus(DM_HOST_ERR_INVALID_ARG)
             }
-            DispatchQueue.main.async { [weak self] in
-                self?.controller?.setDevicePerformancePreset(deviceID: deviceID, linkID: linkID, preset: preset)
-            }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setDevicePerformancePreset(deviceID: deviceID, linkID: linkID, preset: preset) }
 
         case "session.set_priority_tier":
             let deviceID = (parsed["device_id"] as? String) ?? ""
@@ -414,35 +409,27 @@ private final class EmbeddedMacBackend {
             guard let raw = parsed["priority"] as? String,
                   let tier = DevicePriorityTier(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
             else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in
-                self?.controller?.setDevicePriorityTier(deviceID: deviceID, linkID: linkID, tier: tier)
-            }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setDevicePriorityTier(deviceID: deviceID, linkID: linkID, tier: tier) }
 
         case "capture.set_video_enabled":
             guard let enabled = parsed["enabled"] as? Bool else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setVideo(enabled) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setVideo(enabled) }
 
         case "capture.set_input_enabled":
             guard let enabled = parsed["enabled"] as? Bool else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setInput(enabled) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setInput(enabled) }
 
         case "clipboard.set_sync_enabled":
             guard let enabled = parsed["enabled"] as? Bool else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setClipboardSyncEnabled(enabled) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setClipboardSyncEnabled(enabled) }
 
         case "session.select_link":
             guard let linkID = (parsed["link_id"] as? NSNumber)?.uint64Value else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.selectLink(linkID) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.selectLink(linkID) }
 
         case "session.disconnect_link", "session.disconnect":
             guard let linkID = (parsed["link_id"] as? NSNumber)?.uint64Value else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.disconnectLink(linkID) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.disconnectLink(linkID) }
 
         case "session.set_mirror_source":
             guard let linkID = (parsed["link_id"] as? NSNumber)?.uint64Value else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
@@ -456,8 +443,7 @@ private final class EmbeddedMacBackend {
             guard let linkID = (parsed["link_id"] as? NSNumber)?.uint64Value,
                   let pos = parsePosition(parsed["position"] as? String)
             else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setPosition(pos, for: linkID) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setPosition(pos, for: linkID) }
 
         case "session.set_work_mode":
             guard let linkID = (parsed["link_id"] as? NSNumber)?.uint64Value,
@@ -479,219 +465,168 @@ private final class EmbeddedMacBackend {
 
         case "session.toggle_mic":
             guard let linkID = (parsed["link_id"] as? NSNumber)?.uint64Value else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.toggleLinkMic(linkID) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.toggleLinkMic(linkID) }
 
         case "session.set_video_enabled":
             guard let linkID = (parsed["link_id"] as? NSNumber)?.uint64Value,
                   let enabled = parsed["enabled"] as? Bool
             else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setLinkVideoEnabled(linkID, enabled) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setLinkVideoEnabled(linkID, enabled) }
 
         case "session.set_input_enabled":
             guard let linkID = (parsed["link_id"] as? NSNumber)?.uint64Value,
                   let enabled = parsed["enabled"] as? Bool
             else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setLinkInputEnabled(linkID, enabled) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setLinkInputEnabled(linkID, enabled) }
 
         case "session.switch_transport":
             guard let linkID = (parsed["link_id"] as? NSNumber)?.uint64Value,
                   let target = parsed["target_transport"] as? String
             else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.switchLinkTransport(linkID, to: target) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.switchLinkTransport(linkID, to: target) }
 
         case "device.connect_pending":
             guard let devId = parsed["device_id"] as? String else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.connectPendingDevice(devId) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.connectPendingDevice(devId) }
 
         case "device.reconnect":
             let devId = parsed["device_id"] as? String
-            DispatchQueue.main.async { [weak self] in self?.controller?.reconnectDevice(devId) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.reconnectDevice(devId) }
 
         case "device.set_allowed":
             guard let devId = parsed["device_id"] as? String,
                   let allowed = parsed["allowed"] as? Bool
             else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setDeviceAllowed(id: devId, allowed: allowed) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setDeviceAllowed(id: devId, allowed: allowed) }
 
         case "device.set_manual_only":
             guard let devId = parsed["device_id"] as? String,
                   let manualOnly = parsed["manual_only"] as? Bool
             else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in
-                self?.controller?.setDeviceManualConnectOnly(id: devId, manualOnly: manualOnly)
-            }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setDeviceManualConnectOnly(id: devId, manualOnly: manualOnly) }
 
         case "device.set_preferred_position":
             guard let devId = parsed["device_id"] as? String else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
             let pos = parsePosition(parsed["position"] as? String)
-            DispatchQueue.main.async { [weak self] in
-                self?.controller?.setDevicePreferredPosition(id: devId, position: pos)
-            }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setDevicePreferredPosition(id: devId, position: pos) }
 
         case "device.rename":
             guard let devId = parsed["device_id"] as? String,
                   let name = parsed["name"] as? String
             else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.renameDevice(id: devId, name: name) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.renameDevice(id: devId, name: name) }
 
         case "device.remove":
             guard let devId = parsed["device_id"] as? String else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.removeDevice(id: devId) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.removeDevice(id: devId) }
 
         case "device.refresh":
-            DispatchQueue.main.async { [weak self] in self?.controller?.refreshPairedDevices() }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.refreshPairedDevices() }
 
         case "lan.set_enabled":
             guard let enabled = parsed["enabled"] as? Bool else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setLanEnabled(enabled) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setLanEnabled(enabled) }
 
         case "lan.select_ip":
             guard let ip = parsed["ip"] as? String else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.selectLanIp(ip) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.selectLanIp(ip) }
 
         case "lan.refresh_pairing":
-            DispatchQueue.main.async { [weak self] in
-                guard let ctrl = self?.controller else { return }
+            return execOnMain { ctrl in
                 ctrl.refreshLanPairing()
                 ctrl.syncWindow()
             }
-            return DmHostStatus(DM_HOST_OK)
 
         case "lan.clear_trusted":
-            DispatchQueue.main.async { [weak self] in self?.controller?.clearLanTrustedDevices() }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.clearLanTrustedDevices() }
 
         case "usb_net.set_enabled":
             guard let enabled = parsed["enabled"] as? Bool else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setUsbNetEnabled(enabled) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setUsbNetEnabled(enabled) }
 
         case "usb_net.set_routing_mode":
             guard let raw = parsed["mode"] as? String,
                   let mode = UsbNetRoutingMode(rawValue: raw)
             else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setUsbNetRoutingMode(mode) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setUsbNetRoutingMode(mode) }
 
         case "usb_net.install":
-            DispatchQueue.main.async { [weak self] in self?.controller?.installUsbNetHelper() }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.installUsbNetHelper() }
 
         case "usb_net.uninstall":
-            DispatchQueue.main.async { [weak self] in self?.controller?.uninstallUsbNetHelper() }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.uninstallUsbNetHelper() }
 
         case "usb_net.reconnect":
-            DispatchQueue.main.async { [weak self] in self?.controller?.reconnectUsbNetHelper() }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.reconnectUsbNetHelper() }
 
         case "audio.set_device_enabled":
             guard let devId = parsed["device_id"] as? String,
                   let enabled = parsed["enabled"] as? Bool
             else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setAudioDeviceEnabled(devId, enabled) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setAudioDeviceEnabled(devId, enabled) }
 
         case "audio.set_mute_host":
             guard let muted = parsed["muted"] as? Bool else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setAudioMuteHost(muted) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setAudioMuteHost(muted) }
 
         case "audio.set_auto_switch_mic":
             guard let enabled = parsed["enabled"] as? Bool else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in
-                self?.controller?.setAutoSwitchDefaultInputForVirtualMic(enabled)
-            }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setAutoSwitchDefaultInputForVirtualMic(enabled) }
 
         case "audio.install_virtual_mic", "mic.install_driver":
             let linkID = (parsed["auto_enable_link_id"] as? NSNumber)?.uint64Value
-            DispatchQueue.main.async { [weak self] in
-                self?.controller?.installVirtualMicDriver(autoEnableLinkID: linkID)
-            }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.installVirtualMicDriver(autoEnableLinkID: linkID) }
 
         case "audio.uninstall_virtual_mic", "mic.uninstall_driver":
-            DispatchQueue.main.async { [weak self] in self?.controller?.uninstallVirtualMicDriver() }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.uninstallVirtualMicDriver() }
 
         case "touch.set_mode":
             guard let raw = parsed["mode"] as? String,
                   let mode = TouchInputMode(rawValue: raw)
             else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setTouchInputMode(mode) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setTouchInputMode(mode) }
 
         case "touch.set_gesture_mode":
             guard let raw = parsed["mode"] as? String,
                   let mode = MultiFingerGestureMode(rawValue: raw)
             else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setMultiFingerGestureMode(mode) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setMultiFingerGestureMode(mode) }
 
         case "touch.set_pointer_speed_gain":
             guard let gain = (parsed["gain"] as? NSNumber)?.doubleValue else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.setPointerSpeedGain(gain) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.setPointerSpeedGain(gain) }
 
         case "permission.open":
             let screen = (parsed["screen"] as? Bool) ?? true
-            DispatchQueue.main.async { [weak self] in self?.controller?.openPermission(screen: screen) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.openPermission(screen: screen) }
 
         case "permission.request_accessibility":
             let reset = (parsed["reset_stale"] as? Bool) ?? false
-            DispatchQueue.main.async { [weak self] in self?.controller?.requestAccessibilityPermission(resetStale: reset) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.requestAccessibilityPermission(resetStale: reset) }
 
         case "update.check":
             let manual = (parsed["manual"] as? Bool) ?? true
-            DispatchQueue.main.async { [weak self] in self?.controller?.updateManager.checkForUpdates(manual: manual) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.updateManager.checkForUpdates(manual: manual) }
 
         case "update.check_on_reopen":
-            DispatchQueue.main.async { [weak self] in
-                self?.controller?.updateManager.checkForUpdatesIfThrottled(reason: "window_reopen")
-            }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.updateManager.checkForUpdatesIfThrottled(reason: "window_reopen") }
 
         case "update.skip":
-            DispatchQueue.main.async { [weak self] in self?.controller?.updateManager.skipAvailableVersion() }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.updateManager.skipAvailableVersion() }
 
         case "update.clear_skip":
-            DispatchQueue.main.async { [weak self] in self?.controller?.updateManager.clearSkippedVersion() }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.updateManager.clearSkippedVersion() }
 
         case "update.install":
-            DispatchQueue.main.async { [weak self] in
-                self?.controller?.updateManager.downloadAndInstall()
-            }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.updateManager.downloadAndInstall() }
 
         case "update.set_auto_check":
             guard let enabled = parsed["enabled"] as? Bool else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
-            DispatchQueue.main.async { [weak self] in self?.controller?.updateManager.setAutoCheckEnabled(enabled) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.updateManager.setAutoCheckEnabled(enabled) }
 
         case "update.set_mirror_prefix":
             let prefix = (parsed["prefix"] as? String) ?? ""
-            DispatchQueue.main.async { [weak self] in self?.controller?.updateManager.setMirrorPrefix(prefix) }
-            return DmHostStatus(DM_HOST_OK)
+            return execOnMain { $0.updateManager.setMirrorPrefix(prefix) }
 
         default:
             return DmHostStatus(DM_HOST_ERR_NOT_SUPPORTED)
@@ -741,6 +676,10 @@ public func dm_host_create(
     return DmHostStatus(DM_HOST_OK)
 }
 
+private func unretainedInstance(_ handle: OpaquePointer) -> EmbeddedMacBackend {
+    Unmanaged<EmbeddedMacBackend>.fromOpaque(UnsafeMutableRawPointer(handle)).takeUnretainedValue()
+}
+
 @_cdecl("dm_host_destroy")
 public func dm_host_destroy(_ handle: OpaquePointer?) {
     guard let handle else { return }
@@ -757,7 +696,7 @@ public func dm_host_set_event_callback(
     guard let handle else {
         return DmHostStatus(DM_HOST_ERR_INVALID_ARG)
     }
-    let instance = Unmanaged<EmbeddedMacBackend>.fromOpaque(UnsafeMutableRawPointer(handle)).takeUnretainedValue()
+    let instance = unretainedInstance(handle)
     return instance.setEventCallback(callback, userData: userData)
 }
 
@@ -766,7 +705,7 @@ public func dm_host_request_refresh(_ handle: OpaquePointer?) -> DmHostStatus {
     guard let handle else {
         return DmHostStatus(DM_HOST_ERR_INVALID_ARG)
     }
-    let instance = Unmanaged<EmbeddedMacBackend>.fromOpaque(UnsafeMutableRawPointer(handle)).takeUnretainedValue()
+    let instance = unretainedInstance(handle)
     return instance.requestRefresh()
 }
 
@@ -780,7 +719,7 @@ public func dm_host_enumerate_displays(
     guard let handle else {
         return DmHostStatus(DM_HOST_ERR_INVALID_ARG)
     }
-    let instance = Unmanaged<EmbeddedMacBackend>.fromOpaque(UnsafeMutableRawPointer(handle)).takeUnretainedValue()
+    let instance = unretainedInstance(handle)
     let displays = instance.enumerateDisplays()
     let total = displays.count
     outLen?.pointee = total
@@ -830,7 +769,7 @@ public func dm_host_apply_display_layout(
             placements.append((displayID: p.display_id, origin: CGPoint(x: Double(p.origin_x), y: Double(p.origin_y))))
         }
     }
-    let instance = Unmanaged<EmbeddedMacBackend>.fromOpaque(UnsafeMutableRawPointer(handle)).takeUnretainedValue()
+    let instance = unretainedInstance(handle)
     return instance.applyDisplayLayout(placements)
 }
 
@@ -845,7 +784,7 @@ public func dm_host_get_state_json(
     guard let handle else {
         return DmHostStatus(DM_HOST_ERR_INVALID_ARG)
     }
-    let instance = Unmanaged<EmbeddedMacBackend>.fromOpaque(UnsafeMutableRawPointer(handle)).takeUnretainedValue()
+    let instance = unretainedInstance(handle)
     let (rev, bytes) = instance.getStateJson()
     outLen?.pointee = bytes.count
     outRevision?.pointee = rev
@@ -875,6 +814,6 @@ public func dm_host_exec_command(
     }
     let id = String(cString: commandId)
     let args = argsJson.map { String(cString: $0) } ?? ""
-    let instance = Unmanaged<EmbeddedMacBackend>.fromOpaque(UnsafeMutableRawPointer(handle)).takeUnretainedValue()
+    let instance = unretainedInstance(handle)
     return instance.execCommand(id: id, argsJson: args)
 }

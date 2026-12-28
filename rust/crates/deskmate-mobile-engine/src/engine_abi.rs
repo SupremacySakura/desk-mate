@@ -92,61 +92,108 @@ pub unsafe fn write_utf8_to_buf(text: &str, out_buf: *mut c_char, out_cap: usize
     bytes.len()
 }
 
+macro_rules! engine_mut_unit_methods {
+    ($callback:ident) => {
+        $callback! {
+            start(),
+            stop(),
+            set_viewport(width: u32, height: u32),
+            set_touch_enabled(enabled: bool),
+            set_audio_playback_enabled(enabled: bool),
+            set_preferred_codec(codec: &str),
+            set_preferred_resolution(width: u32, height: u32),
+            set_preferred_refresh_hz(refresh_hz: u32),
+            set_clipboard_callback(callback: Option<ClipboardCallback>),
+        }
+    };
+}
+
+macro_rules! engine_mut_ret_methods {
+    ($callback:ident) => {
+        $callback! {
+            pump() -> MobilePumpStats,
+            send_input(event: InputEvent) -> bool,
+            send_pen_input(event: PenInputEvent) -> bool,
+            send_text_input(utf8: &str) -> bool,
+            touch_snapshot(samples: &[TouchSample], cancel: bool, canvas_touch: bool) -> usize,
+            send_touchbar_subscribe(
+                feature_mask: u16,
+                flags: u8,
+                spectrum_hz: u8,
+                spectrum_bands: u8
+            ) -> bool,
+            send_touchbar_action(action_kind: u8, param_i32: i32, payload: &str) -> bool,
+            set_mic_capture_gate(active: bool, session_gen: u64, request_gen: u64) -> bool,
+            request_mic_hot_standby(enabled: bool) -> bool,
+            set_mic_muted(muted: bool) -> bool,
+            send_uplink_mic_pcm(pcm: &[u8], sample_rate_hz: u32, channels: u8, flags: u16) -> bool,
+            send_mic_control(command: u8, flags: u8, sample_rate_hz: u32, channels: u8) -> bool,
+        }
+    };
+}
+
+macro_rules! engine_ref_ret_methods {
+    ($callback:ident) => {
+        $callback! {
+            touchbar_state_json() -> String,
+            snapshot_json() -> String,
+        }
+    };
+}
+
+macro_rules! engine_trait_mut_unit {
+    ($($name:ident($($arg:ident: $ty:ty),*)),* $(,)?) => {
+        $(fn $name(&mut self $(, $arg: $ty)*);)*
+    };
+}
+macro_rules! engine_trait_mut_ret {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty),* $(,)?) => {
+        $(fn $name(&mut self $(, $arg: $ty)*) -> $ret;)*
+    };
+}
+macro_rules! engine_trait_ref_ret {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty),* $(,)?) => {
+        $(fn $name(&self $(, $arg: $ty)*) -> $ret;)*
+    };
+}
+macro_rules! engine_impl_mut_unit {
+    ($($name:ident($($arg:ident: $ty:ty),*)),* $(,)?) => {
+        $(
+            fn $name(&mut self $(, $arg: $ty)*) {
+                MobileEngine::$name(self $(, $arg)*);
+            }
+        )*
+    };
+}
+macro_rules! engine_impl_mut_ret {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty),* $(,)?) => {
+        $(
+            fn $name(&mut self $(, $arg: $ty)*) -> $ret {
+                MobileEngine::$name(self $(, $arg)*)
+            }
+        )*
+    };
+}
+macro_rules! engine_impl_ref_ret {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty),* $(,)?) => {
+        $(
+            fn $name(&self $(, $arg: $ty)*) -> $ret {
+                MobileEngine::$name(self $(, $arg)*)
+            }
+        )*
+    };
+}
+
 /// Trait implemented by concrete [`MobileEngine`] instantiations exported through [`EngineApi`].
 pub trait EngineHandle {
-    fn start(&mut self);
-    fn stop(&mut self);
-    fn pump(&mut self) -> MobilePumpStats;
     /// # Safety
     /// A non-null `native_window` must remain valid until detached or replaced.
     unsafe fn set_surface(&mut self, native_window: *mut c_void) -> bool;
-    fn set_viewport(&mut self, width: u32, height: u32);
-    fn set_touch_enabled(&mut self, enabled: bool);
-    fn set_audio_playback_enabled(&mut self, enabled: bool);
     fn set_work_mode(&mut self, mode: u8) -> bool;
     fn set_stream_quality(&mut self, preset: u8, max_bitrate_mbps: u16) -> bool;
     fn set_color_profile(&mut self, color_mode: u8) -> bool;
     fn set_dynamic_range_mode(&mut self, mode: u8) -> bool;
-    fn set_preferred_codec(&mut self, codec: &str);
-    fn set_preferred_resolution(&mut self, width: u32, height: u32);
-    fn set_preferred_refresh_hz(&mut self, refresh_hz: u32);
-    fn send_input(&mut self, event: InputEvent) -> bool;
-    fn send_pen_input(&mut self, event: PenInputEvent) -> bool;
-    fn send_text_input(&mut self, utf8: &str) -> bool;
-    fn touch_snapshot(
-        &mut self,
-        samples: &[TouchSample],
-        cancel: bool,
-        canvas_touch: bool,
-    ) -> usize;
-    fn send_touchbar_subscribe(
-        &mut self,
-        feature_mask: u16,
-        flags: u8,
-        spectrum_hz: u8,
-        spectrum_bands: u8,
-    ) -> bool;
-    fn send_touchbar_action(&mut self, action_kind: u8, param_i32: i32, payload: &str) -> bool;
-    fn touchbar_state_json(&self) -> String;
     fn send_clipboard_text(&mut self, utf8: &str) -> u8;
-    fn set_clipboard_callback(&mut self, callback: Option<ClipboardCallback>);
-    fn set_mic_capture_gate(&mut self, active: bool, session_gen: u64, request_gen: u64) -> bool;
-    fn request_mic_hot_standby(&mut self, enabled: bool) -> bool;
-    fn set_mic_muted(&mut self, muted: bool) -> bool;
-    fn send_uplink_mic_pcm(
-        &mut self,
-        pcm: &[u8],
-        sample_rate_hz: u32,
-        channels: u8,
-        flags: u16,
-    ) -> bool;
-    fn send_mic_control(
-        &mut self,
-        command: u8,
-        flags: u8,
-        sample_rate_hz: u32,
-        channels: u8,
-    ) -> bool;
     fn request_idr(&mut self) -> bool;
     fn evaluate_render_stall(&mut self, now_ms: i64) -> RenderStallDecision;
     fn evaluate_reconnect(
@@ -158,7 +205,10 @@ pub trait EngineHandle {
         hung_up: bool,
         stop_requested: bool,
     ) -> SessionRebuildDecision;
-    fn snapshot_json(&self) -> String;
+
+    engine_mut_unit_methods!(engine_trait_mut_unit);
+    engine_mut_ret_methods!(engine_trait_mut_ret);
+    engine_ref_ret_methods!(engine_trait_ref_ret);
 }
 
 impl<I, C, V, A> EngineHandle for MobileEngine<I, C, V, A>
@@ -168,32 +218,8 @@ where
     V: VideoDecoderBackend,
     A: AudioOutputBackend,
 {
-    fn start(&mut self) {
-        MobileEngine::start(self);
-    }
-
-    fn stop(&mut self) {
-        MobileEngine::stop(self);
-    }
-
-    fn pump(&mut self) -> MobilePumpStats {
-        MobileEngine::pump(self)
-    }
-
     unsafe fn set_surface(&mut self, native_window: *mut c_void) -> bool {
         unsafe { MobileEngine::set_surface(self, native_window).is_ok() }
-    }
-
-    fn set_viewport(&mut self, width: u32, height: u32) {
-        MobileEngine::set_viewport(self, width, height);
-    }
-
-    fn set_touch_enabled(&mut self, enabled: bool) {
-        MobileEngine::set_touch_enabled(self, enabled);
-    }
-
-    fn set_audio_playback_enabled(&mut self, enabled: bool) {
-        MobileEngine::set_audio_playback_enabled(self, enabled);
     }
 
     fn set_work_mode(&mut self, mode: u8) -> bool {
@@ -221,63 +247,6 @@ where
         MobileEngine::set_dynamic_range_mode(self, DynamicRangeMode::from_u8(mode))
     }
 
-    fn set_preferred_codec(&mut self, codec: &str) {
-        MobileEngine::set_preferred_codec(self, codec);
-    }
-
-    fn set_preferred_resolution(&mut self, width: u32, height: u32) {
-        MobileEngine::set_preferred_resolution(self, width, height);
-    }
-
-    fn set_preferred_refresh_hz(&mut self, refresh_hz: u32) {
-        MobileEngine::set_preferred_refresh_hz(self, refresh_hz);
-    }
-
-    fn send_input(&mut self, event: InputEvent) -> bool {
-        MobileEngine::send_input(self, event)
-    }
-
-    fn send_pen_input(&mut self, event: PenInputEvent) -> bool {
-        MobileEngine::send_pen_input(self, event)
-    }
-
-    fn send_text_input(&mut self, utf8: &str) -> bool {
-        MobileEngine::send_text_input(self, utf8)
-    }
-
-    fn touch_snapshot(
-        &mut self,
-        samples: &[TouchSample],
-        cancel: bool,
-        canvas_touch: bool,
-    ) -> usize {
-        MobileEngine::touch_snapshot(self, samples, cancel, canvas_touch)
-    }
-
-    fn send_touchbar_subscribe(
-        &mut self,
-        feature_mask: u16,
-        flags: u8,
-        spectrum_hz: u8,
-        spectrum_bands: u8,
-    ) -> bool {
-        MobileEngine::send_touchbar_subscribe(
-            self,
-            feature_mask,
-            flags,
-            spectrum_hz,
-            spectrum_bands,
-        )
-    }
-
-    fn send_touchbar_action(&mut self, action_kind: u8, param_i32: i32, payload: &str) -> bool {
-        MobileEngine::send_touchbar_action(self, action_kind, param_i32, payload)
-    }
-
-    fn touchbar_state_json(&self) -> String {
-        MobileEngine::touchbar_state_json(self)
-    }
-
     fn send_clipboard_text(&mut self, utf8: &str) -> u8 {
         match MobileEngine::send_clipboard_text(self, utf8) {
             ClipboardOutgoingDecision::Send => 0,
@@ -286,42 +255,6 @@ where
             ClipboardOutgoingDecision::IgnoreEmpty => 3,
             ClipboardOutgoingDecision::InvalidUtf8 => 4,
         }
-    }
-
-    fn set_clipboard_callback(&mut self, callback: Option<ClipboardCallback>) {
-        MobileEngine::set_clipboard_callback(self, callback);
-    }
-
-    fn set_mic_capture_gate(&mut self, active: bool, session_gen: u64, request_gen: u64) -> bool {
-        MobileEngine::set_mic_capture_gate(self, active, session_gen, request_gen)
-    }
-
-    fn request_mic_hot_standby(&mut self, enabled: bool) -> bool {
-        MobileEngine::request_mic_hot_standby(self, enabled)
-    }
-
-    fn set_mic_muted(&mut self, muted: bool) -> bool {
-        MobileEngine::set_mic_muted(self, muted)
-    }
-
-    fn send_uplink_mic_pcm(
-        &mut self,
-        pcm: &[u8],
-        sample_rate_hz: u32,
-        channels: u8,
-        flags: u16,
-    ) -> bool {
-        MobileEngine::send_uplink_mic_pcm(self, pcm, sample_rate_hz, channels, flags)
-    }
-
-    fn send_mic_control(
-        &mut self,
-        command: u8,
-        flags: u8,
-        sample_rate_hz: u32,
-        channels: u8,
-    ) -> bool {
-        MobileEngine::send_mic_control(self, command, flags, sample_rate_hz, channels)
     }
 
     fn request_idr(&mut self) -> bool {
@@ -352,9 +285,9 @@ where
         )
     }
 
-    fn snapshot_json(&self) -> String {
-        MobileEngine::snapshot_json(self)
-    }
+    engine_mut_unit_methods!(engine_impl_mut_unit);
+    engine_mut_ret_methods!(engine_impl_mut_ret);
+    engine_ref_ret_methods!(engine_impl_ref_ret);
 }
 
 /// Versioned C-ABI facade table exposing the unified mobile session engine.
@@ -480,6 +413,56 @@ unsafe fn utf8_from_raw<'a>(ptr: *const u8, len: usize) -> Option<&'a str> {
     std::str::from_utf8(slice).ok()
 }
 
+macro_rules! engine_c_void {
+    ($($name:ident($($arg:ident: $ty:ty),*)),* $(,)?) => {
+        $(
+            unsafe extern "C" fn $name<T: EngineHandle>(handle: *mut c_void $(, $arg: $ty)*) {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    if let Some(engine) = unsafe { handle.cast::<T>().as_mut() } {
+                        engine.$name($($arg),*);
+                    }
+                }));
+            }
+        )*
+    };
+}
+
+macro_rules! engine_c_bool {
+    ($($name:ident($($arg:ident: $ty:ty),*)),* $(,)?) => {
+        $(
+            #[allow(clippy::too_many_arguments)]
+            unsafe extern "C" fn $name<T: EngineHandle>(
+                handle: *mut c_void $(, $arg: $ty)*
+            ) -> bool {
+                catch_unwind(AssertUnwindSafe(|| {
+                    unsafe { handle.cast::<T>().as_mut() }
+                        .is_some_and(|engine| engine.$name($($arg),*))
+                }))
+                .unwrap_or(false)
+            }
+        )*
+    };
+}
+
+engine_c_void! {
+    set_viewport(width: u32, height: u32),
+    set_touch_enabled(enabled: bool),
+    set_audio_playback_enabled(enabled: bool),
+    set_preferred_resolution(width: u32, height: u32),
+    set_preferred_refresh_hz(refresh_hz: u32),
+}
+engine_c_bool! {
+    set_work_mode(mode: u8),
+    set_stream_quality(preset: u8, max_bitrate_mbps: u16),
+    set_color_profile(color_mode: u8),
+    set_dynamic_range_mode(mode: u8),
+    set_mic_capture_gate(active: bool, session_gen: u64, request_gen: u64),
+    request_mic_hot_standby(enabled: bool),
+    set_mic_muted(muted: bool),
+    send_mic_control(command: u8, flags: u8, sample_rate_hz: u32, channels: u8),
+    request_idr(),
+}
+
 unsafe extern "C" fn destroy<T: EngineHandle>(handle: *mut c_void) {
     if !handle.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -522,69 +505,6 @@ unsafe extern "C" fn set_surface<T: EngineHandle>(
     .unwrap_or(false)
 }
 
-unsafe extern "C" fn set_viewport<T: EngineHandle>(handle: *mut c_void, width: u32, height: u32) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(engine) = unsafe { handle.cast::<T>().as_mut() } {
-            engine.set_viewport(width, height);
-        }
-    }));
-}
-
-unsafe extern "C" fn set_touch_enabled<T: EngineHandle>(handle: *mut c_void, enabled: bool) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(engine) = unsafe { handle.cast::<T>().as_mut() } {
-            engine.set_touch_enabled(enabled);
-        }
-    }));
-}
-
-unsafe extern "C" fn set_audio_playback_enabled<T: EngineHandle>(
-    handle: *mut c_void,
-    enabled: bool,
-) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(engine) = unsafe { handle.cast::<T>().as_mut() } {
-            engine.set_audio_playback_enabled(enabled);
-        }
-    }));
-}
-
-unsafe extern "C" fn set_work_mode<T: EngineHandle>(handle: *mut c_void, mode: u8) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_mut() }.is_some_and(|e| e.set_work_mode(mode))
-    }))
-    .unwrap_or(false)
-}
-
-unsafe extern "C" fn set_stream_quality<T: EngineHandle>(
-    handle: *mut c_void,
-    preset: u8,
-    max_bitrate_mbps: u16,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_mut() }
-            .is_some_and(|e| e.set_stream_quality(preset, max_bitrate_mbps))
-    }))
-    .unwrap_or(false)
-}
-
-unsafe extern "C" fn set_color_profile<T: EngineHandle>(handle: *mut c_void, mode: u8) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_mut() }.is_some_and(|e| e.set_color_profile(mode))
-    }))
-    .unwrap_or(false)
-}
-
-unsafe extern "C" fn set_dynamic_range_mode<T: EngineHandle>(
-    handle: *mut c_void,
-    mode: u8,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_mut() }.is_some_and(|e| e.set_dynamic_range_mode(mode))
-    }))
-    .unwrap_or(false)
-}
-
 unsafe extern "C" fn set_preferred_codec<T: EngineHandle>(
     handle: *mut c_void,
     codec: *const c_char,
@@ -598,29 +518,6 @@ unsafe extern "C" fn set_preferred_codec<T: EngineHandle>(
             unsafe { CStr::from_ptr(codec) }.to_str(),
         ) {
             engine.set_preferred_codec(s);
-        }
-    }));
-}
-
-unsafe extern "C" fn set_preferred_resolution<T: EngineHandle>(
-    handle: *mut c_void,
-    width: u32,
-    height: u32,
-) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(engine) = unsafe { handle.cast::<T>().as_mut() } {
-            engine.set_preferred_resolution(width, height);
-        }
-    }));
-}
-
-unsafe extern "C" fn set_preferred_refresh_hz<T: EngineHandle>(
-    handle: *mut c_void,
-    refresh_hz: u32,
-) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(engine) = unsafe { handle.cast::<T>().as_mut() } {
-            engine.set_preferred_refresh_hz(refresh_hz);
         }
     }));
 }
@@ -819,36 +716,6 @@ unsafe extern "C" fn set_clipboard_callback<T: EngineHandle>(
     }));
 }
 
-unsafe extern "C" fn set_mic_capture_gate<T: EngineHandle>(
-    handle: *mut c_void,
-    active: bool,
-    session_gen: u64,
-    request_gen: u64,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_mut() }
-            .is_some_and(|e| e.set_mic_capture_gate(active, session_gen, request_gen))
-    }))
-    .unwrap_or(false)
-}
-
-unsafe extern "C" fn request_mic_hot_standby<T: EngineHandle>(
-    handle: *mut c_void,
-    enabled: bool,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_mut() }.is_some_and(|e| e.request_mic_hot_standby(enabled))
-    }))
-    .unwrap_or(false)
-}
-
-unsafe extern "C" fn set_mic_muted<T: EngineHandle>(handle: *mut c_void, muted: bool) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_mut() }.is_some_and(|e| e.set_mic_muted(muted))
-    }))
-    .unwrap_or(false)
-}
-
 unsafe extern "C" fn send_uplink_mic_pcm<T: EngineHandle>(
     handle: *mut c_void,
     pcm: *const u8,
@@ -864,27 +731,6 @@ unsafe extern "C" fn send_uplink_mic_pcm<T: EngineHandle>(
         let bytes = unsafe { std::slice::from_raw_parts(pcm, len) };
         unsafe { handle.cast::<T>().as_mut() }
             .is_some_and(|e| e.send_uplink_mic_pcm(bytes, sample_rate_hz, channels, flags))
-    }))
-    .unwrap_or(false)
-}
-
-unsafe extern "C" fn send_mic_control<T: EngineHandle>(
-    handle: *mut c_void,
-    command: u8,
-    flags: u8,
-    sample_rate_hz: u32,
-    channels: u8,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_mut() }
-            .is_some_and(|e| e.send_mic_control(command, flags, sample_rate_hz, channels))
-    }))
-    .unwrap_or(false)
-}
-
-unsafe extern "C" fn request_idr<T: EngineHandle>(handle: *mut c_void) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_mut() }.is_some_and(EngineHandle::request_idr)
     }))
     .unwrap_or(false)
 }

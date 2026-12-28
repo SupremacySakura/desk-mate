@@ -21,70 +21,31 @@ pub const WORK_MODE_ORDER: [i32; 5] = [1, 3, 5, 2, 4];
 /// - Mode `2` is `"键盘与触控板"`, replacing `"无线触控板"`.
 /// - Mode `4` is `"数位板"`, replacing `"数位屏画板"`.
 /// - Vibe Coding is a layout inside Mode `2` (`"键盘与触控板"`), NOT a 6th mode.
-pub const WORK_MODES: [WorkModeDescriptor; 5] = [
-    WorkModeDescriptor {
-        mode: 1,
-        label: "扩展副屏",
-        summary: "把平板变成电脑的第二块屏幕",
-        resource_note: "独立虚拟显示目标与视频",
-        is_video: true,
-        icon_name: "display",
-        search_aliases: &["扩展", "副屏", "第二块屏幕", "extended", "extend", "直画"],
-    },
-    WorkModeDescriptor {
-        mode: 3,
-        label: "镜像主屏",
-        summary: "同步显示电脑屏幕",
-        resource_note: "选定的物理源与视频",
-        is_video: true,
-        icon_name: "video",
-        search_aliases: &["镜像", "复制", "同屏", "mirror", "duplicate"],
-    },
-    WorkModeDescriptor {
-        mode: 5,
-        label: "键鼠共享",
-        summary: "用电脑键鼠操控平板",
-        resource_note: "独立授权的键鼠转发与取回",
-        is_video: false,
-        icon_name: "keyboard",
-        search_aliases: &[
-            "键鼠",
-            "穿屏",
-            "反向控制",
-            "控制平板",
-            "AOA HID",
-            "aoa_hid",
-            "input share",
-            "input_share",
-        ],
-    },
-    WorkModeDescriptor {
-        mode: 2,
-        label: "键盘与触控板",
-        summary: "用手机或平板操控电脑",
-        resource_note: "电脑输入接收，无视频",
-        is_video: false,
-        icon_name: "touch",
-        search_aliases: &[
-            "无线触控板",
-            "触控板",
-            "遥控",
-            "Vibe Coding",
-            "vibe",
-            "keyboard",
-            "trackpad",
-        ],
-    },
-    WorkModeDescriptor {
-        mode: 4,
-        label: "数位板",
-        summary: "在平板上用笔，在电脑上看画面",
-        resource_note: "映射目标与笔输入，无视频",
-        is_video: false,
-        icon_name: "edit",
-        search_aliases: &["数位屏画板", "数位屏", "画板", "手写笔", "压感", "tablet", "stylus"],
-    },
-];
+macro_rules! work_modes_table {
+    ($( ($mode:literal, $label:literal, $summary:literal, $note:literal, $icon:literal, [$($alias:literal),* $(,)?]) ),+ $(,)?) => {
+        [ $( WorkModeDescriptor {
+            mode: $mode,
+            label: $label,
+            summary: $summary,
+            resource_note: $note,
+            is_video: is_video_work_mode($mode),
+            icon_name: $icon,
+            search_aliases: &[$($alias),*],
+        } ),+ ]
+    };
+}
+
+pub const WORK_MODES: [WorkModeDescriptor; 5] = work_modes_table! {
+    (1, "扩展副屏", "把平板变成电脑的第二块屏幕", "独立虚拟显示目标与视频", "display", ["扩展", "副屏", "第二块屏幕", "extended", "extend", "直画"]),
+    (3, "镜像主屏", "同步显示电脑屏幕", "选定的物理源与视频", "video", ["镜像", "复制", "同屏", "mirror", "duplicate"]),
+    (5, "键鼠共享", "用电脑键鼠操控平板", "独立授权的键鼠转发与取回", "keyboard", [
+        "键鼠", "穿屏", "反向控制", "控制平板", "AOA HID", "aoa_hid", "input share", "input_share"
+    ]),
+    (2, "键盘与触控板", "用手机或平板操控电脑", "电脑输入接收，无视频", "touch", [
+        "无线触控板", "触控板", "遥控", "Vibe Coding", "vibe", "keyboard", "trackpad"
+    ]),
+    (4, "数位板", "在平板上用笔，在电脑上看画面", "映射目标与笔输入，无视频", "edit", ["数位屏画板", "数位屏", "画板", "手写笔", "压感", "tablet", "stylus"]),
+};
 
 pub fn work_mode_descriptor(mode: i32) -> Option<&'static WorkModeDescriptor> {
     WORK_MODES.iter().find(|d| d.mode == mode)
@@ -103,7 +64,7 @@ pub fn work_mode_summary(mode: i32) -> &'static str {
 }
 
 /// Returns `true` only for video-bearing work modes (Extended `1`, Mirror `3`).
-pub fn is_video_work_mode(mode: i32) -> bool {
+pub const fn is_video_work_mode(mode: i32) -> bool {
     matches!(mode, 1 | 3)
 }
 

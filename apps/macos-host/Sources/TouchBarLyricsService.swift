@@ -487,37 +487,15 @@ final class TouchBarLyricsService {
             ))
         }
 
-        group.enter()
-        concurrentQueue.async {
-            defer { group.leave() }
-            record(self.fetchFromNetEase(
-                queryTitle: queryTitle,
-                queryArtist: queryArtist,
-                targetMedia: media,
-                preferChinese: preferChinese
-            ))
-        }
-
-        group.enter()
-        concurrentQueue.async {
-            defer { group.leave() }
-            record(self.fetchFromQQMusic(
-                queryTitle: queryTitle,
-                queryArtist: queryArtist,
-                targetMedia: media,
-                preferChinese: preferChinese
-            ))
-        }
-
-        group.enter()
-        concurrentQueue.async {
-            defer { group.leave() }
-            record(self.fetchFromKuGou(
-                queryTitle: queryTitle,
-                queryArtist: queryArtist,
-                targetMedia: media,
-                preferChinese: preferChinese
-            ))
+        let domesticFetchers: [
+            (String, String, TouchBarTrackQuery, Bool) -> ScoredLyricCandidate?
+        ] = [fetchFromNetEase, fetchFromQQMusic, fetchFromKuGou]
+        for fetch in domesticFetchers {
+            group.enter()
+            concurrentQueue.async {
+                defer { group.leave() }
+                record(fetch(queryTitle, queryArtist, media, preferChinese))
+            }
         }
 
         _ = group.wait(timeout: .now() + 4.5)

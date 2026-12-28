@@ -324,6 +324,19 @@ final class DeviceChannel {
     var loggedFirstInputBatch: Bool = false
     var lastBlockedInputLogTime: Double = 0.0
 
+    func cancelCaptureRecoveryTask(resetRetry: Bool = false) {
+        captureRecoveryTask?.cancel()
+        captureRecoveryTask = nil
+        guard resetRetry else { return }
+        captureRetryCount = 0
+        captureError = nil
+    }
+
+    func cancelDestroyDisplayTask() {
+        destroyDisplayTask?.cancel()
+        destroyDisplayTask = nil
+    }
+
     init(linkID: UInt64, position: DisplayPosition, inputEngine: TouchInputEngine) {
         self.linkID = linkID
         self.position = position

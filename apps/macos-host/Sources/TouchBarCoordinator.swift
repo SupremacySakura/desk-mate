@@ -114,12 +114,16 @@ final class TouchBarCoordinator {
         lastAppId = ""
         currentMedia = MediaSnapshot()
         mediaDirty = false
+        resetSentLyricAndArtTracking()
+        mediaLock.unlock()
+    }
+
+    private func resetSentLyricAndArtTracking() {
         lastSentLyricTrackId = 0
         lastSentLyricLineIndex = UInt32.max
         lastSentArtTrackId = 0
         lastArtworkHash = 0
         lastArtBody = nil
-        mediaLock.unlock()
     }
 
     private init() {
@@ -172,11 +176,7 @@ final class TouchBarCoordinator {
         if ev.empty {
             if currentMedia.trackId != 0 || currentMedia.playbackState != 0 {
                 currentMedia = MediaSnapshot()
-                lastSentLyricTrackId = 0
-                lastSentLyricLineIndex = UInt32.max
-                lastSentArtTrackId = 0
-                lastArtworkHash = 0
-                lastArtBody = nil
+                resetSentLyricAndArtTracking()
                 mediaDirty = true
             }
             return
@@ -221,11 +221,7 @@ final class TouchBarCoordinator {
         }
 
         if trackChanged {
-            lastSentLyricTrackId = 0
-            lastSentLyricLineIndex = UInt32.max
-            lastSentArtTrackId = 0
-            lastArtworkHash = 0
-            lastArtBody = nil
+            resetSentLyricAndArtTracking()
             if next.trackId != 0 {
                 requestLyricsIfNeeded(for: next)
             }

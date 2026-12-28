@@ -19,6 +19,7 @@ pub mod protocol;
 pub mod recovery;
 pub mod scheduler;
 pub mod session;
+mod session_shared_methods;
 pub mod wire_abi;
 
 pub use device_session::DeviceSession;

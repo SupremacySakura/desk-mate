@@ -36,7 +36,7 @@ use deskmate_transport::lan_socket::{
     RawSocketHandle, TcpByteIo, TcpListener, UdpSocket, INVALID_RAW_SOCKET,
 };
 
-use crate::ffi_util::{borrow_bytes, is_valid_slice_len, DmOwnedBytes, DmSlice};
+use crate::ffi_util::{borrow_bytes, is_valid_slice_len, slice_ptr, DmOwnedBytes, DmSlice};
 
 const K_MAX_FFI_LOCAL_IFACES: usize = 256;
 const K_MAX_FFI_USB_IPS: usize = 64;
@@ -81,6 +81,10 @@ fn parse_sockaddr(peer_ip: &str, peer_port: u16) -> Option<SocketAddr> {
     let ip: IpAddr = peer_ip.trim().parse().ok()?;
     Some(SocketAddr::new(ip, peer_port))
 }
+
+use crate::ffi_util::dm_free_fn;
+
+use crate::ffi_util::{dm_from_fields, dm_handle_const, dm_handle_mut};
 
 // ---------------------------------------------------------------------------
 // LAN socket helpers & interface enumeration
@@ -137,15 +141,7 @@ fn emit_local_ifaces(
         })
         .collect();
     unsafe {
-        cb(
-            ctx,
-            if views.is_empty() {
-                ptr::null()
-            } else {
-                views.as_ptr()
-            },
-            views.len(),
-        );
+        cb(ctx, slice_ptr(&views), views.len());
     }
 }
 
@@ -264,15 +260,7 @@ fn emit_string_slice(
     };
     let views: Vec<DmSlice> = items.iter().map(|s| DmSlice::from_str(s)).collect();
     unsafe {
-        cb(
-            ctx,
-            if views.is_empty() {
-                ptr::null()
-            } else {
-                views.as_ptr()
-            },
-            views.len(),
-        );
+        cb(ctx, slice_ptr(&views), views.len());
     }
 }
 
@@ -419,91 +407,83 @@ pub unsafe extern "C" fn dm_lan_tcp_connect(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_tcp_free(io: *mut DmTcpByteIo) {
-    if !io.is_null() {
-        let _ = unsafe { Box::from_raw(io) };
-    }
+dm_free_fn! {
+    dm_lan_tcp_free(DmTcpByteIo),
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_tcp_read(
-    io: *mut DmTcpByteIo,
-    dst: *mut u8,
-    len: usize,
-) -> DmIoResult {
-    if io.is_null() {
-        return DmIoResult {
-            status: io_status_to_u8(deskmate_protocol::io::IoStatus::Closed),
-            bytes: 0,
+dm_handle_mut! {
+    dm_lan_tcp_read(
+        io: DmTcpByteIo,
+        dst: *mut u8,
+        len: usize,
+    ) -> DmIoResult = DmIoResult {
+        status: io_status_to_u8(deskmate_protocol::io::IoStatus::Closed),
+        bytes: 0,
+    } => |io| {
+        if io.cancelled.load(Ordering::Acquire) {
+            return DmIoResult {
+                status: io_status_to_u8(deskmate_protocol::io::IoStatus::Closed),
+                bytes: 0,
+            };
+        }
+        let mut guard = io.inner.lock().unwrap();
+        let Some(tcp) = guard.as_mut() else {
+            return DmIoResult {
+                status: io_status_to_u8(deskmate_protocol::io::IoStatus::Closed),
+                bytes: 0,
+            };
         };
-    }
-    let obj = unsafe { &*io };
-    if obj.cancelled.load(Ordering::Acquire) {
-        return DmIoResult {
-            status: io_status_to_u8(deskmate_protocol::io::IoStatus::Closed),
-            bytes: 0,
+        if len > 0 && (dst.is_null() || !is_valid_slice_len::<u8>(len, isize::MAX as usize)) {
+            return DmIoResult {
+                status: io_status_to_u8(deskmate_protocol::io::IoStatus::Error),
+                bytes: 0,
+            };
+        }
+        let slice = if len == 0 {
+            &mut [][..]
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(dst, len) }
         };
+        let res = tcp.read(slice);
+        io.rx_bytes.store(tcp.bytes_read(), Ordering::Relaxed);
+        DmIoResult {
+            status: io_status_to_u8(res.status),
+            bytes: res.bytes,
+        }
     }
-    let mut guard = obj.inner.lock().unwrap();
-    let Some(tcp) = guard.as_mut() else {
-        return DmIoResult {
-            status: io_status_to_u8(deskmate_protocol::io::IoStatus::Closed),
-            bytes: 0,
-        };
-    };
-    if len > 0 && (dst.is_null() || !is_valid_slice_len::<u8>(len, isize::MAX as usize)) {
-        return DmIoResult {
-            status: io_status_to_u8(deskmate_protocol::io::IoStatus::Error),
-            bytes: 0,
-        };
-    }
-    let slice = if len == 0 {
-        &mut [][..]
-    } else {
-        unsafe { std::slice::from_raw_parts_mut(dst, len) }
-    };
-    let res = tcp.read(slice);
-    obj.rx_bytes.store(tcp.bytes_read(), Ordering::Relaxed);
-    DmIoResult {
-        status: io_status_to_u8(res.status),
-        bytes: res.bytes,
-    }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_tcp_write(io: *mut DmTcpByteIo, src: DmSlice) -> DmIoResult {
-    if io.is_null() {
-        return DmIoResult {
-            status: io_status_to_u8(deskmate_protocol::io::IoStatus::Closed),
-            bytes: 0,
+    dm_lan_tcp_write(
+        io: DmTcpByteIo,
+        src: DmSlice,
+    ) -> DmIoResult = DmIoResult {
+        status: io_status_to_u8(deskmate_protocol::io::IoStatus::Closed),
+        bytes: 0,
+    } => |io| {
+        if io.cancelled.load(Ordering::Acquire) {
+            return DmIoResult {
+                status: io_status_to_u8(deskmate_protocol::io::IoStatus::Closed),
+                bytes: 0,
+            };
+        }
+        let Ok(bytes) = (unsafe { src.as_bytes() }) else {
+            return DmIoResult {
+                status: io_status_to_u8(deskmate_protocol::io::IoStatus::Error),
+                bytes: 0,
+            };
         };
-    }
-    let obj = unsafe { &*io };
-    if obj.cancelled.load(Ordering::Acquire) {
-        return DmIoResult {
-            status: io_status_to_u8(deskmate_protocol::io::IoStatus::Closed),
-            bytes: 0,
+        let mut guard = io.inner.lock().unwrap();
+        let Some(tcp) = guard.as_mut() else {
+            return DmIoResult {
+                status: io_status_to_u8(deskmate_protocol::io::IoStatus::Closed),
+                bytes: 0,
+            };
         };
-    }
-    let Ok(bytes) = (unsafe { src.as_bytes() }) else {
-        return DmIoResult {
-            status: io_status_to_u8(deskmate_protocol::io::IoStatus::Error),
-            bytes: 0,
-        };
-    };
-    let mut guard = obj.inner.lock().unwrap();
-    let Some(tcp) = guard.as_mut() else {
-        return DmIoResult {
-            status: io_status_to_u8(deskmate_protocol::io::IoStatus::Closed),
-            bytes: 0,
-        };
-    };
-    let res = tcp.write(bytes);
-    obj.tx_bytes.store(tcp.bytes_written(), Ordering::Relaxed);
-    DmIoResult {
-        status: io_status_to_u8(res.status),
-        bytes: res.bytes,
+        let res = tcp.write(bytes);
+        io.tx_bytes.store(tcp.bytes_written(), Ordering::Relaxed);
+        DmIoResult {
+            status: io_status_to_u8(res.status),
+            bytes: res.bytes,
+        }
     }
 }
 
@@ -544,21 +524,14 @@ pub unsafe extern "C" fn dm_lan_tcp_close(io: *mut DmTcpByteIo) {
     *guard = None;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_tcp_is_open(io: *const DmTcpByteIo) -> bool {
-    if io.is_null() {
-        return false;
+dm_handle_const! {
+    dm_lan_tcp_is_open(io: DmTcpByteIo) -> bool = false => |io| {
+        io.raw_handle.load(Ordering::Acquire) != invalid_raw_handle_i64()
     }
-    let obj = unsafe { &*io };
-    obj.raw_handle.load(Ordering::Acquire) != invalid_raw_handle_i64()
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_tcp_native_handle(io: *const DmTcpByteIo) -> i64 {
-    if io.is_null() {
-        return invalid_raw_handle_i64();
+    dm_lan_tcp_native_handle(io: DmTcpByteIo) -> i64 = invalid_raw_handle_i64() => |io| {
+        io.raw_handle.load(Ordering::Acquire)
     }
-    unsafe { (*io).raw_handle.load(Ordering::Acquire) }
 }
 
 #[no_mangle]
@@ -574,28 +547,12 @@ pub unsafe extern "C" fn dm_lan_tcp_peer_ip(
     true
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_tcp_peer_port(io: *const DmTcpByteIo) -> u16 {
-    if io.is_null() {
-        return 0;
-    }
-    unsafe { (*io).peer_port }
-}
+dm_handle_const! {
+    dm_lan_tcp_peer_port(io: DmTcpByteIo) -> u16 = 0 => |io| { io.peer_port }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_tcp_rx_bytes(io: *const DmTcpByteIo) -> u64 {
-    if io.is_null() {
-        return 0;
-    }
-    unsafe { (*io).rx_bytes.load(Ordering::Relaxed) }
-}
+    dm_lan_tcp_rx_bytes(io: DmTcpByteIo) -> u64 = 0 => |io| { io.rx_bytes.load(Ordering::Relaxed) }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_tcp_tx_bytes(io: *const DmTcpByteIo) -> u64 {
-    if io.is_null() {
-        return 0;
-    }
-    unsafe { (*io).tx_bytes.load(Ordering::Relaxed) }
+    dm_lan_tcp_tx_bytes(io: DmTcpByteIo) -> u64 = 0 => |io| { io.tx_bytes.load(Ordering::Relaxed) }
 }
 
 // ---------------------------------------------------------------------------
@@ -615,42 +572,36 @@ pub extern "C" fn dm_lan_tcp_listener_new() -> *mut DmTcpListener {
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_tcp_listener_free(listener: *mut DmTcpListener) {
-    if !listener.is_null() {
-        let _ = unsafe { Box::from_raw(listener) };
-    }
+dm_free_fn! {
+    dm_lan_tcp_listener_free(DmTcpListener),
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_tcp_listener_listen(
-    listener: *mut DmTcpListener,
-    port: u16,
-    bind_ip: DmSlice,
-    allow_loopback: bool,
-) -> bool {
-    if listener.is_null() {
-        return false;
-    }
-    let ip_str = unsafe { bind_ip.as_str() }.unwrap_or_default().trim();
-    let ip: IpAddr = if ip_str.is_empty() {
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-    } else if let Ok(parsed) = ip_str.parse() {
-        parsed
-    } else {
-        return false;
-    };
-    let effective_loopback = allow_loopback || ip.is_loopback();
-    match TcpListener::bind_with_reuse(SocketAddr::new(ip, port), effective_loopback) {
-        Ok(l) => {
-            let local_port = l.local_addr().map_or(0, |a| a.port());
-            let obj = unsafe { &*listener };
-            let mut guard = obj.inner.lock().unwrap();
-            obj.local_port.store(local_port, Ordering::Release);
-            *guard = Some(l);
-            true
+dm_handle_mut! {
+    dm_lan_tcp_listener_listen(
+        listener: DmTcpListener,
+        port: u16,
+        bind_ip: DmSlice,
+        allow_loopback: bool,
+    ) -> bool = false => |listener| {
+        let ip_str = unsafe { bind_ip.as_str() }.unwrap_or_default().trim();
+        let ip: IpAddr = if ip_str.is_empty() {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else if let Ok(parsed) = ip_str.parse() {
+            parsed
+        } else {
+            return false;
+        };
+        let effective_loopback = allow_loopback || ip.is_loopback();
+        match TcpListener::bind_with_reuse(SocketAddr::new(ip, port), effective_loopback) {
+            Ok(l) => {
+                let local_port = l.local_addr().map_or(0, |a| a.port());
+                let mut guard = listener.inner.lock().unwrap();
+                listener.local_port.store(local_port, Ordering::Release);
+                *guard = Some(l);
+                true
+            }
+            Err(_) => false,
         }
-        Err(_) => false,
     }
 }
 
@@ -665,36 +616,28 @@ pub unsafe extern "C" fn dm_lan_tcp_listener_close(listener: *mut DmTcpListener)
     *guard = None;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_tcp_listener_is_open(listener: *const DmTcpListener) -> bool {
-    if listener.is_null() {
-        return false;
+dm_handle_const! {
+    dm_lan_tcp_listener_is_open(listener: DmTcpListener) -> bool = false => |listener| {
+        listener.inner.lock().unwrap().is_some()
     }
-    unsafe { (*listener).inner.lock().unwrap().is_some() }
+
+    dm_lan_tcp_listener_local_port(listener: DmTcpListener) -> u16 = 0 => |listener| {
+        listener.local_port.load(Ordering::Acquire)
+    }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_tcp_listener_local_port(listener: *const DmTcpListener) -> u16 {
-    if listener.is_null() {
-        return 0;
-    }
-    unsafe { (*listener).local_port.load(Ordering::Acquire) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_tcp_listener_accept(
-    listener: *mut DmTcpListener,
-) -> *mut DmTcpByteIo {
-    if listener.is_null() {
-        return ptr::null_mut();
-    }
-    let guard = unsafe { (*listener).inner.lock().unwrap() };
-    let Some(l) = guard.as_ref() else {
-        return ptr::null_mut();
-    };
-    match l.accept() {
-        Ok(Some(tcp)) => Box::into_raw(Box::new(DmTcpByteIo::from_tcp(tcp))),
-        _ => ptr::null_mut(),
+dm_handle_mut! {
+    dm_lan_tcp_listener_accept(
+        listener: DmTcpListener,
+    ) -> *mut DmTcpByteIo = ptr::null_mut() => |listener| {
+        let guard = listener.inner.lock().unwrap();
+        let Some(l) = guard.as_ref() else {
+            return ptr::null_mut();
+        };
+        match l.accept() {
+            Ok(Some(tcp)) => Box::into_raw(Box::new(DmTcpByteIo::from_tcp(tcp))),
+            _ => ptr::null_mut(),
+        }
     }
 }
 
@@ -719,52 +662,46 @@ pub extern "C" fn dm_lan_udp_socket_new() -> *mut DmUdpSocket {
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_udp_socket_free(sock: *mut DmUdpSocket) {
-    if !sock.is_null() {
-        let _ = unsafe { Box::from_raw(sock) };
-    }
+dm_free_fn! {
+    dm_lan_udp_socket_free(DmUdpSocket),
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_udp_socket_bind(
-    sock: *mut DmUdpSocket,
-    port: u16,
-    allow_broadcast: bool,
-    bind_ip: DmSlice,
-    enlarge_buffers: bool,
-    allow_loopback: bool,
-) -> bool {
-    if sock.is_null() {
-        return false;
-    }
-    let ip_str = unsafe { bind_ip.as_str() }.unwrap_or_default().trim();
-    let ip: IpAddr = if ip_str.is_empty() {
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-    } else if let Ok(parsed) = ip_str.parse() {
-        parsed
-    } else {
-        return false;
-    };
-    match UdpSocket::bind_with_options(
-        SocketAddr::new(ip, port),
-        allow_broadcast,
-        allow_loopback,
-        enlarge_buffers,
-    ) {
-        Ok(s) => {
-            let raw = raw_handle_to_i64(s.raw_handle());
-            let local_port = s.local_addr().map_or(0, |a| a.port());
-            let arc = Arc::new(s);
-            let obj = unsafe { &*sock };
-            *obj.interrupt_sock.lock().unwrap() = Some(Arc::clone(&arc));
-            let mut guard = obj.inner.lock().unwrap();
-            obj.raw_handle.store(raw, Ordering::Release);
-            obj.local_port.store(local_port, Ordering::Release);
-            *guard = Some(arc);
-            true
+dm_handle_mut! {
+    dm_lan_udp_socket_bind(
+        sock: DmUdpSocket,
+        port: u16,
+        allow_broadcast: bool,
+        bind_ip: DmSlice,
+        enlarge_buffers: bool,
+        allow_loopback: bool,
+    ) -> bool = false => |sock| {
+        let ip_str = unsafe { bind_ip.as_str() }.unwrap_or_default().trim();
+        let ip: IpAddr = if ip_str.is_empty() {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else if let Ok(parsed) = ip_str.parse() {
+            parsed
+        } else {
+            return false;
+        };
+        match UdpSocket::bind_with_options(
+            SocketAddr::new(ip, port),
+            allow_broadcast,
+            allow_loopback,
+            enlarge_buffers,
+        ) {
+            Ok(s) => {
+                let raw = raw_handle_to_i64(s.raw_handle());
+                let local_port = s.local_addr().map_or(0, |a| a.port());
+                let arc = Arc::new(s);
+                *sock.interrupt_sock.lock().unwrap() = Some(Arc::clone(&arc));
+                let mut guard = sock.inner.lock().unwrap();
+                sock.raw_handle.store(raw, Ordering::Release);
+                sock.local_port.store(local_port, Ordering::Release);
+                *guard = Some(arc);
+                true
+            }
+            Err(_) => false,
         }
-        Err(_) => false,
     }
 }
 
@@ -793,28 +730,18 @@ pub unsafe extern "C" fn dm_lan_udp_socket_shutdown_for_interrupt(sock: *const D
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_udp_socket_is_open(sock: *const DmUdpSocket) -> bool {
-    if sock.is_null() {
-        return false;
+dm_handle_const! {
+    dm_lan_udp_socket_is_open(sock: DmUdpSocket) -> bool = false => |sock| {
+        sock.raw_handle.load(Ordering::Acquire) != invalid_raw_handle_i64()
     }
-    unsafe { (*sock).raw_handle.load(Ordering::Acquire) != invalid_raw_handle_i64() }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_udp_socket_native_handle(sock: *const DmUdpSocket) -> i64 {
-    if sock.is_null() {
-        return invalid_raw_handle_i64();
+    dm_lan_udp_socket_native_handle(sock: DmUdpSocket) -> i64 = invalid_raw_handle_i64() => |sock| {
+        sock.raw_handle.load(Ordering::Acquire)
     }
-    unsafe { (*sock).raw_handle.load(Ordering::Acquire) }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_udp_socket_local_port(sock: *const DmUdpSocket) -> u16 {
-    if sock.is_null() {
-        return 0;
+    dm_lan_udp_socket_local_port(sock: DmUdpSocket) -> u16 = 0 => |sock| {
+        sock.local_port.load(Ordering::Acquire)
     }
-    unsafe { (*sock).local_port.load(Ordering::Acquire) }
 }
 
 #[no_mangle]
@@ -992,61 +919,50 @@ pub extern "C" fn dm_lan_identity_store_new() -> *mut DmLanIdentityStore {
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_identity_store_free(store: *mut DmLanIdentityStore) {
-    if !store.is_null() {
-        let _ = unsafe { Box::from_raw(store) };
-    }
+dm_free_fn! {
+    dm_lan_identity_store_free(DmLanIdentityStore),
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_identity_store_load_or_create(
-    store: *mut DmLanIdentityStore,
-    path: DmSlice,
-) -> bool {
-    if store.is_null() {
-        return false;
-    }
-    let Ok(p) = (unsafe { path.as_str() }) else {
-        return false;
-    };
-    let mut guard = unsafe { (*store).inner.lock().unwrap() };
-    match guard.store.load_or_create(p) {
-        Ok(()) => {
-            guard.last_error.clear();
-            true
-        }
-        Err(e) => {
-            guard.last_error = e;
-            false
+dm_handle_mut! {
+    dm_lan_identity_store_load_or_create(
+        store: DmLanIdentityStore,
+        path: DmSlice,
+    ) -> bool = false => |store| {
+        let Ok(p) = (unsafe { path.as_str() }) else {
+            return false;
+        };
+        let mut guard = store.inner.lock().unwrap();
+        match guard.store.load_or_create(p) {
+            Ok(()) => {
+                guard.last_error.clear();
+                true
+            }
+            Err(e) => {
+                guard.last_error = e;
+                false
+            }
         }
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_identity_store_save(store: *const DmLanIdentityStore) -> bool {
-    if store.is_null() {
-        return false;
-    }
-    let mut guard = unsafe { (*store).inner.lock().unwrap() };
-    match guard.store.save() {
-        Ok(()) => {
-            guard.last_error.clear();
-            true
-        }
-        Err(e) => {
-            guard.last_error = e;
-            false
+dm_handle_const! {
+    dm_lan_identity_store_save(store: DmLanIdentityStore) -> bool = false => |store| {
+        let mut guard = store.inner.lock().unwrap();
+        match guard.store.save() {
+            Ok(()) => {
+                guard.last_error.clear();
+                true
+            }
+            Err(e) => {
+                guard.last_error = e;
+                false
+            }
         }
     }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_identity_store_is_loaded(store: *const DmLanIdentityStore) -> bool {
-    if store.is_null() {
-        return false;
+    dm_lan_identity_store_is_loaded(store: DmLanIdentityStore) -> bool = false => |store| {
+        store.inner.lock().unwrap().store.is_loaded()
     }
-    unsafe { (*store).inner.lock().unwrap().store.is_loaded() }
 }
 
 #[no_mangle]
@@ -1162,15 +1078,7 @@ fn emit_trusted_devices(
         })
         .collect();
     unsafe {
-        cb(
-            ctx,
-            if views.is_empty() {
-                ptr::null()
-            } else {
-                views.as_ptr()
-            },
-            views.len(),
-        );
+        cb(ctx, slice_ptr(&views), views.len());
     }
 }
 
@@ -1191,14 +1099,10 @@ pub unsafe extern "C" fn dm_lan_identity_store_trusted_devices(
     emit_trusted_devices(&devices, ctx, cb);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_identity_store_trusted_count(
-    store: *const DmLanIdentityStore,
-) -> usize {
-    if store.is_null() {
-        return 0;
+dm_handle_const! {
+    dm_lan_identity_store_trusted_count(store: DmLanIdentityStore) -> usize = 0 => |store| {
+        store.inner.lock().unwrap().store.trusted_count()
     }
-    unsafe { (*store).inner.lock().unwrap().store.trusted_count() }
 }
 
 #[no_mangle]
@@ -1234,46 +1138,40 @@ pub unsafe extern "C" fn dm_lan_identity_store_trust_device(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_identity_store_revoke_device(
-    store: *mut DmLanIdentityStore,
-    fingerprint: DmSlice,
-) -> bool {
-    if store.is_null() {
-        return false;
-    }
-    let Ok(fp) = (unsafe { fingerprint.as_str() }) else {
-        return false;
-    };
-    let mut guard = unsafe { (*store).inner.lock().unwrap() };
-    match guard.store.revoke_device(fp) {
-        Ok(removed) => {
-            guard.last_error.clear();
-            removed
-        }
-        Err(e) => {
-            guard.last_error = e;
-            false
+dm_handle_mut! {
+    dm_lan_identity_store_revoke_device(
+        store: DmLanIdentityStore,
+        fingerprint: DmSlice,
+    ) -> bool = false => |store| {
+        let Ok(fp) = (unsafe { fingerprint.as_str() }) else {
+            return false;
+        };
+        let mut guard = store.inner.lock().unwrap();
+        match guard.store.revoke_device(fp) {
+            Ok(removed) => {
+                guard.last_error.clear();
+                removed
+            }
+            Err(e) => {
+                guard.last_error = e;
+                false
+            }
         }
     }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_identity_store_clear_trusted_devices(
-    store: *mut DmLanIdentityStore,
-) -> bool {
-    if store.is_null() {
-        return false;
-    }
-    let mut guard = unsafe { (*store).inner.lock().unwrap() };
-    match guard.store.clear_trusted_devices() {
-        Ok(()) => {
-            guard.last_error.clear();
-            true
-        }
-        Err(e) => {
-            guard.last_error = e;
-            false
+    dm_lan_identity_store_clear_trusted_devices(
+        store: DmLanIdentityStore,
+    ) -> bool = false => |store| {
+        let mut guard = store.inner.lock().unwrap();
+        match guard.store.clear_trusted_devices() {
+            Ok(()) => {
+                guard.last_error.clear();
+                true
+            }
+            Err(e) => {
+                guard.last_error = e;
+                false
+            }
         }
     }
 }
@@ -1307,27 +1205,21 @@ pub extern "C" fn dm_lan_pairing_manager_new(
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_pairing_manager_free(mgr: *mut DmLanPairingSessionManager) {
-    if !mgr.is_null() {
-        let _ = unsafe { Box::from_raw(mgr) };
-    }
+dm_free_fn! {
+    dm_lan_pairing_manager_free(DmLanPairingSessionManager),
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_pairing_manager_refresh_pairing(
-    mgr: *mut DmLanPairingSessionManager,
-) -> bool {
-    if mgr.is_null() {
-        return false;
+dm_handle_mut! {
+    dm_lan_pairing_manager_refresh_pairing(
+        mgr: DmLanPairingSessionManager,
+    ) -> bool = false => |mgr| {
+        let now_ns = mgr.clock.now_ns();
+        mgr.inner
+            .lock()
+            .unwrap()
+            .refresh_pairing_random(now_ns)
+            .is_ok()
     }
-    let obj = unsafe { &*mgr };
-    let now_ns = obj.clock.now_ns();
-    obj.inner
-        .lock()
-        .unwrap()
-        .refresh_pairing_random(now_ns)
-        .is_ok()
 }
 
 #[no_mangle]
@@ -1343,36 +1235,28 @@ pub unsafe extern "C" fn dm_lan_pairing_manager_current_pin(
     true
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_pairing_manager_current_pin_if_valid(
-    mgr: *const DmLanPairingSessionManager,
-    out_pin: *mut DmOwnedBytes,
-    out_generation: *mut u64,
-) -> bool {
-    if mgr.is_null() {
-        return false;
+dm_handle_const! {
+    dm_lan_pairing_manager_current_pin_if_valid(
+        mgr: DmLanPairingSessionManager,
+        out_pin: *mut DmOwnedBytes,
+        out_generation: *mut u64,
+    ) -> bool = false => |mgr| {
+        let Some((pin, generation)) = mgr.inner.lock().unwrap().current_pin_if_valid()
+        else {
+            return false;
+        };
+        if !out_pin.is_null() {
+            unsafe { *out_pin = DmOwnedBytes::from_string(pin) };
+        }
+        if !out_generation.is_null() {
+            unsafe { *out_generation = generation };
+        }
+        true
     }
-    let Some((pin, generation)) = (unsafe { (*mgr).inner.lock().unwrap().current_pin_if_valid() })
-    else {
-        return false;
-    };
-    if !out_pin.is_null() {
-        unsafe { *out_pin = DmOwnedBytes::from_string(pin) };
-    }
-    if !out_generation.is_null() {
-        unsafe { *out_generation = generation };
-    }
-    true
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_pairing_manager_pairing_generation(
-    mgr: *const DmLanPairingSessionManager,
-) -> u64 {
-    if mgr.is_null() {
-        return 0;
+    dm_lan_pairing_manager_pairing_generation(mgr: DmLanPairingSessionManager) -> u64 = 0 => |mgr| {
+        mgr.inner.lock().unwrap().pairing_generation()
     }
-    unsafe { (*mgr).inner.lock().unwrap().pairing_generation() }
 }
 
 #[no_mangle]
@@ -1401,81 +1285,52 @@ pub unsafe extern "C" fn dm_lan_pairing_manager_current_qr_token_hex(
     true
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_pairing_manager_is_pin_valid(
-    mgr: *const DmLanPairingSessionManager,
-) -> bool {
-    if mgr.is_null() {
-        return false;
+dm_handle_const! {
+    dm_lan_pairing_manager_is_pin_valid(mgr: DmLanPairingSessionManager) -> bool = false => |mgr| {
+        mgr.inner.lock().unwrap().is_pin_valid()
     }
-    unsafe { (*mgr).inner.lock().unwrap().is_pin_valid() }
+
+    dm_lan_pairing_manager_is_pin_locked_out(
+        mgr: DmLanPairingSessionManager,
+    ) -> bool = false => |mgr| { mgr.inner.lock().unwrap().is_pin_locked_out() }
+
+    dm_lan_pairing_manager_pin_cooldown_remaining_ns(
+        mgr: DmLanPairingSessionManager,
+    ) -> u64 = 0 => |mgr| { mgr.inner.lock().unwrap().pin_cooldown_remaining_ns() }
+
+    dm_lan_pairing_manager_is_qr_token_valid(
+        mgr: DmLanPairingSessionManager,
+    ) -> bool = false => |mgr| {
+        let now_ns = mgr.clock.now_ns();
+        mgr.inner.lock().unwrap().is_qr_token_valid(now_ns)
+    }
+
+    dm_lan_pairing_manager_qr_remaining_seconds(
+        mgr: DmLanPairingSessionManager,
+    ) -> u64 = 0 => |mgr| {
+        let now_ns = mgr.clock.now_ns();
+        mgr.inner.lock().unwrap().qr_remaining_seconds(now_ns)
+    }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_pairing_manager_is_pin_locked_out(
-    mgr: *const DmLanPairingSessionManager,
-) -> bool {
-    if mgr.is_null() {
-        return false;
+dm_handle_mut! {
+    dm_lan_pairing_manager_try_acquire_qr_token(
+        mgr: DmLanPairingSessionManager,
+        out_token: *mut u8,
+        out_generation: *mut u64,
+    ) -> bool = false => |mgr| {
+        let now_ns = mgr.clock.now_ns();
+        let Some((tok, generation)) = mgr.inner.lock().unwrap().try_acquire_qr_token(now_ns) else {
+            return false;
+        };
+        if !out_token.is_null() {
+            unsafe { ptr::copy_nonoverlapping(tok.as_ptr(), out_token, 16) };
+        }
+        if !out_generation.is_null() {
+            unsafe { *out_generation = generation };
+        }
+        true
     }
-    unsafe { (*mgr).inner.lock().unwrap().is_pin_locked_out() }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_pairing_manager_pin_cooldown_remaining_ns(
-    mgr: *const DmLanPairingSessionManager,
-) -> u64 {
-    if mgr.is_null() {
-        return 0;
-    }
-    unsafe { (*mgr).inner.lock().unwrap().pin_cooldown_remaining_ns() }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_pairing_manager_is_qr_token_valid(
-    mgr: *const DmLanPairingSessionManager,
-) -> bool {
-    if mgr.is_null() {
-        return false;
-    }
-    let obj = unsafe { &*mgr };
-    let now_ns = obj.clock.now_ns();
-    obj.inner.lock().unwrap().is_qr_token_valid(now_ns)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_pairing_manager_qr_remaining_seconds(
-    mgr: *const DmLanPairingSessionManager,
-) -> u64 {
-    if mgr.is_null() {
-        return 0;
-    }
-    let obj = unsafe { &*mgr };
-    let now_ns = obj.clock.now_ns();
-    obj.inner.lock().unwrap().qr_remaining_seconds(now_ns)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_pairing_manager_try_acquire_qr_token(
-    mgr: *mut DmLanPairingSessionManager,
-    out_token: *mut u8,
-    out_generation: *mut u64,
-) -> bool {
-    if mgr.is_null() {
-        return false;
-    }
-    let obj = unsafe { &*mgr };
-    let now_ns = obj.clock.now_ns();
-    let Some((tok, generation)) = obj.inner.lock().unwrap().try_acquire_qr_token(now_ns) else {
-        return false;
-    };
-    if !out_token.is_null() {
-        unsafe { ptr::copy_nonoverlapping(tok.as_ptr(), out_token, 16) };
-    }
-    if !out_generation.is_null() {
-        unsafe { *out_generation = generation };
-    }
-    true
 }
 
 #[no_mangle]
@@ -1558,37 +1413,30 @@ pub extern "C" fn dm_lan_discovery_responder_new() -> *mut DmLanDiscoveryRespond
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_discovery_responder_free(r: *mut DmLanDiscoveryResponder) {
-    if !r.is_null() {
-        let _ = unsafe { Box::from_raw(r) };
-    }
+dm_free_fn! {
+    dm_lan_discovery_responder_free(DmLanDiscoveryResponder),
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_discovery_responder_start(
-    r: *mut DmLanDiscoveryResponder,
-    udp_port: u16,
-    host_name: DmSlice,
-    fingerprint: DmSlice,
-    os_tag: DmSlice,
-    tcp_port: u16,
-    allow_loopback: bool,
-    bind_ip: DmSlice,
-) -> bool {
-    if r.is_null() {
-        return false;
-    }
-    let (Ok(name), Ok(fp), Ok(os), Ok(bind)) = (
-        unsafe { host_name.as_str() },
-        unsafe { fingerprint.as_str() },
-        unsafe { os_tag.as_str() },
-        unsafe { bind_ip.as_str() },
-    ) else {
-        return false;
-    };
-    unsafe {
-        (*r).inner
+dm_handle_mut! {
+    dm_lan_discovery_responder_start(
+        r: DmLanDiscoveryResponder,
+        udp_port: u16,
+        host_name: DmSlice,
+        fingerprint: DmSlice,
+        os_tag: DmSlice,
+        tcp_port: u16,
+        allow_loopback: bool,
+        bind_ip: DmSlice,
+    ) -> bool = false => |r| {
+        let (Ok(name), Ok(fp), Ok(os), Ok(bind)) = (
+            unsafe { host_name.as_str() },
+            unsafe { fingerprint.as_str() },
+            unsafe { os_tag.as_str() },
+            unsafe { bind_ip.as_str() },
+        ) else {
+            return false;
+        };
+        r.inner
             .lock()
             .unwrap()
             .start(
@@ -1659,32 +1507,20 @@ pub unsafe extern "C" fn dm_lan_discovery_responder_set_usb_ips(
     unsafe { (*r).inner.lock().unwrap().set_usb_ips(list) };
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_discovery_responder_pump(r: *mut DmLanDiscoveryResponder) -> usize {
-    if r.is_null() {
-        return 0;
+dm_handle_mut! {
+    dm_lan_discovery_responder_pump(r: DmLanDiscoveryResponder) -> usize = 0 => |r| {
+        r.inner.lock().unwrap().pump()
     }
-    unsafe { (*r).inner.lock().unwrap().pump() }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_discovery_responder_is_running(
-    r: *const DmLanDiscoveryResponder,
-) -> bool {
-    if r.is_null() {
-        return false;
+dm_handle_const! {
+    dm_lan_discovery_responder_is_running(r: DmLanDiscoveryResponder) -> bool = false => |r| {
+        r.inner.lock().unwrap().is_running()
     }
-    unsafe { (*r).inner.lock().unwrap().is_running() }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_discovery_responder_local_port(
-    r: *const DmLanDiscoveryResponder,
-) -> u16 {
-    if r.is_null() {
-        return 0;
+    dm_lan_discovery_responder_local_port(r: DmLanDiscoveryResponder) -> u16 = 0 => |r| {
+        r.inner.lock().unwrap().local_port()
     }
-    unsafe { (*r).inner.lock().unwrap().local_port() }
 }
 
 // ---------------------------------------------------------------------------
@@ -1851,194 +1687,201 @@ fn udp_state_from_u8(v: u8) -> LanUdpState {
     }
 }
 
+dm_from_fields! {
+    PrevStreamLanSummary => DmPrevStreamLanSummary |m| {
+        valid,
+        stream_id,
+        udp_sent_frames,
+        udp_bytes,
+        fallback_tcp_queued,
+        fallback_frame_too_large,
+        fallback_no_bind,
+        fallback_session_gate,
+        fallback_session_pending_tcp_bytes,
+        cfg_rx,
+        bind_ok,
+        first_cfg_ms,
+        bind_ms,
+    },
+    DmPrevStreamLanSummary => PrevStreamLanSummary |m| {
+        valid,
+        stream_id,
+        udp_sent_frames,
+        udp_bytes,
+        fallback_tcp_queued,
+        fallback_frame_too_large,
+        fallback_no_bind,
+        fallback_session_gate,
+        fallback_session_pending_tcp_bytes,
+        cfg_rx,
+        bind_ok,
+        first_cfg_ms,
+        bind_ms,
+    },
+    &LanLinkMetrics => DmLanLinkMetrics |m| {
+        rtt_us,
+        jitter_us,
+        loss_ppm,
+        fec_recovered_frames,
+        unrecoverable_frames,
+        rx_bitrate_kbps,
+        target_bitrate_kbps,
+        udp_bound,
+        fallback_tcp,
+        udp_frames_sent,
+        tcp_fallback_frames,
+        udp_bytes_sent,
+        udp_data_bytes_sent,
+        udp_fec_bytes_sent,
+        udp_datagrams_sent,
+        udp_frames_failed,
+        udp_partial_bytes_sent,
+        fallback_no_bind_frames,
+        fallback_config_frames,
+        fallback_frame_too_large_frames,
+        fallback_session_gate_frames,
+        fallback_session_not_streaming,
+        fallback_session_pending_idr,
+        fallback_session_pending_tcp_bytes,
+        fallback_stream_mismatch_frames,
+        fallback_send_error_frames,
+        fallback_attempts,
+        fallback_tcp_queued_frames,
+        fallback_tcp_rejected_frames,
+        fallback_tcp_sent_frames,
+        fallback_resolved_attempts,
+        udp_open,
+        udp_state => m.udp_state as u8,
+        first_fallback_reason => m.first_fallback_reason as u8,
+        active_fallback_reason => m.active_fallback_reason as u8,
+        latest_fallback_reason => m.latest_fallback_reason as u8,
+        host_bind_timeout_path => m.host_bind_timeout_path as u8,
+        udp_open_failed_events,
+        client_fallback_flag_events,
+        client_fallback_flag_after_fallback_events,
+        host_bind_timeout_events,
+        late_bind_events,
+        config_received_events,
+        config_ack_events,
+        config_ack_send_failed_events,
+        bind_verified_events,
+        fallback_udp_open_failed_frames,
+        fallback_client_flag_frames,
+        fallback_host_bind_timeout_frames,
+        has_diag_origin_ns,
+        diag_origin_ns,
+        has_first_config_received_ns,
+        first_config_received_ns,
+        has_config_received_ns,
+        last_config_received_ns,
+        has_first_config_ack_generated_ns,
+        first_config_ack_generated_ns,
+        has_config_ack_ns,
+        last_config_ack_ns,
+        has_bind_verified_ns,
+        bind_verified_ns,
+        has_late_bind_ns,
+        late_bind_ns,
+        has_first_udp_sent_ns,
+        first_udp_sent_ns,
+        has_first_fallback_ns,
+        first_fallback_ns,
+        has_latest_fallback_ns,
+        latest_fallback_ns,
+        has_host_bind_timeout_ns,
+        host_bind_timeout_ns,
+        diag_video_stream_id,
+        diag_key_epoch,
+        prev_stream => m.prev_stream.into(),
+        udp_audio_active,
+        udp_audio_sent,
+    },
+    &DmLanLinkMetrics => LanLinkMetrics |m| {
+        rtt_us,
+        jitter_us,
+        loss_ppm,
+        fec_recovered_frames,
+        unrecoverable_frames,
+        rx_bitrate_kbps,
+        target_bitrate_kbps,
+        udp_bound,
+        fallback_tcp,
+        udp_frames_sent,
+        tcp_fallback_frames,
+        udp_bytes_sent,
+        udp_data_bytes_sent,
+        udp_fec_bytes_sent,
+        udp_datagrams_sent,
+        udp_frames_failed,
+        udp_partial_bytes_sent,
+        fallback_no_bind_frames,
+        fallback_config_frames,
+        fallback_frame_too_large_frames,
+        fallback_session_gate_frames,
+        fallback_session_not_streaming,
+        fallback_session_pending_idr,
+        fallback_session_pending_tcp_bytes,
+        fallback_stream_mismatch_frames,
+        fallback_send_error_frames,
+        fallback_attempts,
+        fallback_tcp_queued_frames,
+        fallback_tcp_rejected_frames,
+        fallback_tcp_sent_frames,
+        fallback_resolved_attempts,
+        udp_open,
+        udp_state => udp_state_from_u8(m.udp_state),
+        first_fallback_reason => fallback_reason_from_u8(m.first_fallback_reason),
+        active_fallback_reason => fallback_reason_from_u8(m.active_fallback_reason),
+        latest_fallback_reason => fallback_reason_from_u8(m.latest_fallback_reason),
+        host_bind_timeout_path => bind_timeout_path_from_u8(m.host_bind_timeout_path),
+        udp_open_failed_events,
+        client_fallback_flag_events,
+        client_fallback_flag_after_fallback_events,
+        host_bind_timeout_events,
+        late_bind_events,
+        config_received_events,
+        config_ack_events,
+        config_ack_send_failed_events,
+        bind_verified_events,
+        fallback_udp_open_failed_frames,
+        fallback_client_flag_frames,
+        fallback_host_bind_timeout_frames,
+        has_diag_origin_ns,
+        diag_origin_ns,
+        has_first_config_received_ns,
+        first_config_received_ns,
+        has_config_received_ns,
+        last_config_received_ns,
+        has_first_config_ack_generated_ns,
+        first_config_ack_generated_ns,
+        has_config_ack_ns,
+        last_config_ack_ns,
+        has_bind_verified_ns,
+        bind_verified_ns,
+        has_late_bind_ns,
+        late_bind_ns,
+        has_first_udp_sent_ns,
+        first_udp_sent_ns,
+        has_first_fallback_ns,
+        first_fallback_ns,
+        has_latest_fallback_ns,
+        latest_fallback_ns,
+        has_host_bind_timeout_ns,
+        host_bind_timeout_ns,
+        diag_video_stream_id,
+        diag_key_epoch,
+        prev_stream => m.prev_stream.into(),
+        udp_audio_active,
+        udp_audio_sent,
+    },
+}
+
 fn metrics_to_c(m: &LanLinkMetrics) -> DmLanLinkMetrics {
-    DmLanLinkMetrics {
-        rtt_us: m.rtt_us,
-        jitter_us: m.jitter_us,
-        loss_ppm: m.loss_ppm,
-        fec_recovered_frames: m.fec_recovered_frames,
-        unrecoverable_frames: m.unrecoverable_frames,
-        rx_bitrate_kbps: m.rx_bitrate_kbps,
-        target_bitrate_kbps: m.target_bitrate_kbps,
-        udp_bound: m.udp_bound,
-        fallback_tcp: m.fallback_tcp,
-        udp_frames_sent: m.udp_frames_sent,
-        tcp_fallback_frames: m.tcp_fallback_frames,
-        udp_bytes_sent: m.udp_bytes_sent,
-        udp_data_bytes_sent: m.udp_data_bytes_sent,
-        udp_fec_bytes_sent: m.udp_fec_bytes_sent,
-        udp_datagrams_sent: m.udp_datagrams_sent,
-        udp_frames_failed: m.udp_frames_failed,
-        udp_partial_bytes_sent: m.udp_partial_bytes_sent,
-        fallback_no_bind_frames: m.fallback_no_bind_frames,
-        fallback_config_frames: m.fallback_config_frames,
-        fallback_frame_too_large_frames: m.fallback_frame_too_large_frames,
-        fallback_session_gate_frames: m.fallback_session_gate_frames,
-        fallback_session_not_streaming: m.fallback_session_not_streaming,
-        fallback_session_pending_idr: m.fallback_session_pending_idr,
-        fallback_session_pending_tcp_bytes: m.fallback_session_pending_tcp_bytes,
-        fallback_stream_mismatch_frames: m.fallback_stream_mismatch_frames,
-        fallback_send_error_frames: m.fallback_send_error_frames,
-        fallback_attempts: m.fallback_attempts,
-        fallback_tcp_queued_frames: m.fallback_tcp_queued_frames,
-        fallback_tcp_rejected_frames: m.fallback_tcp_rejected_frames,
-        fallback_tcp_sent_frames: m.fallback_tcp_sent_frames,
-        fallback_resolved_attempts: m.fallback_resolved_attempts,
-        udp_open: m.udp_open,
-        udp_state: m.udp_state as u8,
-        first_fallback_reason: m.first_fallback_reason as u8,
-        active_fallback_reason: m.active_fallback_reason as u8,
-        latest_fallback_reason: m.latest_fallback_reason as u8,
-        host_bind_timeout_path: m.host_bind_timeout_path as u8,
-        udp_open_failed_events: m.udp_open_failed_events,
-        client_fallback_flag_events: m.client_fallback_flag_events,
-        client_fallback_flag_after_fallback_events: m.client_fallback_flag_after_fallback_events,
-        host_bind_timeout_events: m.host_bind_timeout_events,
-        late_bind_events: m.late_bind_events,
-        config_received_events: m.config_received_events,
-        config_ack_events: m.config_ack_events,
-        config_ack_send_failed_events: m.config_ack_send_failed_events,
-        bind_verified_events: m.bind_verified_events,
-        fallback_udp_open_failed_frames: m.fallback_udp_open_failed_frames,
-        fallback_client_flag_frames: m.fallback_client_flag_frames,
-        fallback_host_bind_timeout_frames: m.fallback_host_bind_timeout_frames,
-        has_diag_origin_ns: m.has_diag_origin_ns,
-        diag_origin_ns: m.diag_origin_ns,
-        has_first_config_received_ns: m.has_first_config_received_ns,
-        first_config_received_ns: m.first_config_received_ns,
-        has_config_received_ns: m.has_config_received_ns,
-        last_config_received_ns: m.last_config_received_ns,
-        has_first_config_ack_generated_ns: m.has_first_config_ack_generated_ns,
-        first_config_ack_generated_ns: m.first_config_ack_generated_ns,
-        has_config_ack_ns: m.has_config_ack_ns,
-        last_config_ack_ns: m.last_config_ack_ns,
-        has_bind_verified_ns: m.has_bind_verified_ns,
-        bind_verified_ns: m.bind_verified_ns,
-        has_late_bind_ns: m.has_late_bind_ns,
-        late_bind_ns: m.late_bind_ns,
-        has_first_udp_sent_ns: m.has_first_udp_sent_ns,
-        first_udp_sent_ns: m.first_udp_sent_ns,
-        has_first_fallback_ns: m.has_first_fallback_ns,
-        first_fallback_ns: m.first_fallback_ns,
-        has_latest_fallback_ns: m.has_latest_fallback_ns,
-        latest_fallback_ns: m.latest_fallback_ns,
-        has_host_bind_timeout_ns: m.has_host_bind_timeout_ns,
-        host_bind_timeout_ns: m.host_bind_timeout_ns,
-        diag_video_stream_id: m.diag_video_stream_id,
-        diag_key_epoch: m.diag_key_epoch,
-        prev_stream: DmPrevStreamLanSummary {
-            valid: m.prev_stream.valid,
-            stream_id: m.prev_stream.stream_id,
-            udp_sent_frames: m.prev_stream.udp_sent_frames,
-            udp_bytes: m.prev_stream.udp_bytes,
-            fallback_tcp_queued: m.prev_stream.fallback_tcp_queued,
-            fallback_frame_too_large: m.prev_stream.fallback_frame_too_large,
-            fallback_no_bind: m.prev_stream.fallback_no_bind,
-            fallback_session_gate: m.prev_stream.fallback_session_gate,
-            fallback_session_pending_tcp_bytes: m.prev_stream.fallback_session_pending_tcp_bytes,
-            cfg_rx: m.prev_stream.cfg_rx,
-            bind_ok: m.prev_stream.bind_ok,
-            first_cfg_ms: m.prev_stream.first_cfg_ms,
-            bind_ms: m.prev_stream.bind_ms,
-        },
-        udp_audio_active: m.udp_audio_active,
-        udp_audio_sent: m.udp_audio_sent,
-    }
+    m.into()
 }
 
 fn metrics_from_c(m: &DmLanLinkMetrics) -> LanLinkMetrics {
-    LanLinkMetrics {
-        rtt_us: m.rtt_us,
-        jitter_us: m.jitter_us,
-        loss_ppm: m.loss_ppm,
-        fec_recovered_frames: m.fec_recovered_frames,
-        unrecoverable_frames: m.unrecoverable_frames,
-        rx_bitrate_kbps: m.rx_bitrate_kbps,
-        target_bitrate_kbps: m.target_bitrate_kbps,
-        udp_bound: m.udp_bound,
-        fallback_tcp: m.fallback_tcp,
-        udp_frames_sent: m.udp_frames_sent,
-        tcp_fallback_frames: m.tcp_fallback_frames,
-        udp_bytes_sent: m.udp_bytes_sent,
-        udp_data_bytes_sent: m.udp_data_bytes_sent,
-        udp_fec_bytes_sent: m.udp_fec_bytes_sent,
-        udp_datagrams_sent: m.udp_datagrams_sent,
-        udp_frames_failed: m.udp_frames_failed,
-        udp_partial_bytes_sent: m.udp_partial_bytes_sent,
-        fallback_no_bind_frames: m.fallback_no_bind_frames,
-        fallback_config_frames: m.fallback_config_frames,
-        fallback_frame_too_large_frames: m.fallback_frame_too_large_frames,
-        fallback_session_gate_frames: m.fallback_session_gate_frames,
-        fallback_session_not_streaming: m.fallback_session_not_streaming,
-        fallback_session_pending_idr: m.fallback_session_pending_idr,
-        fallback_session_pending_tcp_bytes: m.fallback_session_pending_tcp_bytes,
-        fallback_stream_mismatch_frames: m.fallback_stream_mismatch_frames,
-        fallback_send_error_frames: m.fallback_send_error_frames,
-        fallback_attempts: m.fallback_attempts,
-        fallback_tcp_queued_frames: m.fallback_tcp_queued_frames,
-        fallback_tcp_rejected_frames: m.fallback_tcp_rejected_frames,
-        fallback_tcp_sent_frames: m.fallback_tcp_sent_frames,
-        fallback_resolved_attempts: m.fallback_resolved_attempts,
-        udp_open: m.udp_open,
-        udp_state: udp_state_from_u8(m.udp_state),
-        first_fallback_reason: fallback_reason_from_u8(m.first_fallback_reason),
-        active_fallback_reason: fallback_reason_from_u8(m.active_fallback_reason),
-        latest_fallback_reason: fallback_reason_from_u8(m.latest_fallback_reason),
-        host_bind_timeout_path: bind_timeout_path_from_u8(m.host_bind_timeout_path),
-        udp_open_failed_events: m.udp_open_failed_events,
-        client_fallback_flag_events: m.client_fallback_flag_events,
-        client_fallback_flag_after_fallback_events: m.client_fallback_flag_after_fallback_events,
-        host_bind_timeout_events: m.host_bind_timeout_events,
-        late_bind_events: m.late_bind_events,
-        config_received_events: m.config_received_events,
-        config_ack_events: m.config_ack_events,
-        config_ack_send_failed_events: m.config_ack_send_failed_events,
-        bind_verified_events: m.bind_verified_events,
-        fallback_udp_open_failed_frames: m.fallback_udp_open_failed_frames,
-        fallback_client_flag_frames: m.fallback_client_flag_frames,
-        fallback_host_bind_timeout_frames: m.fallback_host_bind_timeout_frames,
-        has_diag_origin_ns: m.has_diag_origin_ns,
-        diag_origin_ns: m.diag_origin_ns,
-        has_first_config_received_ns: m.has_first_config_received_ns,
-        first_config_received_ns: m.first_config_received_ns,
-        has_config_received_ns: m.has_config_received_ns,
-        last_config_received_ns: m.last_config_received_ns,
-        has_first_config_ack_generated_ns: m.has_first_config_ack_generated_ns,
-        first_config_ack_generated_ns: m.first_config_ack_generated_ns,
-        has_config_ack_ns: m.has_config_ack_ns,
-        last_config_ack_ns: m.last_config_ack_ns,
-        has_bind_verified_ns: m.has_bind_verified_ns,
-        bind_verified_ns: m.bind_verified_ns,
-        has_late_bind_ns: m.has_late_bind_ns,
-        late_bind_ns: m.late_bind_ns,
-        has_first_udp_sent_ns: m.has_first_udp_sent_ns,
-        first_udp_sent_ns: m.first_udp_sent_ns,
-        has_first_fallback_ns: m.has_first_fallback_ns,
-        first_fallback_ns: m.first_fallback_ns,
-        has_latest_fallback_ns: m.has_latest_fallback_ns,
-        latest_fallback_ns: m.latest_fallback_ns,
-        has_host_bind_timeout_ns: m.has_host_bind_timeout_ns,
-        host_bind_timeout_ns: m.host_bind_timeout_ns,
-        diag_video_stream_id: m.diag_video_stream_id,
-        diag_key_epoch: m.diag_key_epoch,
-        prev_stream: PrevStreamLanSummary {
-            valid: m.prev_stream.valid,
-            stream_id: m.prev_stream.stream_id,
-            udp_sent_frames: m.prev_stream.udp_sent_frames,
-            udp_bytes: m.prev_stream.udp_bytes,
-            fallback_tcp_queued: m.prev_stream.fallback_tcp_queued,
-            fallback_frame_too_large: m.prev_stream.fallback_frame_too_large,
-            fallback_no_bind: m.prev_stream.fallback_no_bind,
-            fallback_session_gate: m.prev_stream.fallback_session_gate,
-            fallback_session_pending_tcp_bytes: m.prev_stream.fallback_session_pending_tcp_bytes,
-            cfg_rx: m.prev_stream.cfg_rx,
-            bind_ok: m.prev_stream.bind_ok,
-            first_cfg_ms: m.prev_stream.first_cfg_ms,
-            bind_ms: m.prev_stream.bind_ms,
-        },
-        udp_audio_active: m.udp_audio_active,
-        udp_audio_sent: m.udp_audio_sent,
-    }
+    m.into()
 }
 
 #[no_mangle]
@@ -2115,54 +1958,51 @@ pub unsafe extern "C" fn dm_lan_udp_datagram_is_parity(
     true
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_udp_record_shard_result(
-    acc: *mut DmLanUdpFrameSendAccounting,
-    shard_index: usize,
-    data_shards: usize,
-    datagram: DmSlice,
-    result: DmIoResult,
-) -> bool {
-    if acc.is_null() {
-        return false;
-    }
-    let Ok(bytes) = (unsafe { datagram.as_bytes() }) else {
-        return false;
-    };
-    let c_acc = unsafe { &mut *acc };
-    let mut r_acc = LanUdpFrameSendAccounting {
-        sent_bytes: c_acc.sent_bytes,
-        sent_data_bytes: c_acc.sent_data_bytes,
-        sent_fec_bytes: c_acc.sent_fec_bytes,
-        sent_datagrams: c_acc.sent_datagrams,
-        partial_bytes: c_acc.partial_bytes,
-        failed_shard_index: c_acc.failed_shard_index,
-        failed: c_acc.failed,
-    };
-    let ok = record_lan_udp_shard_result(
-        &mut r_acc,
-        shard_index,
-        data_shards,
-        bytes,
-        IoResult {
-            status: io_status_from_u8(result.status),
-            bytes: result.bytes,
-        },
-    );
-    c_acc.sent_bytes = r_acc.sent_bytes;
-    c_acc.sent_data_bytes = r_acc.sent_data_bytes;
-    c_acc.sent_fec_bytes = r_acc.sent_fec_bytes;
-    c_acc.sent_datagrams = r_acc.sent_datagrams;
-    c_acc.partial_bytes = r_acc.partial_bytes;
-    c_acc.failed_shard_index = r_acc.failed_shard_index;
-    c_acc.failed = r_acc.failed;
-    if !ok {
-        if let Some(p) = lan_udp_datagram_is_parity(bytes) {
-            c_acc.has_failed_is_parity = true;
-            c_acc.failed_is_parity = p;
+dm_handle_mut! {
+    dm_lan_udp_record_shard_result(
+        acc: DmLanUdpFrameSendAccounting,
+        shard_index: usize,
+        data_shards: usize,
+        datagram: DmSlice,
+        result: DmIoResult,
+    ) -> bool = false => |acc| {
+        let Ok(bytes) = (unsafe { datagram.as_bytes() }) else {
+            return false;
+        };
+        let mut r_acc = LanUdpFrameSendAccounting {
+            sent_bytes: acc.sent_bytes,
+            sent_data_bytes: acc.sent_data_bytes,
+            sent_fec_bytes: acc.sent_fec_bytes,
+            sent_datagrams: acc.sent_datagrams,
+            partial_bytes: acc.partial_bytes,
+            failed_shard_index: acc.failed_shard_index,
+            failed: acc.failed,
+        };
+        let ok = record_lan_udp_shard_result(
+            &mut r_acc,
+            shard_index,
+            data_shards,
+            bytes,
+            IoResult {
+                status: io_status_from_u8(result.status),
+                bytes: result.bytes,
+            },
+        );
+        acc.sent_bytes = r_acc.sent_bytes;
+        acc.sent_data_bytes = r_acc.sent_data_bytes;
+        acc.sent_fec_bytes = r_acc.sent_fec_bytes;
+        acc.sent_datagrams = r_acc.sent_datagrams;
+        acc.partial_bytes = r_acc.partial_bytes;
+        acc.failed_shard_index = r_acc.failed_shard_index;
+        acc.failed = r_acc.failed;
+        if !ok {
+            if let Some(p) = lan_udp_datagram_is_parity(bytes) {
+                acc.has_failed_is_parity = true;
+                acc.failed_is_parity = p;
+            }
         }
+        ok
     }
-    ok
 }
 
 #[no_mangle]
@@ -2237,28 +2077,21 @@ pub unsafe extern "C" fn dm_lan_udp_sender_new(
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_udp_sender_free(sender: *mut DmLanUdpVideoSender) {
-    if !sender.is_null() {
-        let _ = unsafe { Box::from_raw(sender) };
-    }
+dm_free_fn! {
+    dm_lan_udp_sender_free(DmLanUdpVideoSender),
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_udp_sender_start(
-    sender: *mut DmLanUdpVideoSender,
-    preferred_udp_port: u16,
-    allow_loopback: bool,
-    bind_ip: DmSlice,
-) -> bool {
-    if sender.is_null() {
-        return false;
-    }
-    let Ok(ip) = (unsafe { bind_ip.as_str() }) else {
-        return false;
-    };
-    unsafe {
-        (*sender)
+dm_handle_mut! {
+    dm_lan_udp_sender_start(
+        sender: DmLanUdpVideoSender,
+        preferred_udp_port: u16,
+        allow_loopback: bool,
+        bind_ip: DmSlice,
+    ) -> bool = false => |sender| {
+        let Ok(ip) = (unsafe { bind_ip.as_str() }) else {
+            return false;
+        };
+        sender
             .inner
             .start(preferred_udp_port, allow_loopback, ip)
             .is_ok()
@@ -2272,20 +2105,14 @@ pub unsafe extern "C" fn dm_lan_udp_sender_stop(sender: *mut DmLanUdpVideoSender
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_udp_sender_is_open(sender: *const DmLanUdpVideoSender) -> bool {
-    if sender.is_null() {
-        return false;
+dm_handle_const! {
+    dm_lan_udp_sender_is_open(sender: DmLanUdpVideoSender) -> bool = false => |sender| {
+        sender.inner.is_open()
     }
-    unsafe { (*sender).inner.is_open() }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_udp_sender_local_port(sender: *const DmLanUdpVideoSender) -> u16 {
-    if sender.is_null() {
-        return 0;
+    dm_lan_udp_sender_local_port(sender: DmLanUdpVideoSender) -> u16 = 0 => |sender| {
+        sender.inner.local_port()
     }
-    unsafe { (*sender).inner.local_port() }
 }
 
 #[no_mangle]
@@ -2326,15 +2153,11 @@ pub unsafe extern "C" fn dm_lan_udp_sender_handle_video_config(
     true
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_udp_sender_pump_bind_packets(
-    sender: *mut DmLanUdpVideoSender,
-    now_ns: u64,
-) -> bool {
-    if sender.is_null() {
-        return false;
-    }
-    unsafe { (*sender).inner.pump_bind_packets(now_ns) }
+dm_handle_mut! {
+    dm_lan_udp_sender_pump_bind_packets(
+        sender: DmLanUdpVideoSender,
+        now_ns: u64,
+    ) -> bool = false => |sender| { sender.inner.pump_bind_packets(now_ns) }
 }
 
 #[no_mangle]
@@ -2395,37 +2218,29 @@ pub unsafe extern "C" fn dm_lan_udp_sender_try_send_session_frame(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_udp_sender_send_video_frame(
-    sender: *mut DmLanUdpVideoSender,
-    annex_b_frame: DmSlice,
-    timestamp_us: u64,
-    is_keyframe: bool,
-    is_recovery_idr: bool,
-    now_ns: u64,
-) -> u8 {
-    if sender.is_null() {
-        return LanVideoSendOutcome::Error as u8;
-    }
-    let Ok(bytes) = (unsafe { annex_b_frame.as_bytes() }) else {
-        return LanVideoSendOutcome::Error as u8;
-    };
-    unsafe {
-        (*sender)
+dm_handle_mut! {
+    dm_lan_udp_sender_send_video_frame(
+        sender: DmLanUdpVideoSender,
+        annex_b_frame: DmSlice,
+        timestamp_us: u64,
+        is_keyframe: bool,
+        is_recovery_idr: bool,
+        now_ns: u64,
+    ) -> u8 = LanVideoSendOutcome::Error as u8 => |sender| {
+        let Ok(bytes) = (unsafe { annex_b_frame.as_bytes() }) else {
+            return LanVideoSendOutcome::Error as u8;
+        };
+        sender
             .inner
             .send_video_frame(bytes, timestamp_us, is_keyframe, is_recovery_idr, now_ns)
             as u8
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_udp_sender_udp_audio_active(
-    sender: *const DmLanUdpVideoSender,
-) -> bool {
-    if sender.is_null() {
-        return false;
+dm_handle_const! {
+    dm_lan_udp_sender_udp_audio_active(sender: DmLanUdpVideoSender) -> bool = false => |sender| {
+        sender.inner.udp_audio_active()
     }
-    unsafe { (*sender).inner.udp_audio_active() }
 }
 
 #[no_mangle]
@@ -2444,24 +2259,14 @@ pub unsafe extern "C" fn dm_lan_udp_sender_send_audio_frame(
     unsafe { (*sender).inner.send_audio_frame(&af, timestamp_us, now_ns) }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_udp_sender_is_udp_bound(
-    sender: *const DmLanUdpVideoSender,
-) -> bool {
-    if sender.is_null() {
-        return false;
+dm_handle_const! {
+    dm_lan_udp_sender_is_udp_bound(sender: DmLanUdpVideoSender) -> bool = false => |sender| {
+        sender.inner.is_udp_bound()
     }
-    unsafe { (*sender).inner.is_udp_bound() }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_udp_sender_is_fallback_tcp(
-    sender: *const DmLanUdpVideoSender,
-) -> bool {
-    if sender.is_null() {
-        return false;
+    dm_lan_udp_sender_is_fallback_tcp(sender: DmLanUdpVideoSender) -> bool = false => |sender| {
+        sender.inner.is_fallback_tcp()
     }
-    unsafe { (*sender).inner.is_fallback_tcp() }
 }
 
 #[no_mangle]
@@ -2596,11 +2401,8 @@ pub unsafe extern "C" fn dm_lan_host_server_new(
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_host_server_free(server: *mut DmLanHostServer) {
-    if !server.is_null() {
-        let _ = unsafe { Box::from_raw(server) };
-    }
+dm_free_fn! {
+    dm_lan_host_server_free(DmLanHostServer),
 }
 
 #[no_mangle]
@@ -2672,30 +2474,18 @@ pub unsafe extern "C" fn dm_lan_host_server_pump(server: *mut DmLanHostServer) {
     srv.pump(&mut id_guard.store, &mut pm_guard, now_ns);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_host_server_is_running(server: *const DmLanHostServer) -> bool {
-    if server.is_null() {
-        return false;
+dm_handle_const! {
+    dm_lan_host_server_is_running(server: DmLanHostServer) -> bool = false => |server| {
+        server.inner.lock().unwrap().is_running()
     }
-    unsafe { (*server).inner.lock().unwrap().is_running() }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_host_server_local_tcp_port(server: *const DmLanHostServer) -> u16 {
-    if server.is_null() {
-        return 0;
+    dm_lan_host_server_local_tcp_port(server: DmLanHostServer) -> u16 = 0 => |server| {
+        server.inner.lock().unwrap().local_tcp_port()
     }
-    unsafe { (*server).inner.lock().unwrap().local_tcp_port() }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_host_server_pending_handshake_count(
-    server: *const DmLanHostServer,
-) -> usize {
-    if server.is_null() {
-        return 0;
+    dm_lan_host_server_pending_handshake_count(server: DmLanHostServer) -> usize = 0 => |server| {
+        server.inner.lock().unwrap().pending_handshake_count()
     }
-    unsafe { (*server).inner.lock().unwrap().pending_handshake_count() }
 }
 
 #[no_mangle]
@@ -2832,27 +2622,21 @@ pub unsafe extern "C" fn dm_lan_host_service_new(
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_host_service_free(svc: *mut DmLanHostService) {
-    if !svc.is_null() {
-        let _ = unsafe { Box::from_raw(svc) };
-    }
+dm_free_fn! {
+    dm_lan_host_service_free(DmLanHostService),
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_host_service_start(svc: *mut DmLanHostService) -> bool {
-    if svc.is_null() {
-        return false;
-    }
-    let obj = unsafe { &*svc };
-    match obj.inner.lock().unwrap().start() {
-        Ok(()) => {
-            obj.last_error.lock().unwrap().clear();
-            true
-        }
-        Err(e) => {
-            *obj.last_error.lock().unwrap() = e;
-            false
+dm_handle_mut! {
+    dm_lan_host_service_start(svc: DmLanHostService) -> bool = false => |svc| {
+        match svc.inner.lock().unwrap().start() {
+            Ok(()) => {
+                svc.last_error.lock().unwrap().clear();
+                true
+            }
+            Err(e) => {
+                *svc.last_error.lock().unwrap() = e;
+                false
+            }
         }
     }
 }
@@ -2871,49 +2655,32 @@ pub unsafe extern "C" fn dm_lan_host_service_pump(svc: *mut DmLanHostService) {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_host_service_is_running(svc: *const DmLanHostService) -> bool {
-    if svc.is_null() {
-        return false;
+dm_handle_const! {
+    dm_lan_host_service_is_running(svc: DmLanHostService) -> bool = false => |svc| {
+        svc.inner.lock().unwrap().is_running()
     }
-    unsafe { (*svc).inner.lock().unwrap().is_running() }
+
+    dm_lan_host_service_tcp_port(svc: DmLanHostService) -> u16 = 0 => |svc| {
+        svc.inner.lock().unwrap().tcp_port()
+    }
+
+    dm_lan_host_service_udp_port(svc: DmLanHostService) -> u16 = 0 => |svc| {
+        svc.inner.lock().unwrap().udp_port()
+    }
+
+    dm_lan_host_service_discovery_port(svc: DmLanHostService) -> u16 = 0 => |svc| {
+        svc.inner.lock().unwrap().discovery_port()
+    }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_host_service_tcp_port(svc: *const DmLanHostService) -> u16 {
-    if svc.is_null() {
-        return 0;
-    }
-    unsafe { (*svc).inner.lock().unwrap().tcp_port() }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_host_service_udp_port(svc: *const DmLanHostService) -> u16 {
-    if svc.is_null() {
-        return 0;
-    }
-    unsafe { (*svc).inner.lock().unwrap().udp_port() }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_host_service_discovery_port(svc: *const DmLanHostService) -> u16 {
-    if svc.is_null() {
-        return 0;
-    }
-    unsafe { (*svc).inner.lock().unwrap().discovery_port() }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_host_service_refresh_pairing(svc: *mut DmLanHostService) -> bool {
-    if svc.is_null() {
-        return false;
-    }
-    let obj = unsafe { &*svc };
-    match obj.inner.lock().unwrap().refresh_pairing() {
-        Ok(()) => true,
-        Err(e) => {
-            *obj.last_error.lock().unwrap() = e;
-            false
+dm_handle_mut! {
+    dm_lan_host_service_refresh_pairing(svc: DmLanHostService) -> bool = false => |svc| {
+        match svc.inner.lock().unwrap().refresh_pairing() {
+            Ok(()) => true,
+            Err(e) => {
+                *svc.last_error.lock().unwrap() = e;
+                false
+            }
         }
     }
 }
@@ -2957,35 +2724,24 @@ pub unsafe extern "C" fn dm_lan_host_service_set_usb_ips(
     unsafe { (*svc).inner.lock().unwrap().set_usb_ips(list) };
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_host_service_revoke_device(
-    svc: *mut DmLanHostService,
-    fingerprint: DmSlice,
-) -> bool {
-    if svc.is_null() {
-        return false;
-    }
-    let Ok(fp) = (unsafe { fingerprint.as_str() }) else {
-        return false;
-    };
-    unsafe {
-        (*svc)
-            .inner
+dm_handle_mut! {
+    dm_lan_host_service_revoke_device(
+        svc: DmLanHostService,
+        fingerprint: DmSlice,
+    ) -> bool = false => |svc| {
+        let Ok(fp) = (unsafe { fingerprint.as_str() }) else {
+            return false;
+        };
+        svc.inner
             .lock()
             .unwrap()
             .revoke_device(fp)
             .unwrap_or(false)
     }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_host_service_clear_trusted_devices(
-    svc: *mut DmLanHostService,
-) -> bool {
-    if svc.is_null() {
-        return false;
+    dm_lan_host_service_clear_trusted_devices(svc: DmLanHostService) -> bool = false => |svc| {
+        svc.inner.lock().unwrap().clear_trusted_devices().is_ok()
     }
-    unsafe { (*svc).inner.lock().unwrap().clear_trusted_devices().is_ok() }
 }
 
 #[no_mangle]

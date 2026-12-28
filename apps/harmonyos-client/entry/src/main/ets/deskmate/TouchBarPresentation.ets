@@ -41,55 +41,58 @@ export function formatMs(ms: number): string {
   return `${mm}:${ss}`;
 }
 
-export function slotAccentBg(accent: TouchBarAccentColor, highlighted: boolean): string {
-  if (highlighted) {
-    switch (accent) {
-      case 'cobalt': return '#663D82FF';
-      case 'amber': return '#66FFB020';
-      case 'emerald': return '#6636CF8E';
-      case 'violet': return '#668C6BFF';
-      case 'coral': return '#66FF5C77';
-      default: return '#5C3D82FF';
+class AccentSwatch {
+  readonly id: string;
+  readonly normalBg: string;
+  readonly activeBg: string;
+  readonly normalBorder: string;
+  readonly activeBorder: string;
+  readonly dot: string;
+
+  constructor(id: string, normalBg: string, activeBg: string, normalBorder: string, activeBorder: string, dot: string) {
+    this.id = id;
+    this.normalBg = normalBg;
+    this.activeBg = activeBg;
+    this.normalBorder = normalBorder;
+    this.activeBorder = activeBorder;
+    this.dot = dot;
+  }
+}
+
+const ACCENT_SWATCHES: Array<AccentSwatch> = [
+  new AccentSwatch('cobalt', '#263D82FF', '#663D82FF', '#5C3D82FF', '#CC74A8FF', '#5E9BFF'),
+  new AccentSwatch('amber', '#26FFB020', '#66FFB020', '#5CFFB020', '#CCFFD166', '#FFB833'),
+  new AccentSwatch('emerald', '#2636CF8E', '#6636CF8E', '#5C36CF8E', '#CC6BE5B3', '#36CF8E'),
+  new AccentSwatch('violet', '#268C6BFF', '#668C6BFF', '#5C8C6BFF', '#CCB19CFF', '#A285FF'),
+  new AccentSwatch('coral', '#26FF5C77', '#66FF5C77', '#5CFF5C77', '#CCFF8FA3', '#FF6B81')
+];
+
+function swatchFor(accent: TouchBarAccentColor): AccentSwatch | undefined {
+  for (let i = 0; i < ACCENT_SWATCHES.length; i++) {
+    if (ACCENT_SWATCHES[i].id === accent) {
+      return ACCENT_SWATCHES[i];
     }
   }
-  switch (accent) {
-    case 'cobalt': return '#263D82FF';
-    case 'amber': return '#26FFB020';
-    case 'emerald': return '#2636CF8E';
-    case 'violet': return '#268C6BFF';
-    case 'coral': return '#26FF5C77';
-    default: return '#17FFFFFF';
+  return undefined;
+}
+
+export function slotAccentBg(accent: TouchBarAccentColor, highlighted: boolean): string {
+  const swatch: AccentSwatch | undefined = swatchFor(accent);
+  if (swatch === undefined) {
+    return highlighted ? '#5C3D82FF' : '#17FFFFFF';
   }
+  return highlighted ? swatch.activeBg : swatch.normalBg;
 }
 
 export function slotAccentBorder(accent: TouchBarAccentColor, highlighted: boolean): string {
-  if (highlighted) {
-    switch (accent) {
-      case 'cobalt': return '#CC74A8FF';
-      case 'amber': return '#CCFFD166';
-      case 'emerald': return '#CC6BE5B3';
-      case 'violet': return '#CCB19CFF';
-      case 'coral': return '#CCFF8FA3';
-      default: return '#CC74A8FF';
-    }
+  const swatch: AccentSwatch | undefined = swatchFor(accent);
+  if (swatch === undefined) {
+    return highlighted ? '#CC74A8FF' : '#1EFFFFFF';
   }
-  switch (accent) {
-    case 'cobalt': return '#5C3D82FF';
-    case 'amber': return '#5CFFB020';
-    case 'emerald': return '#5C36CF8E';
-    case 'violet': return '#5C8C6BFF';
-    case 'coral': return '#5CFF5C77';
-    default: return '#1EFFFFFF';
-  }
+  return highlighted ? swatch.activeBorder : swatch.normalBorder;
 }
 
 export function slotAccentDot(accent: TouchBarAccentColor): string {
-  switch (accent) {
-    case 'cobalt': return '#5E9BFF';
-    case 'amber': return '#FFB833';
-    case 'emerald': return '#36CF8E';
-    case 'violet': return '#A285FF';
-    case 'coral': return '#FF6B81';
-    default: return '#D4DCEB';
-  }
+  const swatch: AccentSwatch | undefined = swatchFor(accent);
+  return swatch !== undefined ? swatch.dot : '#D4DCEB';
 }

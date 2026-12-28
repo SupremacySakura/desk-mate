@@ -770,55 +770,14 @@ final class KeyboardTrackpadView extends FrameLayout {
             refreshChrome();
         });
 
-        final LinearLayout ptrRow = new LinearLayout(ctx);
-        ptrRow.setOrientation(LinearLayout.HORIZONTAL);
-        ptrRow.setGravity(Gravity.CENTER_VERTICAL);
-        ptrSpeedLabel = new TextView(ctx);
-        ptrSpeedLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPhone ? 10.5f : 11.5f);
-        ptrSpeedLabel.setTypeface(Typeface.DEFAULT_BOLD);
-        ptrSpeedLabel.setTextColor(palette.ink);
-        ptrSpeedLabel.setFontFeatureSettings("tnum");
-        ptrRow.addView(ptrSpeedLabel, new LinearLayout.LayoutParams(dp(isPhone ? 66f : 74f), ViewGroup.LayoutParams.WRAP_CONTENT));
-        ptrSpeedSeek = new SeekBar(ctx);
-        ptrSpeedSeek.setMax(Math.round((UiModels.TRACKPAD_SPEED_MAX - UiModels.TRACKPAD_SPEED_MIN) / UiModels.TRACKPAD_SPEED_STEP));
-        ptrSpeedSeek.setProgressTintList(ColorStateList.valueOf(palette.accent));
-        ptrSpeedSeek.setThumbTintList(ColorStateList.valueOf(palette.accent));
-        ptrSpeedSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override
-            public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
-                if (fromUser) {
-                    callbacks.onChangeTrackpadSpeed(UiModels.TRACKPAD_SPEED_MIN + p * UiModels.TRACKPAD_SPEED_STEP);
-                }
-            }
-            @Override public void onStartTrackingTouch(SeekBar sb) {}
-            @Override public void onStopTrackingTouch(SeekBar sb) {}
-        });
-        ptrRow.addView(ptrSpeedSeek, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        final LinearLayout scrRow = new LinearLayout(ctx);
-        scrRow.setOrientation(LinearLayout.HORIZONTAL);
-        scrRow.setGravity(Gravity.CENTER_VERTICAL);
-        scrSpeedLabel = new TextView(ctx);
-        scrSpeedLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPhone ? 10.5f : 11.5f);
-        scrSpeedLabel.setTypeface(Typeface.DEFAULT_BOLD);
-        scrSpeedLabel.setTextColor(palette.ink);
-        scrSpeedLabel.setFontFeatureSettings("tnum");
-        scrRow.addView(scrSpeedLabel, new LinearLayout.LayoutParams(dp(isPhone ? 66f : 74f), ViewGroup.LayoutParams.WRAP_CONTENT));
-        scrSpeedSeek = new SeekBar(ctx);
-        scrSpeedSeek.setMax(Math.round((UiModels.TRACKPAD_SCROLL_SPEED_MAX - UiModels.TRACKPAD_SCROLL_SPEED_MIN) / UiModels.TRACKPAD_SCROLL_SPEED_STEP));
-        scrSpeedSeek.setProgressTintList(ColorStateList.valueOf(palette.accent));
-        scrSpeedSeek.setThumbTintList(ColorStateList.valueOf(palette.accent));
-        scrSpeedSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override
-            public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
-                if (fromUser) {
-                    callbacks.onChangeTrackpadScrollSpeed(UiModels.TRACKPAD_SCROLL_SPEED_MIN + p * UiModels.TRACKPAD_SCROLL_SPEED_STEP);
-                }
-            }
-            @Override public void onStartTrackingTouch(SeekBar sb) {}
-            @Override public void onStopTrackingTouch(SeekBar sb) {}
-        });
-        scrRow.addView(scrSpeedSeek, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final SpeedSlider ptrSlider = buildSpeedSlider(ctx, isPhone, true);
+        final LinearLayout ptrRow = ptrSlider.row;
+        ptrSpeedLabel = ptrSlider.label;
+        ptrSpeedSeek = ptrSlider.seek;
+        final SpeedSlider scrSlider = buildSpeedSlider(ctx, isPhone, false);
+        final LinearLayout scrRow = scrSlider.row;
+        scrSpeedLabel = scrSlider.label;
+        scrSpeedSeek = scrSlider.seek;
 
         if (isPhone) {
             final LinearLayout.LayoutParams tbEntryLp = new LinearLayout.LayoutParams(
@@ -1070,6 +1029,55 @@ final class KeyboardTrackpadView extends FrameLayout {
         }
         deck.setOnTouchListener((v, e) -> true);
         return deck;
+    }
+
+    private static final class SpeedSlider {
+        final LinearLayout row;
+        final TextView label;
+        final SeekBar seek;
+
+        SpeedSlider(LinearLayout row, TextView label, SeekBar seek) {
+            this.row = row;
+            this.label = label;
+            this.seek = seek;
+        }
+    }
+
+    private SpeedSlider buildSpeedSlider(Context ctx, boolean isPhone, boolean pointer) {
+        final float min = pointer ? UiModels.TRACKPAD_SPEED_MIN : UiModels.TRACKPAD_SCROLL_SPEED_MIN;
+        final float max = pointer ? UiModels.TRACKPAD_SPEED_MAX : UiModels.TRACKPAD_SCROLL_SPEED_MAX;
+        final float step = pointer ? UiModels.TRACKPAD_SPEED_STEP : UiModels.TRACKPAD_SCROLL_SPEED_STEP;
+        final LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        final TextView label = new TextView(ctx);
+        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPhone ? 10.5f : 11.5f);
+        label.setTypeface(Typeface.DEFAULT_BOLD);
+        label.setTextColor(palette.ink);
+        label.setFontFeatureSettings("tnum");
+        row.addView(label, new LinearLayout.LayoutParams(
+            dp(isPhone ? 66f : 74f), ViewGroup.LayoutParams.WRAP_CONTENT));
+        final SeekBar seek = new SeekBar(ctx);
+        seek.setMax(Math.round((max - min) / step));
+        seek.setProgressTintList(ColorStateList.valueOf(palette.accent));
+        seek.setThumbTintList(ColorStateList.valueOf(palette.accent));
+        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
+                if (fromUser) {
+                    final float value = min + p * step;
+                    if (pointer) {
+                        callbacks.onChangeTrackpadSpeed(value);
+                    } else {
+                        callbacks.onChangeTrackpadScrollSpeed(value);
+                    }
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        row.addView(seek, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return new SpeedSlider(row, label, seek);
     }
 
     private void refreshChrome() {

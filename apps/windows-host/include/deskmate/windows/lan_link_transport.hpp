@@ -84,6 +84,7 @@ class LanLinkTransport final : public LinkTransport,
   }
 
  private:
+  void apply_write_result_status(deskmate::protocol::IoStatus status);
   std::unique_ptr<deskmate::platform::TcpByteIo> tcp_io_;
   std::unique_ptr<deskmate::lan::EncryptedByteIo> encrypted_io_;
   std::unique_ptr<deskmate::platform::LanUdpVideoSender> udp_video_;

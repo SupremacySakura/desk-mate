@@ -195,14 +195,7 @@ void InputInjector::commit_game_single_press(double now) {
   game_press_y_ = pending_single_.start_y;
 }
 
-void InputInjector::release_residual_single_finger_press() {
-  if (contacts_.size() > 1 || two_finger_active_ || two_finger_did_scroll_ ||
-      multi_swipe_active_ || canvas_touch_active_ ||
-      max_fingers_in_gesture_ > 1) {
-    return;
-  }
-  flush_pending_game_release();
-  flush_pending_game_right_release();
+void InputInjector::release_sink_button_and_touch_locked() {
   if (sink_ != nullptr) {
     if (single_dragging_ || trackpad_latch_dragging_ || primary_down_) {
       const int x =
@@ -215,6 +208,41 @@ void InputInjector::release_residual_single_finger_press() {
       sink_->reset_native_touch();
     }
   }
+}
+
+void InputInjector::release_latched_left_drag() {
+  if (trackpad_latch_dragging_ || single_dragging_) {
+    int cx = 0;
+    int cy = 0;
+    current_trackpad_cursor(cx, cy);
+    sink_->post_mouse(MouseActionKind::LeftUp, cx, cy);
+    trackpad_latch_dragging_ = false;
+    single_dragging_ = false;
+    primary_down_ = false;
+  }
+}
+
+void InputInjector::release_single_drag_if_active() {
+  if (single_dragging_) {
+    const int x =
+        has_last_cursor_ ? last_cursor_x_ : target_.left + target_.width / 2;
+    const int y =
+        has_last_cursor_ ? last_cursor_y_ : target_.top + target_.height / 2;
+    sink_->post_mouse(MouseActionKind::LeftUp, x, y);
+    single_dragging_ = false;
+    primary_down_ = false;
+  }
+}
+
+void InputInjector::release_residual_single_finger_press() {
+  if (contacts_.size() > 1 || two_finger_active_ || two_finger_did_scroll_ ||
+      multi_swipe_active_ || canvas_touch_active_ ||
+      max_fingers_in_gesture_ > 1) {
+    return;
+  }
+  flush_pending_game_release();
+  flush_pending_game_right_release();
+  release_sink_button_and_touch_locked();
   if (trackpad_ != nullptr && trackpad_->left_button_held()) {
     trackpad_->reset_touch_only();
   }
@@ -253,18 +281,7 @@ void InputInjector::reset_touch_state_only(bool release_keys) {
       trackpad_->reset_touch_only();
     }
   }
-  if (sink_ != nullptr) {
-    if (single_dragging_ || trackpad_latch_dragging_ || primary_down_) {
-      const int x =
-          has_last_cursor_ ? last_cursor_x_ : target_.left + target_.width / 2;
-      const int y =
-          has_last_cursor_ ? last_cursor_y_ : target_.top + target_.height / 2;
-      sink_->post_mouse(MouseActionKind::LeftUp, x, y);
-    }
-    if (native_touch_active_) {
-      sink_->reset_native_touch();
-    }
-  }
+  release_sink_button_and_touch_locked();
   contacts_.clear();
   frame_touched_ids_.clear();
   frame_saw_up_or_cancel_ = false;
@@ -1053,15 +1070,7 @@ bool InputInjector::evaluate_relative_trackpad(double now) {
   }
 
   if (count >= 3) {
-    if (trackpad_latch_dragging_ || single_dragging_) {
-      int cx = 0;
-      int cy = 0;
-      current_trackpad_cursor(cx, cy);
-      sink_->post_mouse(MouseActionKind::LeftUp, cx, cy);
-      trackpad_latch_dragging_ = false;
-      single_dragging_ = false;
-      primary_down_ = false;
-    }
+    release_latched_left_drag();
     has_pending_single_ = false;
     two_finger_active_ = false;
     two_finger_locked_pinch_ = false;
@@ -1079,15 +1088,7 @@ bool InputInjector::evaluate_relative_trackpad(double now) {
       return true;
     }
     has_pending_single_ = false;
-    if (trackpad_latch_dragging_ || single_dragging_) {
-      int cx = 0;
-      int cy = 0;
-      current_trackpad_cursor(cx, cy);
-      sink_->post_mouse(MouseActionKind::LeftUp, cx, cy);
-      trackpad_latch_dragging_ = false;
-      single_dragging_ = false;
-      primary_down_ = false;
-    }
+    release_latched_left_drag();
     return handle_two_finger_frame(true, now);
   }
 
@@ -1212,15 +1213,7 @@ bool InputInjector::evaluate_compatible_gestures(double now) {
   }
 
   if (count >= 3) {
-    if (single_dragging_) {
-      const int x =
-          has_last_cursor_ ? last_cursor_x_ : target_.left + target_.width / 2;
-      const int y =
-          has_last_cursor_ ? last_cursor_y_ : target_.top + target_.height / 2;
-      sink_->post_mouse(MouseActionKind::LeftUp, x, y);
-      single_dragging_ = false;
-      primary_down_ = false;
-    }
+    release_single_drag_if_active();
     has_pending_single_ = false;
     two_finger_active_ = false;
     two_finger_locked_pinch_ = false;
@@ -1237,15 +1230,7 @@ bool InputInjector::evaluate_compatible_gestures(double now) {
       gesture_cooldown_until_zero_ = true;
       return true;
     }
-    if (single_dragging_) {
-      const int x =
-          has_last_cursor_ ? last_cursor_x_ : target_.left + target_.width / 2;
-      const int y =
-          has_last_cursor_ ? last_cursor_y_ : target_.top + target_.height / 2;
-      sink_->post_mouse(MouseActionKind::LeftUp, x, y);
-      single_dragging_ = false;
-      primary_down_ = false;
-    }
+    release_single_drag_if_active();
     has_pending_single_ = false;
     return handle_two_finger_frame(false, now);
   }
@@ -1497,15 +1482,7 @@ bool InputInjector::evaluate_single_touch_only(double now) {
   const int count = static_cast<int>(contacts_.size());
   if (count == 0) {
     end_multi_finger_drag_if_active();
-    if (single_dragging_) {
-      const int x =
-          has_last_cursor_ ? last_cursor_x_ : target_.left + target_.width / 2;
-      const int y =
-          has_last_cursor_ ? last_cursor_y_ : target_.top + target_.height / 2;
-      sink_->post_mouse(MouseActionKind::LeftUp, x, y);
-      single_dragging_ = false;
-      primary_down_ = false;
-    }
+    release_single_drag_if_active();
     reset_gesture_tracking_only();
     return true;
   }
@@ -1513,15 +1490,7 @@ bool InputInjector::evaluate_single_touch_only(double now) {
     return true;
   }
   if (count >= 3) {
-    if (single_dragging_) {
-      const int x =
-          has_last_cursor_ ? last_cursor_x_ : target_.left + target_.width / 2;
-      const int y =
-          has_last_cursor_ ? last_cursor_y_ : target_.top + target_.height / 2;
-      sink_->post_mouse(MouseActionKind::LeftUp, x, y);
-      single_dragging_ = false;
-      primary_down_ = false;
-    }
+    release_single_drag_if_active();
     return handle_multi_finger_swipe(count, now);
   }
   if (multi_swipe_active_) {
@@ -1536,15 +1505,7 @@ bool InputInjector::evaluate_single_touch_only(double now) {
   }
   auto it = contacts_.find(primary_id_);
   if (it == contacts_.end()) {
-    if (single_dragging_) {
-      const int x =
-          has_last_cursor_ ? last_cursor_x_ : target_.left + target_.width / 2;
-      const int y =
-          has_last_cursor_ ? last_cursor_y_ : target_.top + target_.height / 2;
-      sink_->post_mouse(MouseActionKind::LeftUp, x, y);
-      single_dragging_ = false;
-      primary_down_ = false;
-    }
+    release_single_drag_if_active();
     gesture_cooldown_until_zero_ = true;
     return true;
   }

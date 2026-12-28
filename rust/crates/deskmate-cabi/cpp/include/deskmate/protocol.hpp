@@ -316,6 +316,18 @@ struct InputShareControlMessage {
 };
 
 namespace detail {
+[[nodiscard]] inline DmSetWorkModeMessage to_c_swm(const SetWorkModeMessage& m) noexcept {
+  return DmSetWorkModeMessage{static_cast<std::uint8_t>(m.mode), m.flags};
+}
+[[nodiscard]] inline SetWorkModeMessage from_c_swm(const DmSetWorkModeMessage& m) noexcept {
+  return SetWorkModeMessage{static_cast<WorkMode>(m.mode), m.flags};
+}
+[[nodiscard]] inline DmTabletTargetInfoMessage to_c_tti(const TabletTargetInfoMessage& m) noexcept {
+  return DmTabletTargetInfoMessage{m.flags, m.target_width_px, m.target_height_px};
+}
+[[nodiscard]] inline TabletTargetInfoMessage from_c_tti(const DmTabletTargetInfoMessage& m) noexcept {
+  return TabletTargetInfoMessage{m.flags, m.target_width_px, m.target_height_px};
+}
 [[nodiscard]] inline DmHostCapabilities to_c_host_caps(const HostCapabilities& c) noexcept {
   return DmHostCapabilities{static_cast<std::uint8_t>(c.host_os),
                             static_cast<std::uint8_t>(c.trackpad_backend),
@@ -393,207 +405,128 @@ namespace detail {
 }  // namespace detail
 
 [[nodiscard]] inline Result<std::vector<std::uint8_t>> encode_set_work_mode(
-    const SetWorkModeMessage& message) {
-  const DmSetWorkModeMessage c{static_cast<std::uint8_t>(message.mode),
-                               message.flags};
-  cabi_detail::OwnedBytesGuard out;
-  const DmProtoError err = dm_proto_encode_set_work_mode(&c, &out.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
-  }
-  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+    const SetWorkModeMessage& message)  {
+  const DmSetWorkModeMessage c = detail::to_c_swm(message);
+  return detail::encode_bytes(dm_proto_encode_set_work_mode, &c);
 }
 
 [[nodiscard]] inline Result<SetWorkModeMessage> decode_set_work_mode(
-    std::span<const std::uint8_t> body) {
-  DmSetWorkModeMessage c{};
-  const DmProtoError err =
-      dm_proto_decode_set_work_mode(cabi_detail::to_slice(body), &c);
-  if (err.code != 0) {
-    return Result<SetWorkModeMessage>::failure(detail::from_c_error(err));
-  }
-  return Result<SetWorkModeMessage>::success(
-      SetWorkModeMessage{static_cast<WorkMode>(c.mode), c.flags});
+    std::span<const std::uint8_t> body)  {
+  return detail::decode_value<SetWorkModeMessage, DmSetWorkModeMessage>(
+      body, dm_proto_decode_set_work_mode,
+      detail::from_c_swm);
 }
 
 [[nodiscard]] inline Result<std::vector<std::uint8_t>> encode_stream_quality(
-    const StreamQualityMessage& message) {
+    const StreamQualityMessage& message)  {
   const DmStreamQualityMessage c = detail::to_c_sq(message);
-  cabi_detail::OwnedBytesGuard out;
-  const DmProtoError err = dm_proto_encode_stream_quality(&c, &out.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
-  }
-  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+  return detail::encode_bytes(dm_proto_encode_stream_quality, &c);
 }
 
 [[nodiscard]] inline Result<StreamQualityMessage> decode_stream_quality(
-    std::span<const std::uint8_t> body) {
-  DmStreamQualityMessage c{};
-  const DmProtoError err =
-      dm_proto_decode_stream_quality(cabi_detail::to_slice(body), &c);
-  if (err.code != 0) {
-    return Result<StreamQualityMessage>::failure(detail::from_c_error(err));
-  }
-  return Result<StreamQualityMessage>::success(detail::from_c_sq(c));
+    std::span<const std::uint8_t> body)  {
+  return detail::decode_value<StreamQualityMessage, DmStreamQualityMessage>(
+      body, dm_proto_decode_stream_quality,
+      detail::from_c_sq);
 }
 
 [[nodiscard]] inline std::string_view stream_quality_preset_name(
-    StreamQualityPreset preset) noexcept {
-  return cabi_detail::to_string_view(
-      dm_proto_stream_quality_preset_name(static_cast<std::uint8_t>(preset)));
+    StreamQualityPreset preset) noexcept  {
+  return detail::enum_name(preset, dm_proto_stream_quality_preset_name);
 }
 
 [[nodiscard]] inline Result<std::vector<std::uint8_t>> encode_tablet_target_info(
-    const TabletTargetInfoMessage& message) {
-  const DmTabletTargetInfoMessage c{message.flags, message.target_width_px,
-                                    message.target_height_px};
-  cabi_detail::OwnedBytesGuard out;
-  const DmProtoError err = dm_proto_encode_tablet_target_info(&c, &out.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
-  }
-  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+    const TabletTargetInfoMessage& message)  {
+  const DmTabletTargetInfoMessage c = detail::to_c_tti(message);
+  return detail::encode_bytes(dm_proto_encode_tablet_target_info, &c);
 }
 
 [[nodiscard]] inline Result<TabletTargetInfoMessage> decode_tablet_target_info(
-    std::span<const std::uint8_t> body) {
-  DmTabletTargetInfoMessage c{};
-  const DmProtoError err =
-      dm_proto_decode_tablet_target_info(cabi_detail::to_slice(body), &c);
-  if (err.code != 0) {
-    return Result<TabletTargetInfoMessage>::failure(detail::from_c_error(err));
-  }
-  return Result<TabletTargetInfoMessage>::success(
-      TabletTargetInfoMessage{c.flags, c.target_width_px, c.target_height_px});
+    std::span<const std::uint8_t> body)  {
+  return detail::decode_value<TabletTargetInfoMessage, DmTabletTargetInfoMessage>(
+      body, dm_proto_decode_tablet_target_info,
+      detail::from_c_tti);
 }
 
 [[nodiscard]] inline Result<std::vector<std::uint8_t>> encode_color_profile(
-    const ColorProfileMessage& message) {
+    const ColorProfileMessage& message)  {
   const DmColorProfileMessage c = detail::to_c_cp(message);
-  cabi_detail::OwnedBytesGuard out;
-  const DmProtoError err = dm_proto_encode_color_profile(&c, &out.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
-  }
-  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+  return detail::encode_bytes(dm_proto_encode_color_profile, &c);
 }
 
 [[nodiscard]] inline Result<ColorProfileMessage> decode_color_profile(
-    std::span<const std::uint8_t> body) {
-  DmColorProfileMessage c{};
-  const DmProtoError err =
-      dm_proto_decode_color_profile(cabi_detail::to_slice(body), &c);
-  if (err.code != 0) {
-    return Result<ColorProfileMessage>::failure(detail::from_c_error(err));
-  }
-  return Result<ColorProfileMessage>::success(detail::from_c_cp(c));
+    std::span<const std::uint8_t> body)  {
+  return detail::decode_value<ColorProfileMessage, DmColorProfileMessage>(
+      body, dm_proto_decode_color_profile,
+      detail::from_c_cp);
 }
 
 [[nodiscard]] inline std::string_view color_profile_mode_name(
-    ColorProfileMode mode) noexcept {
-  return cabi_detail::to_string_view(
-      dm_proto_color_profile_mode_name(static_cast<std::uint8_t>(mode)));
+    ColorProfileMode mode) noexcept  {
+  return detail::enum_name(mode, dm_proto_color_profile_mode_name);
 }
 
 [[nodiscard]] inline std::string_view dynamic_range_mode_name(
-    DynamicRangeMode mode) noexcept {
-  return cabi_detail::to_string_view(
-      dm_proto_dynamic_range_mode_name(static_cast<std::uint8_t>(mode)));
+    DynamicRangeMode mode) noexcept  {
+  return detail::enum_name(mode, dm_proto_dynamic_range_mode_name);
 }
 
 [[nodiscard]] inline Result<std::vector<std::uint8_t>> encode_mic_control(
-    const MicControlMessage& message) {
+    const MicControlMessage& message)  {
   const DmMicControlMessage c = detail::to_c_mic(message);
-  cabi_detail::OwnedBytesGuard out;
-  const DmProtoError err = dm_proto_encode_mic_control(&c, &out.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
-  }
-  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+  return detail::encode_bytes(dm_proto_encode_mic_control, &c);
 }
 
 [[nodiscard]] inline Result<MicControlMessage> decode_mic_control(
-    std::span<const std::uint8_t> body) {
-  DmMicControlMessage c{};
-  const DmProtoError err =
-      dm_proto_decode_mic_control(cabi_detail::to_slice(body), &c);
-  if (err.code != 0) {
-    return Result<MicControlMessage>::failure(detail::from_c_error(err));
-  }
-  return Result<MicControlMessage>::success(detail::from_c_mic(c));
+    std::span<const std::uint8_t> body)  {
+  return detail::decode_value<MicControlMessage, DmMicControlMessage>(
+      body, dm_proto_decode_mic_control,
+      detail::from_c_mic);
 }
 
 [[nodiscard]] inline std::string_view mic_control_command_name(
-    MicControlCommand command) noexcept {
-  return cabi_detail::to_string_view(
-      dm_proto_mic_control_command_name(static_cast<std::uint8_t>(command)));
+    MicControlCommand command) noexcept  {
+  return detail::enum_name(command, dm_proto_mic_control_command_name);
 }
 
 [[nodiscard]] inline Result<std::vector<std::uint8_t>> encode_lan_video_config(
-    const LanVideoConfigMessage& message) {
+    const LanVideoConfigMessage& message)  {
   const DmLanVideoConfigMessage c = detail::to_c_lvc(message);
-  cabi_detail::OwnedBytesGuard out;
-  const DmProtoError err = dm_proto_encode_lan_video_config(&c, &out.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
-  }
-  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+  return detail::encode_bytes(dm_proto_encode_lan_video_config, &c);
 }
 
 [[nodiscard]] inline Result<LanVideoConfigMessage> decode_lan_video_config(
-    std::span<const std::uint8_t> body) {
-  DmLanVideoConfigMessage c{};
-  const DmProtoError err =
-      dm_proto_decode_lan_video_config(cabi_detail::to_slice(body), &c);
-  if (err.code != 0) {
-    return Result<LanVideoConfigMessage>::failure(detail::from_c_error(err));
-  }
-  return Result<LanVideoConfigMessage>::success(detail::from_c_lvc(c));
+    std::span<const std::uint8_t> body)  {
+  return detail::decode_value<LanVideoConfigMessage, DmLanVideoConfigMessage>(
+      body, dm_proto_decode_lan_video_config,
+      detail::from_c_lvc);
 }
 
 [[nodiscard]] inline std::string_view lan_fec_mode_name(
-    LanFecMode mode) noexcept {
-  return cabi_detail::to_string_view(
-      dm_proto_lan_fec_mode_name(static_cast<std::uint8_t>(mode)));
+    LanFecMode mode) noexcept  {
+  return detail::enum_name(mode, dm_proto_lan_fec_mode_name);
 }
 
 [[nodiscard]] inline Result<std::vector<std::uint8_t>>
-encode_lan_transport_feedback(const LanTransportFeedbackMessage& message) {
+encode_lan_transport_feedback(const LanTransportFeedbackMessage& message)  {
   const DmLanTransportFeedbackMessage c = detail::to_c_ltf(message);
-  cabi_detail::OwnedBytesGuard out;
-  const DmProtoError err = dm_proto_encode_lan_transport_feedback(&c, &out.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
-  }
-  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+  return detail::encode_bytes(dm_proto_encode_lan_transport_feedback, &c);
 }
 
 [[nodiscard]] inline Result<LanTransportFeedbackMessage>
-decode_lan_transport_feedback(std::span<const std::uint8_t> body) {
-  DmLanTransportFeedbackMessage c{};
-  const DmProtoError err =
-      dm_proto_decode_lan_transport_feedback(cabi_detail::to_slice(body), &c);
-  if (err.code != 0) {
-    return Result<LanTransportFeedbackMessage>::failure(
-        detail::from_c_error(err));
-  }
-  return Result<LanTransportFeedbackMessage>::success(detail::from_c_ltf(c));
+decode_lan_transport_feedback(std::span<const std::uint8_t> body)  {
+  return detail::decode_value<LanTransportFeedbackMessage, DmLanTransportFeedbackMessage>(
+      body, dm_proto_decode_lan_transport_feedback,
+      detail::from_c_ltf);
 }
 
 [[nodiscard]] inline Result<std::vector<std::uint8_t>> encode_text_input(
-    const TextInputMessage& message) {
-  cabi_detail::OwnedBytesGuard out;
-  const DmProtoError err =
-      dm_proto_encode_text_input(cabi_detail::to_slice(message.text), &out.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
-  }
-  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+    const TextInputMessage& message)  {
+  return detail::encode_bytes(dm_proto_encode_text_input, cabi_detail::to_slice(message.text));
 }
 
 [[nodiscard]] inline Result<TextInputMessage> decode_text_input(
-    std::span<const std::uint8_t> body) {
+    std::span<const std::uint8_t> body)  {
   cabi_detail::OwnedBytesGuard text;
   const DmProtoError err =
       dm_proto_decode_text_input(cabi_detail::to_slice(body), &text.buf);
@@ -604,31 +537,21 @@ decode_lan_transport_feedback(std::span<const std::uint8_t> body) {
 }
 
 [[nodiscard]] inline Result<std::vector<std::uint8_t>> encode_session_readiness(
-    const SessionReadinessMessage& message) {
+    const SessionReadinessMessage& message)  {
   const DmSessionReadinessMessage c = detail::to_c_sr(message);
-  cabi_detail::OwnedBytesGuard out;
-  const DmProtoError err = dm_proto_encode_session_readiness(&c, &out.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
-  }
-  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+  return detail::encode_bytes(dm_proto_encode_session_readiness, &c);
 }
 
 [[nodiscard]] inline Result<SessionReadinessMessage> decode_session_readiness(
-    std::span<const std::uint8_t> body) {
-  DmSessionReadinessMessage c{};
-  const DmProtoError err =
-      dm_proto_decode_session_readiness(cabi_detail::to_slice(body), &c);
-  if (err.code != 0) {
-    return Result<SessionReadinessMessage>::failure(detail::from_c_error(err));
-  }
-  return Result<SessionReadinessMessage>::success(detail::from_c_sr(c));
+    std::span<const std::uint8_t> body)  {
+  return detail::decode_value<SessionReadinessMessage, DmSessionReadinessMessage>(
+      body, dm_proto_decode_session_readiness,
+      detail::from_c_sr);
 }
 
 [[nodiscard]] inline std::string_view readiness_stage_name(
-    ReadinessStage stage) noexcept {
-  return cabi_detail::to_string_view(
-      dm_proto_readiness_stage_name(static_cast<std::uint8_t>(stage)));
+    ReadinessStage stage) noexcept  {
+  return detail::enum_name(stage, dm_proto_readiness_stage_name);
 }
 
 [[nodiscard]] inline Result<std::vector<std::uint8_t>>
@@ -641,12 +564,7 @@ encode_input_share_control(const InputShareControlMessage& message) {
       message.lease_ttl_ms,
       message.reason_code,
       cabi_detail::to_slice(message.host_identity_hash)};
-  cabi_detail::OwnedBytesGuard out;
-  const DmProtoError err = dm_proto_encode_input_share_control(&c, &out.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
-  }
-  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+  return detail::encode_bytes(dm_proto_encode_input_share_control, &c);
 }
 
 [[nodiscard]] inline Result<InputShareControlMessage>
@@ -664,25 +582,21 @@ decode_input_share_control(std::span<const std::uint8_t> body) {
 }
 
 [[nodiscard]] inline std::string_view input_share_action_name(
-    InputShareAction action) noexcept {
-  return cabi_detail::to_string_view(
-      dm_proto_input_share_action_name(static_cast<std::uint8_t>(action)));
+    InputShareAction action) noexcept  {
+  return detail::enum_name(action, dm_proto_input_share_action_name);
 }
 
-[[nodiscard]] inline std::string_view work_mode_name(WorkMode mode) noexcept {
-  return cabi_detail::to_string_view(
-      dm_proto_work_mode_name(static_cast<std::uint8_t>(mode)));
+[[nodiscard]] inline std::string_view work_mode_name(WorkMode mode) noexcept  {
+  return detail::enum_name(mode, dm_proto_work_mode_name);
 }
 
-[[nodiscard]] inline std::string_view host_os_name(HostOs os) noexcept {
-  return cabi_detail::to_string_view(
-      dm_proto_host_os_name(static_cast<std::uint8_t>(os)));
+[[nodiscard]] inline std::string_view host_os_name(HostOs os) noexcept  {
+  return detail::enum_name(os, dm_proto_host_os_name);
 }
 
 [[nodiscard]] inline std::string_view trackpad_backend_name(
-    TrackpadBackend backend) noexcept {
-  return cabi_detail::to_string_view(
-      dm_proto_trackpad_backend_name(static_cast<std::uint8_t>(backend)));
+    TrackpadBackend backend) noexcept  {
+  return detail::enum_name(backend, dm_proto_trackpad_backend_name);
 }
 
 }  // namespace deskmate::protocol

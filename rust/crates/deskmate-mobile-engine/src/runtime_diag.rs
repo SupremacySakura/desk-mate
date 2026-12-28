@@ -96,33 +96,70 @@ fn push_json_f64_precise(out: &mut String, key: &str, value: f64, first: bool) {
     }
 }
 
+macro_rules! json_fields {
+    ($out:expr, $( $kind:ident : $key:expr => $value:expr ),+ $(,)?) => {
+        $( json_fields!(@one $out, $kind, $key, $value); )+
+    };
+    (@one $out:expr, u64, $key:expr, $value:expr) => { push_json_u64($out, $key, $value, false) };
+    (@one $out:expr, i64, $key:expr, $value:expr) => { push_json_i64($out, $key, $value, false) };
+    (@one $out:expr, bool, $key:expr, $value:expr) => { push_json_bool($out, $key, $value, false) };
+    (@one $out:expr, str, $key:expr, $value:expr) => { push_json_str($out, $key, $value, false) };
+    (@one $out:expr, f64_2, $key:expr, $value:expr) => {
+        push_json_f64_2($out, $key, $value, false)
+    };
+    (@one $out:expr, f64p, $key:expr, $value:expr) => {
+        push_json_f64_precise($out, $key, $value, false)
+    };
+}
+
+fn push_flat_stage_json(
+    out: &mut String,
+    prefix: &str,
+    snap: &deskmate_transport::performance_diagnostics::PerformanceStageSnapshot,
+) {
+    json_fields!(out,
+        u64: &format!("{prefix}Frames") => snap.frames,
+        u64: &format!("{prefix}WindowFrames") => snap.window_frames,
+        u64: &format!("{prefix}WindowElapsedNs") => snap.window_elapsed_ns,
+        f64_2: &format!("{prefix}WindowFps") => snap.window_fps,
+        u64: &format!("{prefix}Epoch") => snap.epoch,
+        u64: &format!("{prefix}RollbackCount") => snap.rollback_count,
+        bool: &format!("{prefix}RollbackDetected") => snap.rollback_detected,
+    );
+}
+
 fn write_stage_json(out: &mut String, stage: PerformanceStage, counter: &CounterWindowSnapshot) {
     let snap = make_performance_stage_snapshot(stage, counter);
     out.push('{');
+
     push_json_str(out, "stage", &snap.stage_id, true);
-    push_json_u64(out, "frames", snap.frames, false);
-    push_json_u64(out, "windowFrames", snap.window_frames, false);
-    push_json_u64(out, "windowElapsedNs", snap.window_elapsed_ns, false);
-    push_json_f64_precise(out, "windowFps", snap.window_fps, false);
-    push_json_u64(out, "epoch", snap.epoch, false);
-    push_json_u64(out, "rollbackCount", snap.rollback_count, false);
-    push_json_bool(out, "rollbackDetected", snap.rollback_detected, false);
+
+    json_fields!(out,
+        u64: "frames" => snap.frames,
+        u64: "windowFrames" => snap.window_frames,
+        u64: "windowElapsedNs" => snap.window_elapsed_ns,
+        f64p: "windowFps" => snap.window_fps,
+        u64: "epoch" => snap.epoch,
+        u64: "rollbackCount" => snap.rollback_count,
+        bool: "rollbackDetected" => snap.rollback_detected
+    );
+
     out.push('}');
 }
 
 fn write_counter_json(out: &mut String, counter: &CounterWindowSnapshot) {
     out.push('{');
+
     push_json_u64(out, "cumulative", counter.cumulative, true);
-    push_json_u64(out, "window", counter.window_delta, false);
-    push_json_u64(
-        out,
-        "lastCompletedWindow",
-        counter.last_completed_window_delta,
-        false,
+
+    json_fields!(out,
+        u64: "window" => counter.window_delta,
+        u64: "lastCompletedWindow" => counter.last_completed_window_delta,
+        u64: "epoch" => counter.epoch,
+        u64: "rollbackCount" => counter.rollback_count,
+        bool: "rollbackDetected" => counter.rollback_detected
     );
-    push_json_u64(out, "epoch", counter.epoch, false);
-    push_json_u64(out, "rollbackCount", counter.rollback_count, false);
-    push_json_bool(out, "rollbackDetected", counter.rollback_detected, false);
+
     out.push('}');
 }
 
@@ -183,6 +220,49 @@ pub struct MobilePerformanceDiagnostics {
     last_disconnect: RecentDisconnect,
     reconnect: ReconnectTiming,
     reconnect_started_ns: Option<u64>,
+}
+
+macro_rules! for_each_stream_window {
+    ($m:ident) => {
+        $m!(receive, IDX_RECEIVE);
+        $m!(submit, IDX_SUBMIT);
+        $m!(render, IDX_RENDER);
+        $m!(keyframes, IDX_KEYFRAMES);
+        $m!(mft_congestion, IDX_MFT_CONGESTION);
+        $m!(idr_reject, IDX_IDR_REJECT);
+        $m!(unrecoverable, IDX_UNRECOVERABLE);
+        $m!(udp_bytes, IDX_UDP_BYTES);
+        $m!(udp_data_bytes, IDX_UDP_DATA_BYTES);
+        $m!(udp_fec_bytes, IDX_UDP_FEC_BYTES);
+        $m!(tcp_video_bytes, IDX_TCP_VIDEO_BYTES);
+        $m!(tcp_total_bytes, IDX_TCP_TOTAL_BYTES);
+        $m!(tcp_fallback_frames, IDX_TCP_FALLBACK_FRAMES);
+        $m!(measured_rx_bytes, IDX_MEASURED_RX_BYTES);
+    };
+}
+
+macro_rules! rebase_stream_one {
+    ($self:ident, $field:ident, $idx:ident, $now:expr) => {
+        $self.$field.rebase($self.last_observed[$idx], $now);
+    };
+}
+
+macro_rules! zero_stream_one {
+    ($self:ident, $field:ident, $_idx:ident, $now:expr) => {
+        $self.$field.rebase(0, $now);
+    };
+}
+
+macro_rules! diag_counter_observers {
+    ($( $name:ident, $field:ident, $idx:ident; )*) => {
+        $(
+            pub fn $name(&mut self, value: u64, now_ns: u64) {
+                self.now_ns = now_ns;
+                self.last_observed[$idx] = value;
+                let _ = self.$field.observe(value, now_ns);
+            }
+        )*
+    };
 }
 
 impl Default for MobilePerformanceDiagnostics {
@@ -295,52 +375,24 @@ impl MobilePerformanceDiagnostics {
     }
 
     fn rebase_stream_windows(&mut self, now_ns: u64) {
-        self.receive.rebase(self.last_observed[IDX_RECEIVE], now_ns);
-        self.submit.rebase(self.last_observed[IDX_SUBMIT], now_ns);
-        self.render.rebase(self.last_observed[IDX_RENDER], now_ns);
-        self.keyframes
-            .rebase(self.last_observed[IDX_KEYFRAMES], now_ns);
-        self.mft_congestion
-            .rebase(self.last_observed[IDX_MFT_CONGESTION], now_ns);
-        self.idr_reject
-            .rebase(self.last_observed[IDX_IDR_REJECT], now_ns);
-        self.unrecoverable
-            .rebase(self.last_observed[IDX_UNRECOVERABLE], now_ns);
-        self.udp_bytes
-            .rebase(self.last_observed[IDX_UDP_BYTES], now_ns);
-        self.udp_data_bytes
-            .rebase(self.last_observed[IDX_UDP_DATA_BYTES], now_ns);
-        self.udp_fec_bytes
-            .rebase(self.last_observed[IDX_UDP_FEC_BYTES], now_ns);
-        self.tcp_video_bytes
-            .rebase(self.last_observed[IDX_TCP_VIDEO_BYTES], now_ns);
-        self.tcp_total_bytes
-            .rebase(self.last_observed[IDX_TCP_TOTAL_BYTES], now_ns);
-        self.tcp_fallback_frames
-            .rebase(self.last_observed[IDX_TCP_FALLBACK_FRAMES], now_ns);
-        self.measured_rx_bytes
-            .rebase(self.last_observed[IDX_MEASURED_RX_BYTES], now_ns);
+        macro_rules! rebase {
+            ($field:ident, $idx:ident) => {
+                rebase_stream_one!(self, $field, $idx, now_ns)
+            };
+        }
+        for_each_stream_window!(rebase);
         self.tcp_video_frames_window
             .rebase(self.tcp_video_frames_total, now_ns);
         self.recovery.reset(now_ns);
     }
 
     fn reset_for_new_generation(&mut self, now_ns: u64) {
-        self.receive.rebase(0, now_ns);
-        self.submit.rebase(0, now_ns);
-        self.render.rebase(0, now_ns);
-        self.keyframes.rebase(0, now_ns);
-        self.mft_congestion.rebase(0, now_ns);
-        self.idr_reject.rebase(0, now_ns);
-        self.unrecoverable.rebase(0, now_ns);
-        self.udp_bytes.rebase(0, now_ns);
-        self.udp_data_bytes.rebase(0, now_ns);
-        self.udp_fec_bytes.rebase(0, now_ns);
-        self.tcp_video_bytes.rebase(0, now_ns);
-        self.tcp_total_bytes.rebase(0, now_ns);
-        self.tcp_fallback_frames.rebase(0, now_ns);
-        self.measured_rx_bytes.rebase(0, now_ns);
-        self.tcp_video_frames_window.rebase(0, now_ns);
+        macro_rules! zero_rebase {
+            ($field:ident, $idx:ident) => {
+                zero_stream_one!(self, $field, $idx, now_ns)
+            };
+        }
+        for_each_stream_window!(zero_rebase);
         self.last_observed = [0; WINDOW_COUNT];
         self.udp_bytes_total = 0;
         self.udp_data_bytes_total = 0;
@@ -365,47 +417,16 @@ impl MobilePerformanceDiagnostics {
         self.recovery.reset(now_ns);
     }
 
-    pub fn observe_receive(&mut self, frames: u64, now_ns: u64) {
-        self.now_ns = now_ns;
-        self.last_observed[IDX_RECEIVE] = frames;
-        let _ = self.receive.observe(frames, now_ns);
-    }
-
-    pub fn observe_submit(&mut self, frames: u64, now_ns: u64) {
-        self.now_ns = now_ns;
-        self.last_observed[IDX_SUBMIT] = frames;
-        let _ = self.submit.observe(frames, now_ns);
-    }
-
-    pub fn observe_render(&mut self, frames: u64, now_ns: u64) {
-        self.now_ns = now_ns;
-        self.last_observed[IDX_RENDER] = frames;
-        let _ = self.render.observe(frames, now_ns);
-    }
-
-    pub fn observe_keyframes(&mut self, count: u64, now_ns: u64) {
-        self.now_ns = now_ns;
-        self.last_observed[IDX_KEYFRAMES] = count;
-        let _ = self.keyframes.observe(count, now_ns);
-    }
-
-    pub fn observe_mft_congestion(&mut self, count: u64, now_ns: u64) {
-        self.now_ns = now_ns;
-        self.last_observed[IDX_MFT_CONGESTION] = count;
-        let _ = self.mft_congestion.observe(count, now_ns);
-    }
-
-    pub fn observe_idr_reject(&mut self, count: u64, now_ns: u64) {
-        self.now_ns = now_ns;
-        self.last_observed[IDX_IDR_REJECT] = count;
-        let _ = self.idr_reject.observe(count, now_ns);
-    }
-
-    pub fn observe_unrecoverable(&mut self, count: u64, now_ns: u64) {
-        self.now_ns = now_ns;
-        self.last_observed[IDX_UNRECOVERABLE] = count;
-        let _ = self.unrecoverable.observe(count, now_ns);
-    }
+    diag_counter_observers!(
+        observe_receive, receive, IDX_RECEIVE;
+        observe_submit, submit, IDX_SUBMIT;
+        observe_render, render, IDX_RENDER;
+        observe_keyframes, keyframes, IDX_KEYFRAMES;
+        observe_mft_congestion, mft_congestion, IDX_MFT_CONGESTION;
+        observe_idr_reject, idr_reject, IDX_IDR_REJECT;
+        observe_unrecoverable, unrecoverable, IDX_UNRECOVERABLE;
+        observe_measured_rx_bytes, measured_rx_bytes, IDX_MEASURED_RX_BYTES;
+    );
 
     pub fn observe_udp_bytes(
         &mut self,
@@ -465,12 +486,6 @@ impl MobilePerformanceDiagnostics {
         } else {
             "auto".to_owned()
         };
-    }
-
-    pub fn observe_measured_rx_bytes(&mut self, bytes: u64, now_ns: u64) {
-        self.now_ns = now_ns;
-        self.last_observed[IDX_MEASURED_RX_BYTES] = bytes;
-        let _ = self.measured_rx_bytes.observe(bytes, now_ns);
     }
 
     pub fn observe_lan_bitrate_kbps(&mut self, rx_kbps: u32) {
@@ -629,8 +644,12 @@ impl MobilePerformanceDiagnostics {
         let j = &self.decoder_jitter;
 
         out.push('{');
+
         push_json_u64(out, "streamId", self.video_stream_id, true);
-        push_json_u64(out, "generation", self.generation, false);
+
+        json_fields!(out,
+            u64: "generation" => self.generation
+        );
 
         out.push_str(",\"clientReceive\":");
         write_stage_json(out, PerformanceStage::ClientReceive, &receive);
@@ -648,155 +667,109 @@ impl MobilePerformanceDiagnostics {
         out.push_str(",\"unrec\":");
         write_counter_json(out, &unrec);
 
-        push_json_u64(out, "udpBytes", udp_bytes.cumulative, false);
-        push_json_u64(out, "udpDataBytes", udp_data.cumulative, false);
-        push_json_u64(out, "udpFecBytes", udp_fec.cumulative, false);
-        push_json_u64(out, "udpBytesWindow", udp_bytes.window_delta, false);
-        push_json_u64(out, "udpDataBytesWindow", udp_data.window_delta, false);
-        push_json_u64(out, "udpFecBytesWindow", udp_fec.window_delta, false);
-        push_json_u64(
-            out,
-            "udpDatagramsReceived",
-            self.udp_datagrams_received,
-            false,
+        json_fields!(out,
+            u64: "udpBytes" => udp_bytes.cumulative,
+            u64: "udpDataBytes" => udp_data.cumulative,
+            u64: "udpFecBytes" => udp_fec.cumulative,
+            u64: "udpBytesWindow" => udp_bytes.window_delta,
+            u64: "udpDataBytesWindow" => udp_data.window_delta,
+            u64: "udpFecBytesWindow" => udp_fec.window_delta,
+            u64: "udpDatagramsReceived" => self.udp_datagrams_received,
+            u64: "udpDatagramsAccepted" => self.udp_datagrams_accepted,
+            u64: "tcpVideoBytes" => tcp_video.cumulative,
+            u64: "tcpVideoBytesWindow" => tcp_video.window_delta,
+            u64: "tcpTotalBytes" => tcp_total.cumulative,
+            u64: "tcpTotalBytesWindow" => tcp_total.window_delta,
+            u64: "tcpFallbackFrames" => tcp_fallback.cumulative,
+            u64: "tcpFallbackFramesWindow" => tcp_fallback.window_delta,
+            u64: "configuredMaxBitrateKbps" => self.configured_max_bitrate_kbps,
+            u64: "targetBitrateKbps" => self.target_bitrate_kbps,
+            str: "targetBitrateSource" => &self.target_bitrate_source,
+            f64p: "measuredRxBitrateKbps" => window_bitrate_kbps(&measured_rx),
+            u64: "lanBitrateKbps" => self.lan_bitrate_kbps
         );
-        push_json_u64(
-            out,
-            "udpDatagramsAccepted",
-            self.udp_datagrams_accepted,
-            false,
-        );
-        push_json_u64(out, "tcpVideoBytes", tcp_video.cumulative, false);
-        push_json_u64(out, "tcpVideoBytesWindow", tcp_video.window_delta, false);
-        push_json_u64(out, "tcpTotalBytes", tcp_total.cumulative, false);
-        push_json_u64(out, "tcpTotalBytesWindow", tcp_total.window_delta, false);
-        push_json_u64(out, "tcpFallbackFrames", tcp_fallback.cumulative, false);
-        push_json_u64(
-            out,
-            "tcpFallbackFramesWindow",
-            tcp_fallback.window_delta,
-            false,
-        );
-        push_json_u64(
-            out,
-            "configuredMaxBitrateKbps",
-            self.configured_max_bitrate_kbps,
-            false,
-        );
-        push_json_u64(out, "targetBitrateKbps", self.target_bitrate_kbps, false);
-        push_json_str(
-            out,
-            "targetBitrateSource",
-            &self.target_bitrate_source,
-            false,
-        );
-        push_json_f64_precise(
-            out,
-            "measuredRxBitrateKbps",
-            window_bitrate_kbps(&measured_rx),
-            false,
-        );
-        push_json_u64(out, "lanBitrateKbps", self.lan_bitrate_kbps, false);
 
         out.push_str(",\"recovery\":{");
+
         push_json_u64(out, "requests", recovery.requests, true);
-        push_json_u64(out, "peerRequests", recovery.peer_requests, false);
-        push_json_u64(
-            out,
-            "congestionRequests",
-            recovery.congestion_requests,
-            false,
+
+        json_fields!(out,
+            u64: "peerRequests" => recovery.peer_requests,
+            u64: "congestionRequests" => recovery.congestion_requests,
+            u64: "clientRequests" => recovery.client_requests,
+            u64: "completed" => recovery.completed,
+            u64: "superseded" => recovery.superseded,
+            u64: "pending" => recovery.pending,
+            u64: "lastWaitNs" => recovery.last_wait_ns,
+            u64: "maxWaitNs" => recovery.max_wait_ns,
+            u64: "epoch" => recovery.epoch,
+            str: "lastSource" => &recovery.last_source
         );
-        push_json_u64(out, "clientRequests", recovery.client_requests, false);
-        push_json_u64(out, "completed", recovery.completed, false);
-        push_json_u64(out, "superseded", recovery.superseded, false);
-        push_json_u64(out, "pending", recovery.pending, false);
-        push_json_u64(out, "lastWaitNs", recovery.last_wait_ns, false);
-        push_json_u64(out, "maxWaitNs", recovery.max_wait_ns, false);
-        push_json_u64(out, "epoch", recovery.epoch, false);
-        push_json_str(out, "lastSource", &recovery.last_source, false);
+
         out.push('}');
 
         out.push_str(",\"lastDisconnect\":{");
+
         push_json_bool(out, "valid", self.last_disconnect.valid, true);
-        push_json_str(out, "reason", &self.last_disconnect.reason, false);
-        push_json_u64(out, "generation", self.last_disconnect.generation, false);
-        push_json_u64(out, "linkId", self.last_disconnect.link_id, false);
-        push_json_u64(out, "atUnixMs", self.last_disconnect.at_unix_ms, false);
+
+        json_fields!(out,
+            str: "reason" => &self.last_disconnect.reason,
+            u64: "generation" => self.last_disconnect.generation,
+            u64: "linkId" => self.last_disconnect.link_id,
+            u64: "atUnixMs" => self.last_disconnect.at_unix_ms
+        );
+
         out.push('}');
 
         out.push_str(",\"reconnect\":{");
+
         push_json_u64(out, "attempts", self.reconnect.attempts, true);
-        push_json_u64(out, "completed", self.reconnect.completed, false);
-        push_json_u64(
-            out,
-            "lastDurationMs",
-            self.reconnect.last_duration_ms,
-            false,
+
+        json_fields!(out,
+            u64: "completed" => self.reconnect.completed,
+            u64: "lastDurationMs" => self.reconnect.last_duration_ms,
+            u64: "maxDurationMs" => self.reconnect.max_duration_ms,
+            str: "lastSource" => &self.reconnect.last_source
         );
-        push_json_u64(out, "maxDurationMs", self.reconnect.max_duration_ms, false);
-        push_json_str(out, "lastSource", &self.reconnect.last_source, false);
+
         out.push('}');
 
-        push_json_bool(
-            out,
-            "mftCongApplicable",
-            self.mft_congestion_applicable,
-            false,
-        );
-        push_json_u64(
-            out,
-            "decoderQueueOverflow",
-            self.decoder_queue_overflow_drops,
-            false,
-        );
-        push_json_u64(
-            out,
-            "decoderKeyframeSuperseded",
-            self.decoder_keyframe_superseded_drops,
-            false,
-        );
-        push_json_u64(
-            out,
-            "decoderIdrWaitRejects",
-            self.decoder_idr_wait_rejects,
-            false,
+        json_fields!(out,
+            bool: "mftCongApplicable" => self.mft_congestion_applicable,
+            u64: "decoderQueueOverflow" => self.decoder_queue_overflow_drops,
+            u64: "decoderKeyframeSuperseded" => self.decoder_keyframe_superseded_drops,
+            u64: "decoderIdrWaitRejects" => self.decoder_idr_wait_rejects
         );
 
         out.push_str(",\"decoderJitter\":{");
+
         push_json_f64_precise(out, "pushAvgGapMs", j.push_avg_gap_ms, true);
-        push_json_f64_precise(out, "pushMaxGapMs", j.push_max_gap_ms, false);
-        push_json_f64_precise(out, "outMinGapMs", j.out_min_gap_ms, false);
-        push_json_f64_precise(out, "outAvgGapMs", j.out_avg_gap_ms, false);
-        push_json_f64_precise(out, "outMaxGapMs", j.out_max_gap_ms, false);
-        push_json_u64(out, "frames5s", j.frames_5s, false);
-        push_json_u64(out, "pushJitter2x", j.push_jitter_2x_frames, false);
-        push_json_u64(out, "pushJitter3x", j.push_jitter_3x_frames, false);
-        push_json_u64(out, "outJitter2x", j.out_jitter_2x_frames, false);
-        push_json_u64(out, "outJitter3x", j.out_jitter_3x_frames, false);
-        push_json_f64_precise(out, "queueWaitAvgMs", self.decoder_queue_wait_avg_ms, false);
-        push_json_f64_precise(out, "queueWaitMaxMs", self.decoder_queue_wait_max_ms, false);
-        push_json_u64(
-            out,
-            "queueDepthMax",
-            u64::from(self.decoder_queue_depth_max),
-            false,
+
+        json_fields!(out,
+            f64p: "pushMaxGapMs" => j.push_max_gap_ms,
+            f64p: "outMinGapMs" => j.out_min_gap_ms,
+            f64p: "outAvgGapMs" => j.out_avg_gap_ms,
+            f64p: "outMaxGapMs" => j.out_max_gap_ms,
+            u64: "frames5s" => j.frames_5s,
+            u64: "pushJitter2x" => j.push_jitter_2x_frames,
+            u64: "pushJitter3x" => j.push_jitter_3x_frames,
+            u64: "outJitter2x" => j.out_jitter_2x_frames,
+            u64: "outJitter3x" => j.out_jitter_3x_frames,
+            f64p: "queueWaitAvgMs" => self.decoder_queue_wait_avg_ms,
+            f64p: "queueWaitMaxMs" => self.decoder_queue_wait_max_ms,
+            u64: "queueDepthMax" => u64::from(self.decoder_queue_depth_max),
+            f64p: "winPushMaxGapMs" => j.win_push_max_gap_ms,
+            f64p: "winOutMinGapMs" => j.win_out_min_gap_ms,
+            f64p: "winOutAvgGapMs" => j.win_out_avg_gap_ms,
+            f64p: "winOutMaxGapMs" => j.win_out_max_gap_ms,
+            u64: "winFrames" => j.win_frames,
+            u64: "winPushJitter2x" => j.win_push_jitter_2x_frames,
+            u64: "winPushJitter3x" => j.win_push_jitter_3x_frames,
+            u64: "winOutJitter2x" => j.win_out_jitter_2x_frames,
+            u64: "winOutJitter3x" => j.win_out_jitter_3x_frames,
+            f64p: "winQueueWaitMaxMs" => self.decoder_win_queue_wait_max_ms
         );
-        push_json_f64_precise(out, "winPushMaxGapMs", j.win_push_max_gap_ms, false);
-        push_json_f64_precise(out, "winOutMinGapMs", j.win_out_min_gap_ms, false);
-        push_json_f64_precise(out, "winOutAvgGapMs", j.win_out_avg_gap_ms, false);
-        push_json_f64_precise(out, "winOutMaxGapMs", j.win_out_max_gap_ms, false);
-        push_json_u64(out, "winFrames", j.win_frames, false);
-        push_json_u64(out, "winPushJitter2x", j.win_push_jitter_2x_frames, false);
-        push_json_u64(out, "winPushJitter3x", j.win_push_jitter_3x_frames, false);
-        push_json_u64(out, "winOutJitter2x", j.win_out_jitter_2x_frames, false);
-        push_json_u64(out, "winOutJitter3x", j.win_out_jitter_3x_frames, false);
-        push_json_f64_precise(
-            out,
-            "winQueueWaitMaxMs",
-            self.decoder_win_queue_wait_max_ms,
-            false,
-        );
+
         out.push('}');
 
         out.push('}');
@@ -1043,739 +1016,199 @@ pub fn serialize_unified_snapshot_json(
 
     let mut out = String::with_capacity(4096);
     out.push('{');
+
     push_json_str(&mut out, "session", &fields.state, true);
-    push_json_str(&mut out, "state", &fields.state, false);
-    push_json_str(&mut out, "failure", &fields.failure, false);
-    push_json_str(&mut out, "profile", &fields.profile, false);
-    push_json_str(&mut out, "codec", &fields.codec, false);
-    push_json_str(&mut out, "resolution", &fields.resolution, false);
-    push_json_str(&mut out, "preferredCodec", &fields.preferred_codec, false);
-    push_json_u64(
-        &mut out,
-        "preferredRefreshHz",
-        u64::from(fields.preferred_refresh_hz),
-        false,
-    );
-    push_json_str(
-        &mut out,
-        "preferredRefreshLabel",
-        &fields.preferred_refresh_label,
-        false,
-    );
-    push_json_str(
-        &mut out,
-        "preferredResolution",
-        &fields.preferred_resolution,
-        false,
-    );
-    push_json_str(
-        &mut out,
-        "displayResolution",
-        &fields.display_resolution,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "displayRefreshHz",
-        u64::from(fields.display_refresh_hz),
-        false,
-    );
-    push_json_str(&mut out, "lifecycle", &fields.lifecycle, false);
-    push_json_str(&mut out, "surface", &fields.surface, false);
-    push_json_u64(
-        &mut out,
-        "surface_generation",
-        u64::from(fields.surface_generation),
-        false,
-    );
-    push_json_str(&mut out, "error", &fields.error, false);
 
-    push_json_u64(&mut out, "frames", fields.frames, false);
-    push_json_u64(&mut out, "framesReceived", fields.frames_received, false);
-    push_json_u64(&mut out, "framesDropped", fields.frames_dropped, false);
-    push_json_u64(&mut out, "decoderRendered", fields.decoder_rendered, false);
-    push_json_u64(
-        &mut out,
-        "decoderKeyframesRendered",
-        fields.decoder_keyframes_rendered,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "decoderSubmitted",
-        fields.decoder_submitted,
-        false,
-    );
-    push_json_u64(&mut out, "decoderDropped", fields.decoder_dropped, false);
-    push_json_u64(
-        &mut out,
-        "decoderWaitingKeyframeDrops",
-        fields.decoder_waiting_keyframe_drops,
-        false,
-    );
-    push_json_bool(
-        &mut out,
-        "decoderWaitingForKeyframe",
-        fields.decoder_waiting_for_keyframe,
-        false,
-    );
-    push_json_bool(
-        &mut out,
-        "decoderDeferredIdrPending",
-        fields.decoder_deferred_idr_pending,
-        false,
-    );
-    push_json_u64(&mut out, "decoderErrors", fields.decoder_errors, false);
-    push_json_f64_2(&mut out, "decoderPushMaxGapMs", j.push_max_gap_ms, false);
-    push_json_f64_2(&mut out, "decoderPushAvgGapMs", j.push_avg_gap_ms, false);
-    push_json_f64_2(&mut out, "decoderOutMinGapMs", j.out_min_gap_ms, false);
-    push_json_f64_2(&mut out, "decoderOutAvgGapMs", j.out_avg_gap_ms, false);
-    push_json_f64_2(&mut out, "decoderOutMaxGapMs", j.out_max_gap_ms, false);
-    push_json_u64(&mut out, "decoderFrames5s", j.frames_5s, false);
-    push_json_u64(
-        &mut out,
-        "decoderPushJitter2x",
-        j.push_jitter_2x_frames,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "decoderPushJitter3x",
-        j.push_jitter_3x_frames,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "decoderOutJitter2x",
-        j.out_jitter_2x_frames,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "decoderOutJitter3x",
-        j.out_jitter_3x_frames,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "decoderWinPushJitter2x",
-        j.win_push_jitter_2x_frames,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "decoderWinPushJitter3x",
-        j.win_push_jitter_3x_frames,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "decoderWinOutJitter2x",
-        j.win_out_jitter_2x_frames,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "decoderWinOutJitter3x",
-        j.win_out_jitter_3x_frames,
-        false,
-    );
-    push_json_f64_2(
-        &mut out,
-        "decoderQueueWaitAvgMs",
-        diag.decoder_queue_wait_avg_ms,
-        false,
-    );
-    push_json_f64_2(
-        &mut out,
-        "decoderQueueWaitMaxMs",
-        diag.decoder_queue_wait_max_ms,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "decoderQueueDepthMax",
-        u64::from(diag.decoder_queue_depth_max),
-        false,
-    );
-    push_json_f64_2(
-        &mut out,
-        "decoderWinPushMaxGapMs",
-        j.win_push_max_gap_ms,
-        false,
-    );
-    push_json_f64_2(
-        &mut out,
-        "decoderWinOutMinGapMs",
-        j.win_out_min_gap_ms,
-        false,
-    );
-    push_json_f64_2(
-        &mut out,
-        "decoderWinOutAvgGapMs",
-        j.win_out_avg_gap_ms,
-        false,
-    );
-    push_json_f64_2(
-        &mut out,
-        "decoderWinOutMaxGapMs",
-        j.win_out_max_gap_ms,
-        false,
-    );
-    push_json_u64(&mut out, "decoderWinFrames", j.win_frames, false);
-    push_json_u64(
-        &mut out,
-        "decoderRecoveries",
-        fields.decoder_recoveries,
-        false,
-    );
-    push_json_f64_2(&mut out, "decodeAvgMs", fields.decode_avg_ms, false);
-    push_json_f64_2(&mut out, "linkRttMs", fields.link_rtt_ms, false);
-    push_json_u64(&mut out, "decoderOpens", fields.decoder_opens, false);
-
-    push_json_u64(&mut out, "inputSent", fields.input_events, false);
-    push_json_u64(&mut out, "input", fields.input_events, false);
-    push_json_u64(&mut out, "inputRejected", fields.input_rejected, false);
-    push_json_u64(&mut out, "rxBytes", fields.rx_bytes, false);
-    push_json_u64(&mut out, "rx", fields.rx_bytes, false);
-    push_json_u64(&mut out, "txBytes", fields.tx_bytes, false);
-    push_json_u64(&mut out, "tx", fields.tx_bytes, false);
-    push_json_u64(&mut out, "sessions", fields.sessions_started, false);
-    push_json_u64(&mut out, "workerExits", fields.worker_exits, false);
-
-    push_json_u64(
-        &mut out,
-        "workMode",
-        u64::from(fields.work_mode.max(1)),
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "workModeRejectionCount",
-        fields.work_mode_rejection_count,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "workModeAckRevision",
-        fields.work_mode_ack_revision,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "streamQualityPreset",
-        u64::from(fields.stream_quality_preset),
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "maxBitrateMbps",
-        u64::from(fields.max_bitrate_mbps),
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "colorProfileMode",
-        u64::from(fields.color_profile_mode),
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "activeColorProfile",
-        u64::from(fields.active_color_profile),
-        false,
-    );
-    push_json_bool(
-        &mut out,
-        "clientSupportsHevcMain10",
-        fields.client_supports_hevc_main10,
-        false,
-    );
-    push_json_bool(
-        &mut out,
-        "clientSupportsHdr10Display",
-        fields.client_supports_hdr10_display,
-        false,
-    );
-    push_json_bool(
-        &mut out,
-        "clientSupportsHevc444",
-        fields.client_supports_hevc_444,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "dynamicRangeMode",
-        u64::from(fields.dynamic_range_mode),
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "activeDynamicRange",
-        u64::from(fields.active_dynamic_range),
-        false,
-    );
-    push_json_str(
-        &mut out,
-        "activePixelFormat",
-        &fields.active_pixel_format,
-        false,
-    );
-    push_json_bool(&mut out, "hdrFallback8Bit", fields.hdr_fallback_8bit, false);
-    push_json_bool(
-        &mut out,
-        "runtimeMain10Fallback",
-        fields.runtime_main10_fallback,
-        false,
-    );
-    push_json_bool(
-        &mut out,
-        "hostSupportsMirrorDisplay",
-        fields.host_supports_mirror_display,
-        false,
-    );
-    push_json_bool(
-        &mut out,
-        "hostSupportsStreamQuality",
-        fields.host_supports_stream_quality,
-        false,
-    );
-    push_json_bool(
-        &mut out,
-        "hostSupportsStylusPen",
-        fields.host_supports_stylus_pen,
-        false,
-    );
-    push_json_bool(
-        &mut out,
-        "hostSupportsCanvasNativeTouch",
-        fields.host_supports_canvas_native_touch,
-        false,
-    );
-    push_json_bool(
-        &mut out,
-        "hostSupportsColorProfile",
-        fields.host_supports_color_profile,
-        false,
-    );
-    push_json_bool(
-        &mut out,
-        "hostSupportsHdr10",
-        fields.host_supports_hdr10,
-        false,
-    );
-    push_json_bool(
-        &mut out,
-        "hostSupportsClipboardSync",
-        fields.host_supports_clipboard_sync,
-        false,
-    );
-    push_json_bool(
-        &mut out,
-        "hostSupportsTextInput",
-        fields.host_supports_text_input,
-        false,
-    );
-    push_json_bool(
-        &mut out,
-        "hostSupportsMicUplink",
-        fields.host_supports_mic_uplink,
-        false,
-    );
-    push_json_bool(&mut out, "micRequested", fields.mic_requested, false);
-    push_json_bool(&mut out, "micActive", fields.mic_active, false);
-    push_json_bool(&mut out, "micRemoteMuted", fields.mic_remote_muted, false);
-    push_json_bool(
-        &mut out,
-        "micDriverUnavailable",
-        fields.mic_driver_unavailable,
-        false,
-    );
-    push_json_bool(&mut out, "micHostAck", fields.mic_host_ack, false);
-    push_json_bool(&mut out, "micHotStandby", fields.mic_hot_standby, false);
-    push_json_bool(&mut out, "micMuted", fields.mic_muted, false);
-    push_json_bool(
-        &mut out,
-        "micAecNsEnabled",
-        fields.mic_aec_ns_enabled,
-        false,
-    );
-    push_json_u64(&mut out, "micControlSeq", fields.mic_control_seq, false);
-    push_json_u64(&mut out, "micSessionGen", fields.mic_session_gen, false);
-    push_json_u64(&mut out, "micRequestGen", fields.mic_request_gen, false);
-    push_json_f64_2(
-        &mut out,
-        "micRmsLevel",
-        f64::from(fields.mic_rms_level),
-        false,
-    );
-    push_json_f64_precise(&mut out, "micRms", f64::from(fields.mic_rms_level), false);
-    push_json_u64(
-        &mut out,
-        "tabletTargetWidth",
-        u64::from(fields.tablet_target_width),
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "tabletTargetHeight",
-        u64::from(fields.tablet_target_height),
-        false,
-    );
-    push_json_str(&mut out, "hostOs", &fields.host_os, false);
-    push_json_str(&mut out, "trackpadBackend", &fields.trackpad_backend, false);
-    push_json_u64(
-        &mut out,
-        "inputCapabilities",
-        u64::from(fields.input_capabilities),
-        false,
-    );
-    push_json_bool(&mut out, "audioActive", fields.audio_active, false);
-    push_json_f64_2(&mut out, "audioFillMs", fields.audio_fill_ms, false);
-    push_json_f64_2(&mut out, "audioTargetMs", fields.audio_target_ms, false);
-    push_json_f64_2(&mut out, "audioRatePpm", fields.audio_rate_ppm, false);
-    push_json_u64(&mut out, "audioUnderruns", fields.audio_underruns, false);
-    push_json_u64(&mut out, "audioTrims", fields.audio_trims, false);
-    push_json_str(&mut out, "audioMode", &fields.audio_mode, false);
-
-    push_json_str(&mut out, "transport", &fields.transport, false);
-    push_json_bool(&mut out, "lanIsUsbIp", fields.lan_is_usb_ip, false);
-    push_json_str(&mut out, "lanIp", &fields.lan_ip, false);
-    push_json_str(&mut out, "lanHostName", &fields.lan_host_name, false);
-    push_json_str(&mut out, "lanFingerprint", &fields.lan_fingerprint, false);
-    push_json_f64_2(&mut out, "lanRttMs", fields.lan_rtt_ms, false);
-    push_json_f64_2(&mut out, "lanLossPct", fields.lan_loss_pct, false);
-    push_json_u64(&mut out, "lanFecRecovered", fields.lan_fec_recovered, false);
-    push_json_u64(
-        &mut out,
-        "lanUnrecoverable",
-        fields.lan_unrecoverable,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "lanBitrateKbps",
-        u64::from(fields.lan_bitrate_kbps),
-        false,
-    );
-    push_json_str(&mut out, "lanError", &fields.lan_error, false);
-
-    push_json_u64(&mut out, "streamId", fields.stream_id, false);
-    push_json_u64(
-        &mut out,
-        "sessionGeneration",
-        fields.session_generation,
-        false,
-    );
-    push_json_i64(
-        &mut out,
-        "consecutiveRenderStalls",
-        i64::from(fields.consecutive_render_stalls),
-        false,
+    json_fields!(&mut out,
+        str: "state" => &fields.state,
+        str: "failure" => &fields.failure,
+        str: "profile" => &fields.profile,
+        str: "codec" => &fields.codec,
+        str: "resolution" => &fields.resolution,
+        str: "preferredCodec" => &fields.preferred_codec,
+        u64: "preferredRefreshHz" => u64::from(fields.preferred_refresh_hz),
+        str: "preferredRefreshLabel" => &fields.preferred_refresh_label,
+        str: "preferredResolution" => &fields.preferred_resolution,
+        str: "displayResolution" => &fields.display_resolution,
+        u64: "displayRefreshHz" => u64::from(fields.display_refresh_hz),
+        str: "lifecycle" => &fields.lifecycle,
+        str: "surface" => &fields.surface,
+        u64: "surface_generation" => u64::from(fields.surface_generation),
+        str: "error" => &fields.error,
+        u64: "frames" => fields.frames,
+        u64: "framesReceived" => fields.frames_received,
+        u64: "framesDropped" => fields.frames_dropped,
+        u64: "decoderRendered" => fields.decoder_rendered,
+        u64: "decoderKeyframesRendered" => fields.decoder_keyframes_rendered,
+        u64: "decoderSubmitted" => fields.decoder_submitted,
+        u64: "decoderDropped" => fields.decoder_dropped,
+        u64: "decoderWaitingKeyframeDrops" => fields.decoder_waiting_keyframe_drops,
+        bool: "decoderWaitingForKeyframe" => fields.decoder_waiting_for_keyframe,
+        bool: "decoderDeferredIdrPending" => fields.decoder_deferred_idr_pending,
+        u64: "decoderErrors" => fields.decoder_errors,
+        f64_2: "decoderPushMaxGapMs" => j.push_max_gap_ms,
+        f64_2: "decoderPushAvgGapMs" => j.push_avg_gap_ms,
+        f64_2: "decoderOutMinGapMs" => j.out_min_gap_ms,
+        f64_2: "decoderOutAvgGapMs" => j.out_avg_gap_ms,
+        f64_2: "decoderOutMaxGapMs" => j.out_max_gap_ms,
+        u64: "decoderFrames5s" => j.frames_5s,
+        u64: "decoderPushJitter2x" => j.push_jitter_2x_frames,
+        u64: "decoderPushJitter3x" => j.push_jitter_3x_frames,
+        u64: "decoderOutJitter2x" => j.out_jitter_2x_frames,
+        u64: "decoderOutJitter3x" => j.out_jitter_3x_frames,
+        u64: "decoderWinPushJitter2x" => j.win_push_jitter_2x_frames,
+        u64: "decoderWinPushJitter3x" => j.win_push_jitter_3x_frames,
+        u64: "decoderWinOutJitter2x" => j.win_out_jitter_2x_frames,
+        u64: "decoderWinOutJitter3x" => j.win_out_jitter_3x_frames,
+        f64_2: "decoderQueueWaitAvgMs" => diag.decoder_queue_wait_avg_ms,
+        f64_2: "decoderQueueWaitMaxMs" => diag.decoder_queue_wait_max_ms,
+        u64: "decoderQueueDepthMax" => u64::from(diag.decoder_queue_depth_max),
+        f64_2: "decoderWinPushMaxGapMs" => j.win_push_max_gap_ms,
+        f64_2: "decoderWinOutMinGapMs" => j.win_out_min_gap_ms,
+        f64_2: "decoderWinOutAvgGapMs" => j.win_out_avg_gap_ms,
+        f64_2: "decoderWinOutMaxGapMs" => j.win_out_max_gap_ms,
+        u64: "decoderWinFrames" => j.win_frames,
+        u64: "decoderRecoveries" => fields.decoder_recoveries,
+        f64_2: "decodeAvgMs" => fields.decode_avg_ms,
+        f64_2: "linkRttMs" => fields.link_rtt_ms,
+        u64: "decoderOpens" => fields.decoder_opens,
+        u64: "inputSent" => fields.input_events,
+        u64: "input" => fields.input_events,
+        u64: "inputRejected" => fields.input_rejected,
+        u64: "rxBytes" => fields.rx_bytes,
+        u64: "rx" => fields.rx_bytes,
+        u64: "txBytes" => fields.tx_bytes,
+        u64: "tx" => fields.tx_bytes,
+        u64: "sessions" => fields.sessions_started,
+        u64: "workerExits" => fields.worker_exits,
+        u64: "workMode" => u64::from(fields.work_mode.max(1)),
+        u64: "workModeRejectionCount" => fields.work_mode_rejection_count,
+        u64: "workModeAckRevision" => fields.work_mode_ack_revision,
+        u64: "streamQualityPreset" => u64::from(fields.stream_quality_preset),
+        u64: "maxBitrateMbps" => u64::from(fields.max_bitrate_mbps),
+        u64: "colorProfileMode" => u64::from(fields.color_profile_mode),
+        u64: "activeColorProfile" => u64::from(fields.active_color_profile),
+        bool: "clientSupportsHevcMain10" => fields.client_supports_hevc_main10,
+        bool: "clientSupportsHdr10Display" => fields.client_supports_hdr10_display,
+        bool: "clientSupportsHevc444" => fields.client_supports_hevc_444,
+        u64: "dynamicRangeMode" => u64::from(fields.dynamic_range_mode),
+        u64: "activeDynamicRange" => u64::from(fields.active_dynamic_range),
+        str: "activePixelFormat" => &fields.active_pixel_format,
+        bool: "hdrFallback8Bit" => fields.hdr_fallback_8bit,
+        bool: "runtimeMain10Fallback" => fields.runtime_main10_fallback,
+        bool: "hostSupportsMirrorDisplay" => fields.host_supports_mirror_display,
+        bool: "hostSupportsStreamQuality" => fields.host_supports_stream_quality,
+        bool: "hostSupportsStylusPen" => fields.host_supports_stylus_pen,
+        bool: "hostSupportsCanvasNativeTouch" => fields.host_supports_canvas_native_touch,
+        bool: "hostSupportsColorProfile" => fields.host_supports_color_profile,
+        bool: "hostSupportsHdr10" => fields.host_supports_hdr10,
+        bool: "hostSupportsClipboardSync" => fields.host_supports_clipboard_sync,
+        bool: "hostSupportsTextInput" => fields.host_supports_text_input,
+        bool: "hostSupportsMicUplink" => fields.host_supports_mic_uplink,
+        bool: "micRequested" => fields.mic_requested,
+        bool: "micActive" => fields.mic_active,
+        bool: "micRemoteMuted" => fields.mic_remote_muted,
+        bool: "micDriverUnavailable" => fields.mic_driver_unavailable,
+        bool: "micHostAck" => fields.mic_host_ack,
+        bool: "micHotStandby" => fields.mic_hot_standby,
+        bool: "micMuted" => fields.mic_muted,
+        bool: "micAecNsEnabled" => fields.mic_aec_ns_enabled,
+        u64: "micControlSeq" => fields.mic_control_seq,
+        u64: "micSessionGen" => fields.mic_session_gen,
+        u64: "micRequestGen" => fields.mic_request_gen,
+        f64_2: "micRmsLevel" => f64::from(fields.mic_rms_level),
+        f64p: "micRms" => f64::from(fields.mic_rms_level),
+        u64: "tabletTargetWidth" => u64::from(fields.tablet_target_width),
+        u64: "tabletTargetHeight" => u64::from(fields.tablet_target_height),
+        str: "hostOs" => &fields.host_os,
+        str: "trackpadBackend" => &fields.trackpad_backend,
+        u64: "inputCapabilities" => u64::from(fields.input_capabilities),
+        bool: "audioActive" => fields.audio_active,
+        f64_2: "audioFillMs" => fields.audio_fill_ms,
+        f64_2: "audioTargetMs" => fields.audio_target_ms,
+        f64_2: "audioRatePpm" => fields.audio_rate_ppm,
+        u64: "audioUnderruns" => fields.audio_underruns,
+        u64: "audioTrims" => fields.audio_trims,
+        str: "audioMode" => &fields.audio_mode,
+        str: "transport" => &fields.transport,
+        bool: "lanIsUsbIp" => fields.lan_is_usb_ip,
+        str: "lanIp" => &fields.lan_ip,
+        str: "lanHostName" => &fields.lan_host_name,
+        str: "lanFingerprint" => &fields.lan_fingerprint,
+        f64_2: "lanRttMs" => fields.lan_rtt_ms,
+        f64_2: "lanLossPct" => fields.lan_loss_pct,
+        u64: "lanFecRecovered" => fields.lan_fec_recovered,
+        u64: "lanUnrecoverable" => fields.lan_unrecoverable,
+        u64: "lanBitrateKbps" => u64::from(fields.lan_bitrate_kbps),
+        str: "lanError" => &fields.lan_error,
+        u64: "streamId" => fields.stream_id,
+        u64: "sessionGeneration" => fields.session_generation,
+        i64: "consecutiveRenderStalls" => i64::from(fields.consecutive_render_stalls)
     );
 
     // Flat Android performance fields (UiModels.java)
-    push_json_u64(&mut out, "clientReceiveFrames", receive_snap.frames, false);
-    push_json_u64(
-        &mut out,
-        "clientReceiveWindowFrames",
-        receive_snap.window_frames,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "clientReceiveWindowElapsedNs",
-        receive_snap.window_elapsed_ns,
-        false,
-    );
-    push_json_f64_2(
-        &mut out,
-        "clientReceiveWindowFps",
-        receive_snap.window_fps,
-        false,
-    );
-    push_json_u64(&mut out, "clientReceiveEpoch", receive_snap.epoch, false);
-    push_json_u64(
-        &mut out,
-        "clientReceiveRollbackCount",
-        receive_snap.rollback_count,
-        false,
-    );
-    push_json_bool(
-        &mut out,
-        "clientReceiveRollbackDetected",
-        receive_snap.rollback_detected,
-        false,
-    );
+    push_flat_stage_json(&mut out, "clientReceive", &receive_snap);
 
-    push_json_u64(&mut out, "clientSubmitFrames", submit_snap.frames, false);
-    push_json_u64(
-        &mut out,
-        "clientSubmitWindowFrames",
-        submit_snap.window_frames,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "clientSubmitWindowElapsedNs",
-        submit_snap.window_elapsed_ns,
-        false,
-    );
-    push_json_f64_2(
-        &mut out,
-        "clientSubmitWindowFps",
-        submit_snap.window_fps,
-        false,
-    );
-    push_json_u64(&mut out, "clientSubmitEpoch", submit_snap.epoch, false);
-    push_json_u64(
-        &mut out,
-        "clientSubmitRollbackCount",
-        submit_snap.rollback_count,
-        false,
-    );
-    push_json_bool(
-        &mut out,
-        "clientSubmitRollbackDetected",
-        submit_snap.rollback_detected,
-        false,
-    );
+    push_flat_stage_json(&mut out, "clientSubmit", &submit_snap);
 
-    push_json_u64(&mut out, "clientRenderFrames", render_snap.frames, false);
-    push_json_u64(
-        &mut out,
-        "clientRenderWindowFrames",
-        render_snap.window_frames,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "clientRenderWindowElapsedNs",
-        render_snap.window_elapsed_ns,
-        false,
-    );
-    push_json_f64_2(
-        &mut out,
-        "clientRenderWindowFps",
-        render_snap.window_fps,
-        false,
-    );
-    push_json_u64(&mut out, "clientRenderEpoch", render_snap.epoch, false);
-    push_json_u64(
-        &mut out,
-        "clientRenderRollbackCount",
-        render_snap.rollback_count,
-        false,
-    );
-    push_json_bool(
-        &mut out,
-        "clientRenderRollbackDetected",
-        render_snap.rollback_detected,
-        false,
-    );
+    push_flat_stage_json(&mut out, "clientRender", &render_snap);
 
-    push_json_u64(&mut out, "keyframeCount", keyframes.cumulative, false);
-    push_json_u64(&mut out, "keyframeWindow", keyframes.window_delta, false);
-    push_json_u64(&mut out, "keyframeEpoch", keyframes.epoch, false);
-    push_json_u64(
-        &mut out,
-        "keyframeRollbackCount",
-        keyframes.rollback_count,
-        false,
-    );
-    push_json_bool(
-        &mut out,
-        "keyframeRollbackDetected",
-        keyframes.rollback_detected,
-        false,
-    );
-
-    push_json_u64(&mut out, "mftCongestion", mft_cong.cumulative, false);
-    push_json_u64(
-        &mut out,
-        "mftCongestionWindow",
-        mft_cong.window_delta,
-        false,
-    );
-    push_json_u64(&mut out, "idrReject", idr_reject.cumulative, false);
-    push_json_u64(&mut out, "idrRejectWindow", idr_reject.window_delta, false);
-    push_json_u64(&mut out, "idrRejectEpoch", idr_reject.epoch, false);
-    push_json_u64(
-        &mut out,
-        "idrRejectRollbackCount",
-        idr_reject.rollback_count,
-        false,
-    );
-    push_json_bool(
-        &mut out,
-        "idrRejectRollbackDetected",
-        idr_reject.rollback_detected,
-        false,
-    );
-
-    push_json_u64(&mut out, "unrecoverable", unrec.cumulative, false);
-    push_json_u64(&mut out, "unrecoverableWindow", unrec.window_delta, false);
-    push_json_u64(&mut out, "unrecoverableEpoch", unrec.epoch, false);
-    push_json_u64(
-        &mut out,
-        "unrecoverableRollbackCount",
-        unrec.rollback_count,
-        false,
-    );
-    push_json_bool(
-        &mut out,
-        "unrecoverableRollbackDetected",
-        unrec.rollback_detected,
-        false,
-    );
-
-    push_json_u64(&mut out, "udpBytesReceived", udp_bytes.cumulative, false);
-    push_json_u64(&mut out, "udpDataBytesReceived", udp_data.cumulative, false);
-    push_json_u64(&mut out, "udpFecBytesReceived", udp_fec.cumulative, false);
-    push_json_u64(&mut out, "udpBytesWindow", udp_bytes.window_delta, false);
-    push_json_u64(&mut out, "udpDataBytesWindow", udp_data.window_delta, false);
-    push_json_u64(&mut out, "udpFecBytesWindow", udp_fec.window_delta, false);
-
-    push_json_u64(&mut out, "tcpBytesReceived", tcp_total.cumulative, false);
-    push_json_u64(&mut out, "tcpBytesSent", diag.tcp_bytes_sent_total, false);
-    push_json_u64(&mut out, "tcpBytesWindow", tcp_total.window_delta, false);
-    push_json_u64(
-        &mut out,
-        "tcpFallbackFrames",
-        tcp_fallback.cumulative,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "tcpFallbackFramesWindow",
-        tcp_fallback.window_delta,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "tcpVideoFrames",
-        tcp_video_frames.cumulative,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "tcpVideoFramesWindow",
-        tcp_video_frames.window_delta,
-        false,
-    );
-
-    push_json_f64_2(
-        &mut out,
-        "measuredBitrateKbps",
-        window_bitrate_kbps(&measured_rx),
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "targetBitrateKbps",
-        diag.target_bitrate_kbps,
-        false,
-    );
-    push_json_str(
-        &mut out,
-        "targetBitrateSource",
-        &diag.target_bitrate_source,
-        false,
-    );
-
-    push_json_u64(&mut out, "recoveryRequests", recovery.requests, false);
-    push_json_u64(
-        &mut out,
-        "recoveryPeerRequests",
-        recovery.peer_requests,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "recoveryCongestionRequests",
-        recovery.congestion_requests,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "recoveryClientRequests",
-        recovery.client_requests,
-        false,
-    );
-    push_json_u64(&mut out, "recoveryCompleted", recovery.completed, false);
-    push_json_u64(&mut out, "recoverySuperseded", recovery.superseded, false);
-    push_json_u64(&mut out, "recoveryPending", recovery.pending, false);
-    push_json_u64(&mut out, "recoveryLastWaitNs", recovery.last_wait_ns, false);
-    push_json_u64(&mut out, "recoveryMaxWaitNs", recovery.max_wait_ns, false);
-    push_json_u64(&mut out, "recoveryEpoch", recovery.epoch, false);
-    push_json_str(&mut out, "recoveryLastSource", &recovery.last_source, false);
-    push_json_u64(
-        &mut out,
-        "idrCooldownRejects",
-        diag.idr_cooldown_rejects,
-        false,
-    );
-
-    push_json_bool(
-        &mut out,
-        "lastDisconnectValid",
-        diag.last_disconnect.valid,
-        false,
-    );
-    push_json_str(
-        &mut out,
-        "lastDisconnectReason",
-        &diag.last_disconnect.reason,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "lastDisconnectGeneration",
-        diag.last_disconnect.generation,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "lastDisconnectLinkId",
-        diag.last_disconnect.link_id,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "lastDisconnectAtUnixMs",
-        diag.last_disconnect.at_unix_ms,
-        false,
-    );
-
-    push_json_u64(
-        &mut out,
-        "reconnectAttempts",
-        diag.reconnect.attempts,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "reconnectCompleted",
-        diag.reconnect.completed,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "reconnectLastDurationMs",
-        diag.reconnect.last_duration_ms,
-        false,
-    );
-    push_json_u64(
-        &mut out,
-        "reconnectMaxDurationMs",
-        diag.reconnect.max_duration_ms,
-        false,
-    );
-    push_json_str(
-        &mut out,
-        "reconnectLastSource",
-        &diag.reconnect.last_source,
-        false,
+    json_fields!(&mut out,
+        u64: "keyframeCount" => keyframes.cumulative,
+        u64: "keyframeWindow" => keyframes.window_delta,
+        u64: "keyframeEpoch" => keyframes.epoch,
+        u64: "keyframeRollbackCount" => keyframes.rollback_count,
+        bool: "keyframeRollbackDetected" => keyframes.rollback_detected,
+        u64: "mftCongestion" => mft_cong.cumulative,
+        u64: "mftCongestionWindow" => mft_cong.window_delta,
+        u64: "idrReject" => idr_reject.cumulative,
+        u64: "idrRejectWindow" => idr_reject.window_delta,
+        u64: "idrRejectEpoch" => idr_reject.epoch,
+        u64: "idrRejectRollbackCount" => idr_reject.rollback_count,
+        bool: "idrRejectRollbackDetected" => idr_reject.rollback_detected,
+        u64: "unrecoverable" => unrec.cumulative,
+        u64: "unrecoverableWindow" => unrec.window_delta,
+        u64: "unrecoverableEpoch" => unrec.epoch,
+        u64: "unrecoverableRollbackCount" => unrec.rollback_count,
+        bool: "unrecoverableRollbackDetected" => unrec.rollback_detected,
+        u64: "udpBytesReceived" => udp_bytes.cumulative,
+        u64: "udpDataBytesReceived" => udp_data.cumulative,
+        u64: "udpFecBytesReceived" => udp_fec.cumulative,
+        u64: "udpBytesWindow" => udp_bytes.window_delta,
+        u64: "udpDataBytesWindow" => udp_data.window_delta,
+        u64: "udpFecBytesWindow" => udp_fec.window_delta,
+        u64: "tcpBytesReceived" => tcp_total.cumulative,
+        u64: "tcpBytesSent" => diag.tcp_bytes_sent_total,
+        u64: "tcpBytesWindow" => tcp_total.window_delta,
+        u64: "tcpFallbackFrames" => tcp_fallback.cumulative,
+        u64: "tcpFallbackFramesWindow" => tcp_fallback.window_delta,
+        u64: "tcpVideoFrames" => tcp_video_frames.cumulative,
+        u64: "tcpVideoFramesWindow" => tcp_video_frames.window_delta,
+        f64_2: "measuredBitrateKbps" => window_bitrate_kbps(&measured_rx),
+        u64: "targetBitrateKbps" => diag.target_bitrate_kbps,
+        str: "targetBitrateSource" => &diag.target_bitrate_source,
+        u64: "recoveryRequests" => recovery.requests,
+        u64: "recoveryPeerRequests" => recovery.peer_requests,
+        u64: "recoveryCongestionRequests" => recovery.congestion_requests,
+        u64: "recoveryClientRequests" => recovery.client_requests,
+        u64: "recoveryCompleted" => recovery.completed,
+        u64: "recoverySuperseded" => recovery.superseded,
+        u64: "recoveryPending" => recovery.pending,
+        u64: "recoveryLastWaitNs" => recovery.last_wait_ns,
+        u64: "recoveryMaxWaitNs" => recovery.max_wait_ns,
+        u64: "recoveryEpoch" => recovery.epoch,
+        str: "recoveryLastSource" => &recovery.last_source,
+        u64: "idrCooldownRejects" => diag.idr_cooldown_rejects,
+        bool: "lastDisconnectValid" => diag.last_disconnect.valid,
+        str: "lastDisconnectReason" => &diag.last_disconnect.reason,
+        u64: "lastDisconnectGeneration" => diag.last_disconnect.generation,
+        u64: "lastDisconnectLinkId" => diag.last_disconnect.link_id,
+        u64: "lastDisconnectAtUnixMs" => diag.last_disconnect.at_unix_ms,
+        u64: "reconnectAttempts" => diag.reconnect.attempts,
+        u64: "reconnectCompleted" => diag.reconnect.completed,
+        u64: "reconnectLastDurationMs" => diag.reconnect.last_duration_ms,
+        u64: "reconnectMaxDurationMs" => diag.reconnect.max_duration_ms,
+        str: "reconnectLastSource" => &diag.reconnect.last_source
     );
 
     // Nested HarmonyOS performance object (UiModels.ets)
@@ -2027,5 +1460,58 @@ mod harmony_perf_diag_parity_tests {
         ] {
             assert!(json.contains(token), "missing {token} in {json}");
         }
+    }
+
+    #[test]
+    fn unified_and_performance_json_exact_fingerprint() {
+        fn fnv1a(text: &str) -> u64 {
+            let mut hash: u64 = 0xcbf29ce484222325;
+            for &b in text.as_bytes() {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            hash
+        }
+
+        let mut diagnostics = MobilePerformanceDiagnostics::new(1000);
+        diagnostics.observe_generation(2, 1000);
+        diagnostics.observe_stream(42, 1000);
+        diagnostics.observe_receive(120, 1000);
+        diagnostics.observe_submit(118, 1100);
+        diagnostics.observe_render(117, 1200);
+        diagnostics.observe_keyframes(5, 1300);
+        diagnostics.observe_mft_congestion(2, 1400);
+        diagnostics.observe_idr_reject(1, 1500);
+        diagnostics.observe_unrecoverable(1, 1600);
+        diagnostics.observe_udp_bytes(9000, 7000, 2000, 1700);
+        diagnostics.observe_udp_datagrams(60, 55);
+        diagnostics.observe_tcp_bytes(4000, 8000, 3, 1800);
+        diagnostics.observe_target_bitrate_kbps(20_000);
+        diagnostics.observe_measured_rx_bytes(120_000, 2000);
+        diagnostics.observe_measured_rx_bytes(150_000, 600_000_000);
+        diagnostics.observe_lan_bitrate_kbps(12_500);
+        diagnostics.observe_recovery_request(RecoveryRequestSource::PeerRequest, 1, 2000);
+        diagnostics.note_disconnect("test \"reason\",\n换行", 3, 7, 999_888);
+        diagnostics.note_reconnect_attempt("manual", 123_456);
+        diagnostics.observe_decoder_jitter(DecoderJitterTracker::new(5_000_000_000).snapshot());
+        diagnostics.observe_decoder_queue_metrics(1.25, 4.5, 3, 2.75);
+
+        let fields = RuntimeSnapshotFields {
+            state: "streaming \"ok\" 中文".to_owned(),
+            frames: 1234,
+            work_mode: 2,
+            mic_rms_level: 0.1234,
+            audio_fill_ms: 15.678,
+            lan_rtt_ms: 3.456,
+            consecutive_render_stalls: -3,
+            ..RuntimeSnapshotFields::default()
+        };
+        let now_ns = 700_000_000;
+        let perf_json = diagnostics.to_performance_json(now_ns);
+        let snap_json = serialize_unified_snapshot_json(&fields, &diagnostics, now_ns);
+        assert_eq!(perf_json.len(), 2365);
+        assert_eq!(fnv1a(&perf_json), 0xa89c75f52782bbb);
+        assert_eq!(snap_json.len(), 7191);
+        assert_eq!(fnv1a(&snap_json), 0xd484b10fe72c6d55);
     }
 }

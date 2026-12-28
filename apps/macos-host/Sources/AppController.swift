@@ -136,60 +136,28 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             self.autoVirtualDisplay = true
         }
-        if UserDefaults.standard.object(forKey: Self.windowSnapbackPreference) != nil {
-            self.windowSnapbackEnabled = UserDefaults.standard.bool(forKey: Self.windowSnapbackPreference)
-        } else {
-            self.windowSnapbackEnabled = true
-        }
-        if let rawPos = UserDefaults.standard.string(forKey: Self.positionPreference),
-           let parsedPos = DisplayPosition(rawValue: rawPos) {
-            self.displayPosition = parsedPos
+        self.windowSnapbackEnabled = prefBool(Self.windowSnapbackPreference, default: true)
+        if let pos: DisplayPosition = prefEnum(Self.positionPreference) {
+            self.displayPosition = pos
         }
 
-        if UserDefaults.standard.object(forKey: Self.inputPreference) != nil {
-            self.allowInput = UserDefaults.standard.bool(forKey: Self.inputPreference)
-        } else {
-            self.allowInput = true
-        }
-        if UserDefaults.standard.object(forKey: Self.clipboardSyncPreference) != nil {
-            self.clipboardSyncEnabled = UserDefaults.standard.bool(forKey: Self.clipboardSyncPreference)
-        } else {
-            self.clipboardSyncEnabled = true
-        }
+        self.allowInput = prefBool(Self.inputPreference, default: true)
+        self.clipboardSyncEnabled = prefBool(Self.clipboardSyncPreference, default: true)
         if let savedAudioTargets = UserDefaults.standard.stringArray(forKey: Self.audioTargetsPreference) {
             self.audioTargetDeviceIDs = Set(savedAudioTargets)
         }
-        if UserDefaults.standard.object(forKey: Self.audioMuteHostPreference) != nil {
-            self.audioMuteHost = UserDefaults.standard.bool(forKey: Self.audioMuteHostPreference)
-        }
-        if UserDefaults.standard.object(forKey: Self.autoSwitchDefaultInputPreference) != nil {
-            self.autoSwitchDefaultInputForVirtualMic = UserDefaults.standard.bool(forKey: Self.autoSwitchDefaultInputPreference)
-        } else {
-            self.autoSwitchDefaultInputForVirtualMic = true
-        }
-        if let rawMode = UserDefaults.standard.string(forKey: Self.touchModePreference),
-           let parsedMode = TouchInputMode(rawValue: rawMode) {
-            self.touchInputMode = parsedMode
+        self.audioMuteHost = prefBool(Self.audioMuteHostPreference, default: false)
+        self.autoSwitchDefaultInputForVirtualMic = prefBool(Self.autoSwitchDefaultInputPreference, default: true)
+        if let mode: TouchInputMode = prefEnum(Self.touchModePreference) {
+            self.touchInputMode = mode
         }
         self.multiFingerGestureMode = MultiFingerGestureMode.load()
         InputInjector.mode = self.touchInputMode
         InputInjector.multiFingerGestureMode = self.multiFingerGestureMode
         self.touchCapability = InputInjector.refreshCapability()
-        if UserDefaults.standard.object(forKey: Self.autoStartPreference) != nil {
-            self.autoStartService = UserDefaults.standard.bool(forKey: Self.autoStartPreference)
-        } else {
-            self.autoStartService = true
-        }
-        if UserDefaults.standard.object(forKey: Self.autoConnectOnPlugPreference) != nil {
-            self.autoConnectOnPlug = UserDefaults.standard.bool(forKey: Self.autoConnectOnPlugPreference)
-        } else {
-            self.autoConnectOnPlug = true
-        }
-        if UserDefaults.standard.object(forKey: Self.lanEnabledPreference) != nil {
-            self.lanEnabled = UserDefaults.standard.bool(forKey: Self.lanEnabledPreference)
-        } else {
-            self.lanEnabled = true
-        }
+        self.autoStartService = prefBool(Self.autoStartPreference, default: true)
+        self.autoConnectOnPlug = prefBool(Self.autoConnectOnPlugPreference, default: true)
+        self.lanEnabled = prefBool(Self.lanEnabledPreference, default: true)
         if UserDefaults.standard.object(forKey: Self.pointerSpeedGainPreference) != nil {
             let savedGain = UserDefaults.standard.double(forKey: Self.pointerSpeedGainPreference)
             self.pointerSpeedGain = savedGain.isFinite ? max(0.5, min(2.0, savedGain)) : 1.0
@@ -201,26 +169,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             from: .standard,
             key: Self.idleFrameRatePolicyPreference
         )
-        if let rawPreset = UserDefaults.standard.string(forKey: PerformancePreferencePreset.userDefaultsKey),
-           let parsedPreset = PerformancePreferencePreset(rawValue: rawPreset) {
-            self.performancePreset = parsedPreset
+        if let preset: PerformancePreferencePreset = prefEnum(PerformancePreferencePreset.userDefaultsKey) {
+            self.performancePreset = preset
         }
-        if let rawOverrides = UserDefaults.standard.dictionary(forKey: PerformancePreferencePreset.deviceOverridesKey) as? [String: String] {
-            var map: [String: PerformancePreferencePreset] = [:]
-            for (k, v) in rawOverrides {
-                if let parsed = PerformancePreferencePreset(rawValue: v) {
-                    map[k] = parsed
-                }
-            }
+        if let map: [String: PerformancePreferencePreset] = prefEnumMap(PerformancePreferencePreset.deviceOverridesKey) {
             self.devicePresetOverrides = map
         }
-        if let rawPriorities = UserDefaults.standard.dictionary(forKey: DevicePriorityTier.userDefaultsKey) as? [String: String] {
-            var map: [String: DevicePriorityTier] = [:]
-            for (k, v) in rawPriorities {
-                if let parsed = DevicePriorityTier(rawValue: v) {
-                    map[k] = parsed
-                }
-            }
+        if let map: [String: DevicePriorityTier] = prefEnumMap(DevicePriorityTier.userDefaultsKey) {
             self.devicePriorityTiers = map
         }
         super.init()
@@ -380,6 +335,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func suspendActiveCaptureForPowerPolicy() {
+        for channel in allActiveChannelsSorted() {
+            channel.cancelCaptureRecoveryTask(resetRetry: true)
+            if channel.captureWanted && videoEnabled && !channel.removedFromBridge {
+                channel.capturePausedForSystemState = true
+            }
+            if channel.capture != nil {
+                stopCapture(for: channel, destroyAutoDisplay: false)
+            }
+        }
+    }
+
     func handlePowerEvent(_ source: MacPowerEventSource) {
         let transition = powerPolicy.apply(source)
         syncPowerKeepAlive()
@@ -401,18 +368,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if powerPolicy.isCaptureSuspended {
                 wakeDebounceWorkItem?.cancel()
                 wakeDebounceWorkItem = nil
-                for channel in allActiveChannelsSorted() {
-                    channel.captureRecoveryTask?.cancel()
-                    channel.captureRecoveryTask = nil
-                    channel.captureRetryCount = 0
-                    channel.captureError = nil
-                    if channel.captureWanted && videoEnabled && !channel.removedFromBridge {
-                        channel.capturePausedForSystemState = true
-                    }
-                    if channel.capture != nil {
-                        stopCapture(for: channel, destroyAutoDisplay: false)
-                    }
-                }
+                suspendActiveCaptureForPowerPolicy()
             }
             syncWindow()
 
@@ -430,18 +386,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             syncMomentumTimer()
             syncClipboardSyncCoordinator()
             if powerPolicy.isCaptureSuspended {
-                for channel in allActiveChannelsSorted() {
-                    channel.captureRecoveryTask?.cancel()
-                    channel.captureRecoveryTask = nil
-                    channel.captureRetryCount = 0
-                    channel.captureError = nil
-                    if channel.captureWanted && videoEnabled && !channel.removedFromBridge {
-                        channel.capturePausedForSystemState = true
-                    }
-                    if channel.capture != nil {
-                        stopCapture(for: channel, destroyAutoDisplay: false)
-                    }
-                }
+                suspendActiveCaptureForPowerPolicy()
             }
             syncWindow()
 
@@ -564,10 +509,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let capture = channel.capture {
                 capture.requestKeyframe()
             } else if !channel.captureStarting && cachedScreenPermission {
-                channel.captureRecoveryTask?.cancel()
-                channel.captureRecoveryTask = nil
-                channel.captureRetryCount = 0
-                channel.captureError = nil
+                channel.cancelCaptureRecoveryTask(resetRetry: true)
                 Task { @MainActor in
                     await self.startCaptureIfNeeded(for: channel)
                 }
@@ -721,6 +663,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSLog("DeskMate error: %@", message)
         DispatchQueue.main.async { [weak self] in
             self?.syncWindow()
+        }
+    }
+}
+
+private func prefEnum<T: RawRepresentable>(_ key: String) -> T? where T.RawValue == String {
+    UserDefaults.standard.string(forKey: key).flatMap { T(rawValue: $0) }
+}
+
+private func prefBool(_ key: String, default fallback: Bool) -> Bool {
+    let defaults = UserDefaults.standard
+    guard defaults.object(forKey: key) != nil else { return fallback }
+    return defaults.bool(forKey: key)
+}
+
+private func prefEnumMap<T: RawRepresentable>(_ key: String) -> [String: T]? where T.RawValue == String {
+    guard let raw = UserDefaults.standard.dictionary(forKey: key) as? [String: String] else { return nil }
+    return raw.reduce(into: [:]) { result, entry in
+        if let value = T(rawValue: entry.value) {
+            result[entry.key] = value
         }
     }
 }

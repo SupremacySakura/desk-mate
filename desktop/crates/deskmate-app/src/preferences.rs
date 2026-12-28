@@ -132,6 +132,23 @@ impl PerformancePreferencePreset {
             Self::Custom => "自定义",
         }
     }
+
+    pub fn wire_id(self) -> &'static str {
+        match self {
+            Self::SmartBalanced => "smart_balanced",
+            Self::TextOffice => "text_office",
+            Self::LowLatency => "low_latency",
+            Self::HighQuality => "high_quality",
+            Self::PowerSaver => "power_saver",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn from_wire_id(raw: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|preset| preset.wire_id() == raw.trim().to_ascii_lowercase())
+    }
 }
 
 /// Per-device scheduling priority tier (does not affect input focus or trust).
@@ -152,6 +169,22 @@ impl DevicePriorityTier {
             Self::Auto => "自动",
             Self::Prioritized => "优先保证此设备",
             Self::Background => "后台辅助设备",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::Prioritized => "优先",
+            Self::Background => "后台",
+        }
+    }
+
+    pub fn wire_id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Prioritized => "prioritized",
+            Self::Background => "background",
         }
     }
 }
@@ -308,20 +341,37 @@ impl PreferenceResolver {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_with_field<T: Clone>(
+        field: DevicePreferenceField,
+        session_override: Option<T>,
+        device_val: Option<T>,
+        global_val: Option<T>,
+        default_val: T,
+        constraint: Option<RuntimeConstraint<T>>,
+    ) -> ResolvedPreference<T> {
+        Self::resolve(
+            session_override,
+            device_val,
+            global_val,
+            default_val,
+            field.apply_timing(),
+            constraint,
+        )
+    }
+
     pub fn resolve_transport(
         global: &HostPreferencesV2,
         device: Option<&PairedDeviceV2>,
         session_override: Option<String>,
         constraint: Option<RuntimeConstraint<String>>,
     ) -> ResolvedPreference<String> {
-        let device_val = device.and_then(|d| d.preferred_transport.clone());
-        let global_val = global.transport_order.first().cloned();
-        Self::resolve(
+        Self::resolve_with_field(
+            DevicePreferenceField::PreferredTransport,
             session_override,
-            device_val,
-            global_val,
+            device.and_then(|d| d.preferred_transport.clone()),
+            global.transport_order.first().cloned(),
             "usb_ip".to_string(),
-            DevicePreferenceField::PreferredTransport.apply_timing(),
             constraint,
         )
     }
@@ -332,13 +382,12 @@ impl PreferenceResolver {
         session_override: Option<PerformancePreferencePreset>,
         constraint: Option<RuntimeConstraint<PerformancePreferencePreset>>,
     ) -> ResolvedPreference<PerformancePreferencePreset> {
-        let device_val = device.and_then(|d| d.preferred_performance_preset);
-        Self::resolve(
+        Self::resolve_with_field(
+            DevicePreferenceField::PreferredPerformancePreset,
             session_override,
-            device_val,
+            device.and_then(|d| d.preferred_performance_preset),
             Some(global.performance_preset),
             PerformancePreferencePreset::SmartBalanced,
-            DevicePreferenceField::PreferredPerformancePreset.apply_timing(),
             constraint,
         )
     }
@@ -348,13 +397,12 @@ impl PreferenceResolver {
         session_override: Option<DevicePriorityTier>,
         constraint: Option<RuntimeConstraint<DevicePriorityTier>>,
     ) -> ResolvedPreference<DevicePriorityTier> {
-        let device_val = device.and_then(|d| d.preferred_priority_tier);
-        Self::resolve(
+        Self::resolve_with_field(
+            DevicePreferenceField::PreferredPriorityTier,
             session_override,
-            device_val,
+            device.and_then(|d| d.preferred_priority_tier),
             None,
             DevicePriorityTier::Auto,
-            DevicePreferenceField::PreferredPriorityTier.apply_timing(),
             constraint,
         )
     }
@@ -365,14 +413,12 @@ impl PreferenceResolver {
         session_override: Option<bool>,
         constraint: Option<RuntimeConstraint<bool>>,
     ) -> ResolvedPreference<bool> {
-        let device_val = device.and_then(|d| d.preferred_audio_enabled);
-        let global_val = Some(global.audio_follow_global);
-        Self::resolve(
+        Self::resolve_with_field(
+            DevicePreferenceField::PreferredAudioEnabled,
             session_override,
-            device_val,
-            global_val,
+            device.and_then(|d| d.preferred_audio_enabled),
+            Some(global.audio_follow_global),
             true,
-            DevicePreferenceField::PreferredAudioEnabled.apply_timing(),
             constraint,
         )
     }
@@ -383,15 +429,14 @@ impl PreferenceResolver {
         session_override: Option<String>,
         constraint: Option<RuntimeConstraint<String>>,
     ) -> ResolvedPreference<String> {
-        let device_val = device.and_then(|d| d.preferred_mirror_source.clone());
         let global_val = (!global.preferred_monitor_name.trim().is_empty())
             .then(|| global.preferred_monitor_name.clone());
-        Self::resolve(
+        Self::resolve_with_field(
+            DevicePreferenceField::PreferredMirrorSource,
             session_override,
-            device_val,
+            device.and_then(|d| d.preferred_mirror_source.clone()),
             global_val,
             String::new(),
-            DevicePreferenceField::PreferredMirrorSource.apply_timing(),
             constraint,
         )
     }
@@ -401,16 +446,13 @@ impl PreferenceResolver {
         session_override: Option<i32>,
         constraint: Option<RuntimeConstraint<i32>>,
     ) -> ResolvedPreference<i32> {
-        let device_val = device.and_then(|d| d.preferred_work_mode);
-        let fallback = device
-            .and_then(|d| d.last_successful_work_mode)
-            .unwrap_or(1);
-        Self::resolve(
+        let fallback = device.and_then(|d| d.last_successful_work_mode).unwrap_or(1);
+        Self::resolve_with_field(
+            DevicePreferenceField::PreferredWorkMode,
             session_override,
-            device_val,
+            device.and_then(|d| d.preferred_work_mode),
             None,
             fallback,
-            DevicePreferenceField::PreferredWorkMode.apply_timing(),
             constraint,
         )
     }
@@ -421,15 +463,14 @@ impl PreferenceResolver {
         session_override: Option<String>,
         constraint: Option<RuntimeConstraint<String>>,
     ) -> ResolvedPreference<String> {
-        let device_val = device.and_then(|d| d.preferred_position.clone());
-        let global_val = (!global.default_position.trim().is_empty())
-            .then(|| global.default_position.clone());
-        Self::resolve(
+        let global_val =
+            (!global.default_position.trim().is_empty()).then(|| global.default_position.clone());
+        Self::resolve_with_field(
+            DevicePreferenceField::PreferredPosition,
             session_override,
-            device_val,
+            device.and_then(|d| d.preferred_position.clone()),
             global_val,
             "right".to_string(),
-            DevicePreferenceField::PreferredPosition.apply_timing(),
             constraint,
         )
     }
@@ -439,13 +480,12 @@ impl PreferenceResolver {
         session_override: Option<String>,
         constraint: Option<RuntimeConstraint<String>>,
     ) -> ResolvedPreference<String> {
-        let device_val = device.and_then(|d| d.preferred_scale_preset.clone());
-        Self::resolve(
+        Self::resolve_with_field(
+            DevicePreferenceField::PreferredScalePreset,
             session_override,
-            device_val,
+            device.and_then(|d| d.preferred_scale_preset.clone()),
             None,
             "default".to_string(),
-            DevicePreferenceField::PreferredScalePreset.apply_timing(),
             constraint,
         )
     }
@@ -455,13 +495,12 @@ impl PreferenceResolver {
         session_override: Option<u16>,
         constraint: Option<RuntimeConstraint<u16>>,
     ) -> ResolvedPreference<u16> {
-        let device_val = device.and_then(|d| d.custom_bitrate_mbps);
-        Self::resolve(
+        Self::resolve_with_field(
+            DevicePreferenceField::CustomBitrateMbps,
             session_override,
-            device_val,
+            device.and_then(|d| d.custom_bitrate_mbps),
             None,
             0, // 0 = auto bitrate in wire protocol
-            DevicePreferenceField::CustomBitrateMbps.apply_timing(),
             constraint,
         )
     }
@@ -472,9 +511,7 @@ impl PreferenceResolver {
 pub fn clear_device_override(device: &mut PairedDeviceV2, field: DevicePreferenceField) -> bool {
     match field {
         DevicePreferenceField::PreferredTransport => device.preferred_transport.take().is_some(),
-        DevicePreferenceField::PreferredAudioEnabled => {
-            device.preferred_audio_enabled.take().is_some()
-        }
+        DevicePreferenceField::PreferredAudioEnabled => device.preferred_audio_enabled.take().is_some(),
         DevicePreferenceField::PreferredPerformancePreset => {
             device.preferred_performance_preset.take().is_some()
         }
@@ -486,9 +523,7 @@ pub fn clear_device_override(device: &mut PairedDeviceV2, field: DevicePreferenc
         }
         DevicePreferenceField::PreferredWorkMode => device.preferred_work_mode.take().is_some(),
         DevicePreferenceField::PreferredPosition => device.preferred_position.take().is_some(),
-        DevicePreferenceField::PreferredScalePreset => {
-            device.preferred_scale_preset.take().is_some()
-        }
+        DevicePreferenceField::PreferredScalePreset => device.preferred_scale_preset.take().is_some(),
         DevicePreferenceField::CustomBitrateMbps => device.custom_bitrate_mbps.take().is_some(),
     }
 }
@@ -810,21 +845,13 @@ impl InputShareAuthorizationStore {
         identity_strength: DeviceIdentityStrength,
         trusted_fingerprint: Option<&str>,
     ) -> Option<InputShareGrantScope> {
-        if let Some(once) = self.once_grants.get(device_id) {
-            if once.session_gen == session_gen {
-                return Some(InputShareGrantScope::Once);
-            }
-        }
-        if identity_strength != DeviceIdentityStrength::VerifiedStable {
-            return None;
-        }
-        let fp = trusted_fingerprint.map(str::trim).filter(|s| !s.is_empty())?;
-        let grant = self.always_grants.get(device_id)?;
-        if grant.trusted_fingerprint == fp {
-            Some(InputShareGrantScope::Always)
-        } else {
-            None
-        }
+        self.matching_grant(
+            device_id,
+            session_gen,
+            identity_strength,
+            trusted_fingerprint,
+        )
+        .map(|(scope, _)| scope)
     }
 
     /// Returns the active `auth_gen` for `device_id` if authorized.
@@ -835,9 +862,25 @@ impl InputShareAuthorizationStore {
         identity_strength: DeviceIdentityStrength,
         trusted_fingerprint: Option<&str>,
     ) -> Option<u64> {
+        self.matching_grant(
+            device_id,
+            session_gen,
+            identity_strength,
+            trusted_fingerprint,
+        )
+        .map(|(_, auth_gen)| auth_gen)
+    }
+
+    fn matching_grant(
+        &self,
+        device_id: &str,
+        session_gen: u64,
+        identity_strength: DeviceIdentityStrength,
+        trusted_fingerprint: Option<&str>,
+    ) -> Option<(InputShareGrantScope, u64)> {
         if let Some(once) = self.once_grants.get(device_id) {
             if once.session_gen == session_gen {
-                return Some(once.auth_gen);
+                return Some((InputShareGrantScope::Once, once.auth_gen));
             }
         }
         if identity_strength != DeviceIdentityStrength::VerifiedStable {
@@ -845,7 +888,8 @@ impl InputShareAuthorizationStore {
         }
         let fp = trusted_fingerprint.map(str::trim).filter(|s| !s.is_empty())?;
         let grant = self.always_grants.get(device_id)?;
-        (grant.trusted_fingerprint == fp).then_some(grant.auth_gen)
+        (grant.trusted_fingerprint == fp)
+            .then_some((InputShareGrantScope::Always, grant.auth_gen))
     }
 
     /// Immediately removes both in-memory and persisted grants for `device_id`

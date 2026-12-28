@@ -99,6 +99,17 @@ enum DisplaySessionError: Error, CustomStringConvertible {
 }
 
 enum DisplayInventory {
+    private static func screenNamesByDisplayID() -> [UInt32: String] {
+        Dictionary(
+            uniqueKeysWithValues: NSScreen.screens.compactMap { screen in
+                guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+                    return nil
+                }
+                return (num.uint32Value, screen.localizedName)
+            }
+        )
+    }
+
     static func onlineDisplayIDs() -> [UInt32] {
         var count: UInt32 = 0
         guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else {
@@ -182,14 +193,7 @@ enum DisplayInventory {
             let targetID = s.displayID ?? s.mirrorSourceDisplayID ?? mainID
             mirroredByDisplayID[targetID, default: []].append(s.deviceName)
         }
-        let screenNamesByID: [UInt32: String] = Dictionary(
-            uniqueKeysWithValues: NSScreen.screens.compactMap { screen in
-                guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
-                    return nil
-                }
-                return (num.uint32Value, screen.localizedName)
-            }
-        )
+        let screenNamesByID = screenNamesByDisplayID()
 
         var rawItems: [TopologyDisplayItem] = []
         for id in activeIDs {
@@ -260,14 +264,7 @@ enum DisplayInventory {
 
     static func physicalDisplays(excluding excludedIDs: Set<UInt32> = []) -> [PhysicalDisplayChoice] {
         let mainID = CGMainDisplayID()
-        let screenNamesByID: [UInt32: String] = Dictionary(
-            uniqueKeysWithValues: NSScreen.screens.compactMap { screen in
-                guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
-                    return nil
-                }
-                return (num.uint32Value, screen.localizedName)
-            }
-        )
+        let screenNamesByID = screenNamesByDisplayID()
         var result: [PhysicalDisplayChoice] = []
         for id in onlineDisplayIDs() {
             if excludedIDs.contains(id) { continue }

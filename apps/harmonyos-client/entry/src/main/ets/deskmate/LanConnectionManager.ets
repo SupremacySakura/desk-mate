@@ -289,6 +289,14 @@ export class LanConnectionManager {
     }
   }
 
+  private trustedFingerprints(context: common.UIAbilityContext | undefined): Set<string> {
+    const trustedFps: Set<string> = new Set<string>();
+    for (const host of this.getTrustedHosts(context)) {
+      trustedFps.add(host.fingerprint);
+    }
+    return trustedFps;
+  }
+
   private parseDiscoveredHosts(
     raw: string,
     trustedFps: Set<string>
@@ -399,11 +407,7 @@ export class LanConnectionManager {
     context: common.UIAbilityContext | undefined,
     timeoutMs: number = 650
   ): Array<DiscoveredLanHost> {
-    const trustedList: Array<TrustedLanHost> = this.getTrustedHosts(context);
-    const trustedFps: Set<string> = new Set<string>();
-    for (let i: number = 0; i < trustedList.length; i++) {
-      trustedFps.add(trustedList[i].fingerprint);
-    }
+    const trustedFps: Set<string> = this.trustedFingerprints(context);
     try {
       const hintsJson: string = this.collectLocalNetHintsJson();
       let raw: string = '';
@@ -422,11 +426,7 @@ export class LanConnectionManager {
     context: common.UIAbilityContext | undefined,
     timeoutMs: number = 650
   ): Promise<Array<DiscoveredLanHost>> {
-    const trustedList: Array<TrustedLanHost> = this.getTrustedHosts(context);
-    const trustedFps: Set<string> = new Set<string>();
-    for (let i: number = 0; i < trustedList.length; i++) {
-      trustedFps.add(trustedList[i].fingerprint);
-    }
+    const trustedFps: Set<string> = this.trustedFingerprints(context);
     try {
       const hintsJson: string = this.collectLocalNetHintsJson();
       let raw: string = '';
@@ -450,11 +450,7 @@ export class LanConnectionManager {
     if (trimmedIp.length === 0) {
       return [];
     }
-    const trustedList: Array<TrustedLanHost> = this.getTrustedHosts(context);
-    const trustedFps: Set<string> = new Set<string>();
-    for (let i: number = 0; i < trustedList.length; i++) {
-      trustedFps.add(trustedList[i].fingerprint);
-    }
+    const trustedFps: Set<string> = this.trustedFingerprints(context);
     try {
       const raw: string = await native.probeLanHostAsync(trimmedIp, timeoutMs);
       return this.parseDiscoveredHosts(raw, trustedFps);

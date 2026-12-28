@@ -495,21 +495,7 @@ class Win32TouchInputSink final : public TouchInputSink {
         (void)SetCursorPos(x, y);
       }
     }
-    bool ok = true;
-    if (delta_y != 0) {
-      INPUT v{};
-      v.type = INPUT_MOUSE;
-      v.mi.dwFlags = MOUSEEVENTF_WHEEL;
-      v.mi.mouseData = static_cast<DWORD>(delta_y);
-      ok = ok && (SendInput(1, &v, sizeof(v)) == 1);
-    }
-    if (delta_x != 0) {
-      INPUT h{};
-      h.type = INPUT_MOUSE;
-      h.mi.dwFlags = MOUSEEVENTF_HWHEEL;
-      h.mi.mouseData = static_cast<DWORD>(delta_x);
-      ok = ok && (SendInput(1, &h, sizeof(h)) == 1);
-    }
+    bool ok = send_wheel_inputs(delta_x, delta_y);
     if (!ok) {
       handle_signal_a_failure(GetLastError(), x != 0 || y != 0, x, y);
     }
@@ -632,21 +618,7 @@ class Win32TouchInputSink final : public TouchInputSink {
   }
 
   bool post_wheel_delta(int delta_x, int delta_y) override {
-    bool ok = true;
-    if (delta_y != 0) {
-      INPUT v{};
-      v.type = INPUT_MOUSE;
-      v.mi.dwFlags = MOUSEEVENTF_WHEEL;
-      v.mi.mouseData = static_cast<DWORD>(delta_y);
-      ok = ok && (SendInput(1, &v, sizeof(v)) == 1);
-    }
-    if (delta_x != 0) {
-      INPUT h{};
-      h.type = INPUT_MOUSE;
-      h.mi.dwFlags = MOUSEEVENTF_HWHEEL;
-      h.mi.mouseData = static_cast<DWORD>(delta_x);
-      ok = ok && (SendInput(1, &h, sizeof(h)) == 1);
-    }
+    bool ok = send_wheel_inputs(delta_x, delta_y);
     if (!ok) {
       handle_signal_a_failure(GetLastError(), false, 0, 0);
     }
@@ -1182,6 +1154,25 @@ class Win32TouchInputSink final : public TouchInputSink {
   bool pen_in_contact_{false};
   int pen_last_x_{0};
   int pen_last_y_{0};
+  bool send_wheel_inputs(int delta_x, int delta_y) {
+    bool ok = true;
+    if (delta_y != 0) {
+      INPUT v{};
+      v.type = INPUT_MOUSE;
+      v.mi.dwFlags = MOUSEEVENTF_WHEEL;
+      v.mi.mouseData = static_cast<DWORD>(delta_y);
+      ok = ok && (SendInput(1, &v, sizeof(v)) == 1);
+    }
+    if (delta_x != 0) {
+      INPUT h{};
+      h.type = INPUT_MOUSE;
+      h.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+      h.mi.mouseData = static_cast<DWORD>(delta_x);
+      ok = ok && (SendInput(1, &h, sizeof(h)) == 1);
+    }
+    return ok;
+  }
+
   void handle_signal_a_failure(DWORD err, bool has_point, int screen_x,
                                int screen_y) {
     if (uipi_.self_elevated || !uipi_.on_blocked ||

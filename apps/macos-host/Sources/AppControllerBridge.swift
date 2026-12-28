@@ -406,10 +406,8 @@ extension AppController {
             applySnapshot(linkSnap, to: channel)
         }
 
-        if let selectedLinkID, channels[selectedLinkID] == nil {
-            self.selectedLinkID = channels.keys.sorted().first
-        } else if selectedLinkID == nil {
-            self.selectedLinkID = channels.keys.sorted().first
+        if selectedLinkID.flatMap({ channels[$0] }) == nil {
+            selectedLinkID = channels.keys.sorted().first
         }
         syncClipboardSyncCoordinator()
     }
@@ -1196,12 +1194,8 @@ extension AppController {
             if effectiveCapture >= 0 {
                 channel.captureWanted = effectiveCapture != 0
                 if channel.captureWanted {
-                    channel.destroyDisplayTask?.cancel()
-                    channel.destroyDisplayTask = nil
-                    channel.captureRecoveryTask?.cancel()
-                    channel.captureRecoveryTask = nil
-                    channel.captureRetryCount = 0
-                    channel.captureError = nil
+                    channel.cancelDestroyDisplayTask()
+                    channel.cancelCaptureRecoveryTask(resetRetry: true)
                     self.fatalError = nil
                     if self.powerPolicy.isCaptureSuspended || self.wakeDebounceWorkItem != nil {
                         channel.capturePausedForSystemState = true
@@ -1431,7 +1425,7 @@ extension AppController {
     func updateLiveMetrics(for channel: DeviceChannel) {
         let now = ProcessInfo.processInfo.systemUptime
         let snap = channel.lastBridgeLinkSnapshot
-        let streamKey = "\(channel.linkID):\(snap?.sessionGeneration ?? 0):\(snap?.lanDiagVideoStreamId ?? 0):\(snap?.lanDiagKeyEpoch ?? 0):\((snap?.isLan ?? false) ? "lan" : "usb")"
+        let streamKey = perfStreamKey(for: channel.linkID, snap: snap)
         let encoded = channel.capture?.encodedFrameCount ?? 0
         if !channel.lastMetricStreamKey.isEmpty && channel.lastMetricStreamKey != streamKey {
             channel.liveFps = 0
@@ -1649,5 +1643,11 @@ extension AppController {
             }
             if penCount < Int32(penBuffer.count) { break }
         }
+    }
+
+    func perfStreamKey(for linkID: UInt64, snap: BridgeLinkSnapshot?) -> String {
+        let isLan = (snap?.isLan ?? false) ? "lan" : "usb"
+        return "\(linkID):\(snap?.sessionGeneration ?? 0):\(snap?.lanDiagVideoStreamId ?? 0):" +
+            "\(snap?.lanDiagKeyEpoch ?? 0):\(isLan)"
     }
 }

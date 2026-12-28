@@ -131,21 +131,13 @@ class ClipboardReassembler {
 }
 
 [[nodiscard]] inline Result<std::vector<std::uint8_t>>
-encode_clipboard_sync_chunk(const ClipboardSyncChunk& chunk) {
+encode_clipboard_sync_chunk(const ClipboardSyncChunk& chunk)  {
   const DmClipboardSyncChunk c{chunk.encoding_version,
-                               chunk.flags,
-                               chunk.chunk_index,
-                               chunk.chunk_total,
-                               chunk.transfer_id,
-                               chunk.total_utf8_bytes,
-                               chunk.content_hash32,
+                               chunk.flags, chunk.chunk_index,
+                               chunk.chunk_total, chunk.transfer_id,
+                               chunk.total_utf8_bytes, chunk.content_hash32,
                                cabi_detail::to_slice(chunk.utf8_chunk)};
-  cabi_detail::OwnedBytesGuard out;
-  const DmProtoError err = dm_proto_encode_clipboard_sync_chunk(&c, &out.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
-  }
-  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+  return detail::encode_bytes(dm_proto_encode_clipboard_sync_chunk, &c);
 }
 
 [[nodiscard]] inline Result<ClipboardSyncChunk> decode_clipboard_sync_chunk(

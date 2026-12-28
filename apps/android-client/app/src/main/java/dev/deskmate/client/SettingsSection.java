@@ -815,13 +815,7 @@ final class SettingsSection {
                     () -> buildAppearanceGroup(activity, p, card, s, cb, compact));
                 SettingsRows.addDivider(activity, p, card);
                 addTaggedSection(activity, p, card, "default_work_mode",
-                    () -> SettingsRows.addDisclosureRow(
-                        activity, p, card,
-                        "连接后默认进入模式",
-                        DefaultConnectModePolicy.preferenceTitle(s.defaultConnectMode),
-                        s.defaultConnectExpanded,
-                        cb::onToggleDefaultConnectExpanded,
-                        s.defaultConnectExpanded ? buildDefaultConnectPanel(activity, p, s, cb, compact) : null));
+                    () -> addDefaultConnectDisclosure(activity, p, card, s, cb, compact));
                 SettingsRows.addDivider(activity, p, card);
                 addTaggedSection(activity, p, card, "update",
                     () -> buildAboutGroup(activity, p, card, s, cb, compact));
@@ -829,17 +823,7 @@ final class SettingsSection {
 
             case CONNECTION:
                 addTaggedSection(activity, p, card, "lan_direct",
-                    () -> SettingsRows.addPillSegmentRow(
-                        activity, p, card, "局域网 UDP + FEC 抗抖动", "仅私网传输 · 零公网外联",
-                        new String[] {
-                            String.valueOf(LanClientPolicy.FEC_AUTO),
-                            String.valueOf(LanClientPolicy.FEC_HIGH),
-                            String.valueOf(LanClientPolicy.FEC_OFF)
-                        },
-                        new String[] { "自动", "高抗丢包", "关闭" },
-                        String.valueOf(LanClientPolicy.normalizeFecMode(s.lanFecLevel)),
-                        null, compact, false,
-                        val -> cb.onSelectLanFecLevel(Integer.parseInt(val))));
+                    () -> addLanFecRow(activity, p, card, s, cb, compact));
                 SettingsRows.addDivider(activity, p, card);
                 addTaggedSection(activity, p, card, "usb_direct", () -> {
                     SettingsRows.addSwitchRow(activity, p, card, "有线优先", "同设备插线自动切换 USB",
@@ -1152,41 +1136,45 @@ final class SettingsSection {
         return panel;
     }
 
-    private static View buildRefreshPanel(Activity activity, StudioDrawables.Palette p,
-                                          State s, Callbacks cb, boolean compact) {
+    private interface GridPick {
+        void onPick(int index);
+    }
+
+    private static View buildChoiceGrid(Activity activity, StudioDrawables.Palette p,
+                                        int cols, float heightDp, boolean tnum,
+                                        String[] labels, boolean[] selected, GridPick onPick) {
         final LinearLayout panel = new LinearLayout(activity);
         panel.setOrientation(LinearLayout.VERTICAL);
-
-        final int cols = compact ? 3 : 4;
-        final int total = UiModels.REFRESH_VALUES.length;
+        final int total = labels.length;
         for (int i = 0; i < total; i += cols) {
             final LinearLayout line = new LinearLayout(activity);
             line.setOrientation(LinearLayout.HORIZONTAL);
             for (int c = 0; c < cols; c++) {
                 final int idx = i + c;
                 final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    0, UiModels.dp(activity, 34f), 1f);
+                    0, UiModels.dp(activity, heightDp), 1f);
                 if (c + 1 < cols) {
                     lp.rightMargin = UiModels.dp(activity, 8f);
                 }
                 if (idx < total) {
-                    final int hzVal = UiModels.REFRESH_VALUES[idx];
-                    final boolean sel = (s.refreshHz == hzVal);
+                    final boolean sel = selected[idx];
                     final TextView btn = new TextView(activity);
-                    btn.setText(UiModels.REFRESH_TITLES[idx]);
+                    btn.setText(labels[idx]);
                     btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
                     btn.setTypeface(Typeface.DEFAULT_BOLD);
                     btn.setTextColor(sel ? p.accentDeep : p.ink);
                     btn.setGravity(Gravity.CENTER);
                     btn.setSingleLine(true);
-                    btn.setFontFeatureSettings("tnum");
+                    if (tnum) {
+                        btn.setFontFeatureSettings("tnum");
+                    }
                     btn.setBackground(StudioDrawables.card(
                         activity,
                         sel ? p.accentSoft : p.subtle,
                         sel ? p.accent : Color.TRANSPARENT,
                         10f, sel ? 1f : 0f));
                     UiModels.attachPressScale(btn);
-                    btn.setOnClickListener(v -> cb.onSelectRefreshHz(hzVal));
+                    btn.setOnClickListener(v -> onPick.onPick(idx));
                     line.addView(btn, lp);
                 } else {
                     line.addView(new View(activity), lp);
@@ -1195,6 +1183,18 @@ final class SettingsSection {
             panel.addView(line, UiModels.bottomMarginLp(activity, i + cols < total ? 8f : 0f));
         }
         return panel;
+    }
+
+    private static View buildRefreshPanel(Activity activity, StudioDrawables.Palette p,
+                                          State s, Callbacks cb, boolean compact) {
+        final int total = UiModels.REFRESH_VALUES.length;
+        final boolean[] selected = new boolean[total];
+        for (int i = 0; i < total; i++) {
+            selected[i] = s.refreshHz == UiModels.REFRESH_VALUES[i];
+        }
+        return buildChoiceGrid(activity, p, compact ? 3 : 4, 34f, true,
+            UiModels.REFRESH_TITLES, selected,
+            idx -> cb.onSelectRefreshHz(UiModels.REFRESH_VALUES[idx]));
     }
 
     // ==================== 2. 画面 ====================
@@ -1215,8 +1215,9 @@ final class SettingsSection {
     }
 
     // ==================== 3. 连接 ====================
-    private static void buildConnectGroup(Activity activity, StudioDrawables.Palette p,
-                                          LinearLayout card, State s, Callbacks cb, boolean compact) {
+    private static void addDefaultConnectDisclosure(Activity activity, StudioDrawables.Palette p,
+                                                    LinearLayout card, State s, Callbacks cb,
+                                                    boolean compact) {
         SettingsRows.addDisclosureRow(
             activity, p, card,
             "连接后默认进入模式",
@@ -1224,8 +1225,10 @@ final class SettingsSection {
             s.defaultConnectExpanded,
             cb::onToggleDefaultConnectExpanded,
             s.defaultConnectExpanded ? buildDefaultConnectPanel(activity, p, s, cb, compact) : null);
+    }
 
-        SettingsRows.addDivider(activity, p, card);
+    private static void addLanFecRow(Activity activity, StudioDrawables.Palette p,
+                                     LinearLayout card, State s, Callbacks cb, boolean compact) {
         SettingsRows.addPillSegmentRow(activity, p, card, "局域网 UDP + FEC 抗抖动", "仅私网传输 · 零公网外联",
             new String[] {
                 String.valueOf(LanClientPolicy.FEC_AUTO),
@@ -1236,6 +1239,14 @@ final class SettingsSection {
             String.valueOf(LanClientPolicy.normalizeFecMode(s.lanFecLevel)),
             null, compact, false,
             val -> cb.onSelectLanFecLevel(Integer.parseInt(val)));
+    }
+
+    private static void buildConnectGroup(Activity activity, StudioDrawables.Palette p,
+                                          LinearLayout card, State s, Callbacks cb, boolean compact) {
+        addDefaultConnectDisclosure(activity, p, card, s, cb, compact);
+
+        SettingsRows.addDivider(activity, p, card);
+        addLanFecRow(activity, p, card, s, cb, compact);
 
         SettingsRows.addDivider(activity, p, card);
         SettingsRows.addSwitchRow(activity, p, card, "有线优先", "同设备插线自动切换 USB",
@@ -1252,9 +1263,6 @@ final class SettingsSection {
 
     private static View buildDefaultConnectPanel(Activity activity, StudioDrawables.Palette p,
                                                  State s, Callbacks cb, boolean compact) {
-        final LinearLayout panel = new LinearLayout(activity);
-        panel.setOrientation(LinearLayout.VERTICAL);
-
         final java.util.List<DefaultConnectModePolicy.Option> opts = new java.util.ArrayList<>();
         for (DefaultConnectModePolicy.Option opt : DefaultConnectModePolicy.options()) {
             if (s.isPhone && DefaultConnectModePolicy.MODE_DRAWING_TABLET.equals(opt.value)) {
@@ -1263,42 +1271,15 @@ final class SettingsSection {
             opts.add(opt);
         }
         final int cols = compact ? 2 : 3;
-        for (int i = 0; i < opts.size(); i += cols) {
-            final LinearLayout line = new LinearLayout(activity);
-            line.setOrientation(LinearLayout.HORIZONTAL);
-            for (int c = 0; c < cols; c++) {
-                final int idx = i + c;
-                final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    0, UiModels.dp(activity, 36f), 1f);
-                if (c + 1 < cols) {
-                    lp.rightMargin = UiModels.dp(activity, 8f);
-                }
-                if (idx < opts.size()) {
-                    final DefaultConnectModePolicy.Option opt = opts.get(idx);
-                    final boolean sel = opt.value.equals(
-                        DefaultConnectModePolicy.normalizePreference(s.defaultConnectMode));
-                    final TextView btn = new TextView(activity);
-                    btn.setText(opt.title);
-                    btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-                    btn.setTypeface(Typeface.DEFAULT_BOLD);
-                    btn.setTextColor(sel ? p.accentDeep : p.ink);
-                    btn.setGravity(Gravity.CENTER);
-                    btn.setSingleLine(true);
-                    btn.setBackground(StudioDrawables.card(
-                        activity,
-                        sel ? p.accentSoft : p.subtle,
-                        sel ? p.accent : Color.TRANSPARENT,
-                        10f, sel ? 1f : 0f));
-                    UiModels.attachPressScale(btn);
-                    btn.setOnClickListener(v -> cb.onSelectDefaultConnectMode(opt.value));
-                    line.addView(btn, lp);
-                } else {
-                    line.addView(new View(activity), lp);
-                }
-            }
-            panel.addView(line, UiModels.bottomMarginLp(activity, i + cols < opts.size() ? 8f : 0f));
+        final String[] labels = new String[opts.size()];
+        final boolean[] selected = new boolean[opts.size()];
+        final String normalizedPref = DefaultConnectModePolicy.normalizePreference(s.defaultConnectMode);
+        for (int i = 0; i < opts.size(); i++) {
+            labels[i] = opts.get(i).title;
+            selected[i] = opts.get(i).value.equals(normalizedPref);
         }
-        return panel;
+        return buildChoiceGrid(activity, p, cols, 36f, false, labels, selected,
+            idx -> cb.onSelectDefaultConnectMode(opts.get(idx).value));
     }
 
     // ==================== 4. 触控 ====================

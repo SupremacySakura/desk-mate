@@ -370,6 +370,9 @@ class InputInjector {
   void perform_middle_click(int x, int y);
   void reset_touch_state_only(bool release_keys = true);
   void release_residual_single_finger_press();
+  void release_sink_button_and_touch_locked();
+  void release_latched_left_drag();
+  void release_single_drag_if_active();
   void release_canvas_pinch_ctrl();
   void release_pen_contact_if_down();
   void reset_gesture_tracking_only();

@@ -69,6 +69,55 @@ void DeviceLink::log(const std::string &message) {
 
 namespace deskmate::macos_bridge {
 
+namespace {
+inline void reset_session_negotiated_locked(DeviceLink &link) {
+  link.negotiated_width.store(0);
+  link.negotiated_height.store(0);
+  link.negotiated_refresh_hz.store(0);
+  link.negotiated_codec.store(0);
+  link.negotiated_pixel_format.store(0);
+  {
+    std::lock_guard snap_lock(link.snapshot_mutex);
+    link.cached_color_profile_mode = 0;
+    link.cached_dynamic_range_mode = 0;
+    link.cached_color_profile_revision = 0;
+  }
+  link.max_supported_refresh_hz.store(0);
+}
+
+inline void record_recent_disconnect_locked(DMBridge *bridge,
+                                            const std::shared_ptr<DeviceLink> &link,
+                                            const std::string &reason) {
+  bridge->last_recent_disconnect.valid = true;
+  bridge->last_recent_disconnect.reason = reason;
+  bridge->last_recent_disconnect.generation =
+      link->session_generation.load(std::memory_order_relaxed);
+  bridge->last_recent_disconnect.link_id = link->link_id;
+  bridge->last_recent_disconnect.at_unix_ms =
+      static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::system_clock::now().time_since_epoch())
+              .count());
+}
+
+inline void reset_link_session_locked(DeviceLink &link, bool clear_aec_ns) {
+  link.needs_keyframe.store(false);
+  link.keyframe_request_id.store(0);
+  reset_session_negotiated_locked(link);
+  link.pending_capture_intent = -1;
+  link.pending_input_intent = -1;
+  link.mic_enabled.store(false, std::memory_order_release);
+  link.mic_muted.store(false, std::memory_order_release);
+  link.mic_permission_denied.store(false, std::memory_order_release);
+  if (clear_aec_ns) {
+    link.mic_aec_ns_enabled.store(false, std::memory_order_release);
+  }
+  link.mic_rms_level.store(0.0F, std::memory_order_release);
+  link.mic_last_frame_ns.store(0ULL, std::memory_order_release);
+  link.session.reset();
+}
+}  // namespace
+
 std::uint32_t random_nonzero_u32() {
   std::uint32_t value = 0;
   while (value == 0) {
@@ -309,6 +358,41 @@ bool request_bridge_keyframe(const std::shared_ptr<DeviceLink> &link,
   return true;
 }
 
+namespace {
+void request_switch_keyframe_and_log(
+    const std::shared_ptr<DeviceLink> &link, std::uint64_t now_ns,
+    const char *reason) {
+  if (request_bridge_keyframe(link, now_ns, 0)) {
+    link->transport_switch_keyframe_requests.fetch_add(
+        1, std::memory_order_relaxed);
+    link->log(std::string("[link ") + std::to_string(link->link_id) + "] " +
+              reason);
+  }
+}
+
+void reject_frame_and_request_idr(const std::shared_ptr<DeviceLink> &link,
+                                  std::uint64_t now_ns) {
+  link->perf_idr_wait.fetch_add(1, std::memory_order_relaxed);
+  link->frames_rejected.fetch_add(1, std::memory_order_relaxed);
+  if (request_bridge_keyframe(link, now_ns, 100'000'000ULL)) {
+    link->idr_required_recovery_requests.fetch_add(1,
+                                                   std::memory_order_relaxed);
+  }
+}
+
+std::string format_active_stream_summary(
+    const deskmate::protocol::StreamProfile &profile) {
+  std::ostringstream summary;
+  summary << (profile.encoder == deskmate::protocol::VideoEncoder::Hevc
+                  ? "hevc"
+                  : "h264")
+          << " " << profile.resolution.width << "x"
+          << profile.resolution.height << "@"
+          << deskmate::protocol::format_refresh_hz(profile.resolution.refresh_hz);
+  return summary.str();
+}
+}  // namespace
+
 void signal_link_tx_wakeup(const std::shared_ptr<DeviceLink> &link) {
   if (link == nullptr) {
     return;
@@ -318,6 +402,35 @@ void signal_link_tx_wakeup(const std::shared_ptr<DeviceLink> &link) {
     link->tx_wakeup = true;
   }
   link->notify_wake();
+}
+
+void signal_discovery_wakeup(DMBridge *bridge, bool notify_all) {
+  if (bridge == nullptr) {
+    return;
+  }
+  {
+    std::lock_guard lock(bridge->discovery_mutex);
+    bridge->discovery_wakeup = true;
+  }
+  if (notify_all) {
+    bridge->discovery_cv.notify_all();
+  } else {
+    bridge->discovery_cv.notify_one();
+  }
+}
+
+std::string encode_json_string_array(
+    const std::vector<std::string> &items) {
+  std::ostringstream out;
+  out << "[";
+  for (std::size_t index = 0; index < items.size(); ++index) {
+    if (index > 0) {
+      out << ",";
+    }
+    out << "\"" << json_escape(items[index]) << "\"";
+  }
+  out << "]";
+  return out.str();
 }
 
 bool should_backoff_lan_tcp_write(bool has_pending_output,
@@ -447,18 +560,7 @@ void start_session(const std::shared_ptr<DeviceLink> &link) {
     link->audio_queue.clear();
   }
   std::lock_guard lock(link->session_mutex);
-  link->negotiated_width.store(0);
-  link->negotiated_height.store(0);
-  link->negotiated_refresh_hz.store(0);
-  link->negotiated_codec.store(0);
-  link->negotiated_pixel_format.store(0);
-  {
-    std::lock_guard snap_lock(link->snapshot_mutex);
-    link->cached_color_profile_mode = 0;
-    link->cached_dynamic_range_mode = 0;
-    link->cached_color_profile_revision = 0;
-  }
-  link->max_supported_refresh_hz.store(0);
+  reset_session_negotiated_locked(*link);
   link->cached_readiness_stage.store(0, std::memory_order_relaxed);
   link->cached_surface_generation.store(0, std::memory_order_relaxed);
   link->cached_peer_protocol_caps.store(0, std::memory_order_relaxed);
@@ -527,28 +629,7 @@ void wait_stop_or_link(const std::shared_ptr<DeviceLink> &link,
 void teardown_link(const std::shared_ptr<DeviceLink> &link) {
   {
     std::lock_guard lock(link->session_mutex);
-    link->needs_keyframe.store(false);
-    link->keyframe_request_id.store(0);
-    link->negotiated_width.store(0);
-    link->negotiated_height.store(0);
-    link->negotiated_refresh_hz.store(0);
-    link->negotiated_codec.store(0);
-    link->negotiated_pixel_format.store(0);
-    {
-      std::lock_guard snap_lock(link->snapshot_mutex);
-      link->cached_color_profile_mode = 0;
-      link->cached_dynamic_range_mode = 0;
-      link->cached_color_profile_revision = 0;
-    }
-    link->max_supported_refresh_hz.store(0);
-    link->pending_capture_intent = -1;
-    link->pending_input_intent = -1;
-    link->mic_enabled.store(false, std::memory_order_release);
-    link->mic_muted.store(false, std::memory_order_release);
-    link->mic_permission_denied.store(false, std::memory_order_release);
-    link->mic_rms_level.store(0.0F, std::memory_order_release);
-    link->mic_last_frame_ns.store(0ULL, std::memory_order_release);
-    link->session.reset();
+    reset_link_session_locked(*link, /*clear_aec_ns=*/false);
   }
   clear_mic_owner_if_matches(link->bridge, link->link_id);
   publish_authoritative_link_intent(link->bridge, link,
@@ -644,11 +725,7 @@ void handle_mic_control_message_locked(
     return;
   }
   auto clear_mic_state = [&link]() {
-    link->mic_enabled.store(false, std::memory_order_release);
-    link->mic_muted.store(false, std::memory_order_release);
-    link->mic_aec_ns_enabled.store(false, std::memory_order_release);
-    link->mic_rms_level.store(0.0F, std::memory_order_release);
-    link->mic_last_frame_ns.store(0ULL, std::memory_order_release);
+    store_link_mic_off_fields(*link);
     clear_mic_owner_if_matches(link->bridge, link->link_id);
   };
 
@@ -701,11 +778,7 @@ void handle_mic_control_message_locked(
               link->link_id ||
           link->bridge->mic_owner_gen != my_gen) {
         // Superseded before ACK: stay disabled and suppress ACK.
-        link->mic_enabled.store(false, std::memory_order_release);
-        link->mic_muted.store(false, std::memory_order_release);
-        link->mic_aec_ns_enabled.store(false, std::memory_order_release);
-        link->mic_rms_level.store(0.0F, std::memory_order_release);
-        link->mic_last_frame_ns.store(0ULL, std::memory_order_release);
+        store_link_mic_off_fields(*link);
       } else {
         {
           std::lock_guard lock(link->session_mutex);
@@ -720,11 +793,7 @@ void handle_mic_control_message_locked(
           }
         }
         if (!ack_sent) {
-          link->mic_enabled.store(false, std::memory_order_release);
-          link->mic_muted.store(false, std::memory_order_release);
-          link->mic_aec_ns_enabled.store(false, std::memory_order_release);
-          link->mic_rms_level.store(0.0F, std::memory_order_release);
-          link->mic_last_frame_ns.store(0ULL, std::memory_order_release);
+          store_link_mic_off_fields(*link);
           if (link->bridge->active_mic_link_id.load(
                   std::memory_order_acquire) == link->link_id &&
               link->bridge->mic_owner_gen == my_gen) {
@@ -953,12 +1022,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                   static_cast<std::uint8_t>(
                       DeviceLink::PendingLanIdrChannel::Tcp),
                   std::memory_order_release);
-              if (request_bridge_keyframe(link, now_ns, 0)) {
-                link->transport_switch_keyframe_requests.fetch_add(
-                    1, std::memory_order_relaxed);
-                link->log("[link " + std::to_string(link->link_id) +
-                          "] converged pending IDR from UDP to TCP before send");
-              }
+              request_switch_keyframe_and_log(link, now_ns, "converged pending IDR from UDP to TCP before send");
             }
             // Delayed bind completion: if we owe an IDR on UDP, trigger it now.
             if (!prev_udp_bound && before_cfg_metrics.udp_bound &&
@@ -973,12 +1037,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                     static_cast<std::uint8_t>(
                         DeviceLink::PendingLanIdrChannel::Udp),
                     std::memory_order_release);
-                if (request_bridge_keyframe(link, now_ns, 0)) {
-                  link->transport_switch_keyframe_requests.fetch_add(
-                      1, std::memory_order_relaxed);
-                  link->log("[link " + std::to_string(link->link_id) +
-                            "] requested IDR after delayed LAN UDP bind");
-                }
+                request_switch_keyframe_and_log(link, now_ns, "requested IDR after delayed LAN UDP bind");
               }
             }
           }
@@ -1002,12 +1061,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
             // channel is an IDR (never let a stale P-frame go out first).
             if (target_udp_ready && !frame.keyframe &&
                 pending_ch == DeviceLink::PendingLanIdrChannel::Udp) {
-              link->perf_idr_wait.fetch_add(1, std::memory_order_relaxed);
-              link->frames_rejected.fetch_add(1, std::memory_order_relaxed);
-              if (request_bridge_keyframe(link, now_ns, 100'000'000ULL)) {
-                link->idr_required_recovery_requests.fetch_add(
-                    1, std::memory_order_relaxed);
-              }
+              reject_frame_and_request_idr(link, now_ns);
               continue;
             }
             bool sent_via_lan_udp = false;
@@ -1029,12 +1083,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
               if (pending_idr.has_value() && target_udp_ready &&
                   stream_ready_for_udp) {
                 if (!frame.keyframe) {
-                  link->perf_idr_wait.fetch_add(1, std::memory_order_relaxed);
-                  link->frames_rejected.fetch_add(1, std::memory_order_relaxed);
-                  if (request_bridge_keyframe(link, now_ns, 100'000'000ULL)) {
-                    link->idr_required_recovery_requests.fetch_add(
-                        1, std::memory_order_relaxed);
-                  }
+                  reject_frame_and_request_idr(link, now_ns);
                   continue;
                 }
                 lock.unlock();
@@ -1127,12 +1176,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                 if (lan_fallback_attempted && link->lan_udp_video != nullptr) {
                   link->lan_udp_video->record_tcp_fallback_queued(false);
                 }
-                link->perf_idr_wait.fetch_add(1, std::memory_order_relaxed);
-                link->frames_rejected.fetch_add(1, std::memory_order_relaxed);
-                if (request_bridge_keyframe(link, now_ns, 100'000'000ULL)) {
-                  link->idr_required_recovery_requests.fetch_add(
-                      1, std::memory_order_relaxed);
-                }
+                reject_frame_and_request_idr(link, now_ns);
                 continue;
               }
               // VideoSendStatus::Sent only means SchedulerQueueStatus::Queued.
@@ -1302,12 +1346,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                     static_cast<std::uint8_t>(
                         DeviceLink::PendingLanIdrChannel::Tcp),
                     std::memory_order_release);
-                if (request_bridge_keyframe(link, now_ns, 0)) {
-                  link->transport_switch_keyframe_requests.fetch_add(
-                      1, std::memory_order_relaxed);
-                  link->log("[link " + std::to_string(link->link_id) +
-                            "] requested IDR after switch to LAN TCP");
-                }
+                request_switch_keyframe_and_log(link, now_ns, "requested IDR after switch to LAN TCP");
               } else if (switched_to_udp) {
                 link->pending_lan_idr_channel.store(
                     static_cast<std::uint8_t>(
@@ -1316,12 +1355,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                 // Only request immediately if UDP is already bound; for delayed
                 // bind, wait for the false->true udp_bound transition.
                 if (step_m.udp_bound) {
-                  if (request_bridge_keyframe(link, now_ns, 0)) {
-                    link->transport_switch_keyframe_requests.fetch_add(
-                        1, std::memory_order_relaxed);
-                    link->log("[link " + std::to_string(link->link_id) +
-                              "] requested IDR after switch to bound LAN UDP");
-                  }
+                  request_switch_keyframe_and_log(link, now_ns, "requested IDR after switch to bound LAN UDP");
                 } else {
                   link->force_keyframe_pending.store(
                       false, std::memory_order_release);
@@ -1336,12 +1370,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                     std::memory_order_release);
                 if (target_ch == DeviceLink::PendingLanIdrChannel::Tcp ||
                     step_m.udp_bound) {
-                  if (request_bridge_keyframe(link, now_ns, 0)) {
-                    link->transport_switch_keyframe_requests.fetch_add(
-                        1, std::memory_order_relaxed);
-                    link->log("[link " + std::to_string(link->link_id) +
-                              "] requested IDR after LAN stream/epoch change");
-                  }
+                  request_switch_keyframe_and_log(link, now_ns, "requested IDR after LAN stream/epoch change");
                 } else {
                   link->force_keyframe_pending.store(
                       false, std::memory_order_release);
@@ -1412,12 +1441,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                   static_cast<std::uint8_t>(
                       DeviceLink::PendingLanIdrChannel::Tcp),
                   std::memory_order_release);
-              if (request_bridge_keyframe(link, now_ns, 0)) {
-                link->transport_switch_keyframe_requests.fetch_add(
-                    1, std::memory_order_relaxed);
-                link->log("[link " + std::to_string(link->link_id) +
-                          "] requested IDR after LAN fallback convergence to TCP");
-              }
+              request_switch_keyframe_and_log(link, now_ns, "requested IDR after LAN fallback convergence to TCP");
             }
             have_prev_lan_metrics = true;
             prev_fallback_tcp = m.fallback_tcp;
@@ -1716,20 +1740,13 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
               }
               link->max_supported_refresh_hz.store(
                   static_cast<std::int32_t>(max_raw_hz));
-              std::ostringstream summary;
-              summary << (stream->profile.encoder ==
-                                  deskmate::protocol::VideoEncoder::Hevc
-                              ? "hevc"
-                              : "h264")
-                      << " " << stream->profile.resolution.width << "x"
-                      << stream->profile.resolution.height << "@"
-                      << deskmate::protocol::format_refresh_hz(
-                             stream->profile.resolution.refresh_hz);
+              std::string summary =
+                  format_active_stream_summary(stream->profile);
               if (stream->profile.pixel_format ==
                   deskmate::protocol::PixelFormat::P010) {
-                summary << " 10bit";
+                summary += " 10bit";
               }
-              snap_negotiated = summary.str();
+              snap_negotiated = std::move(summary);
             }
             link->pending_video_bytes.store(
                 static_cast<std::uint64_t>(
@@ -1833,11 +1850,8 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
             failure = std::string(
                 deskmate::protocol::session_failure_name(*failure_code));
           }
-          need_publish_intent =
-              (link->pending_capture_intent >= 0 ||
-               link->pending_input_intent >= 0);
-          link->pending_capture_intent = -1;
-          link->pending_input_intent = -1;
+          const auto intents = take_pending_intents_locked(*link);
+          need_publish_intent = (intents.first >= 0 || intents.second >= 0);
         }
       }
       // Handle mic control messages and uplink PCM outside session_mutex so
@@ -1897,12 +1911,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                                 deskmate::protocol::SessionCommandStatus::Ok;
                   }
                 }
-                link->mic_enabled.store(false, std::memory_order_release);
-                link->mic_muted.store(false, std::memory_order_release);
-                link->mic_aec_ns_enabled.store(false,
-                                               std::memory_order_release);
-                link->mic_rms_level.store(0.0F, std::memory_order_release);
-                link->mic_last_frame_ns.store(0ULL, std::memory_order_release);
+                store_link_mic_off_fields(*link);
                 link->bridge->active_mic_link_id.store(
                     0ULL, std::memory_order_release);
                 ++link->bridge->mic_owner_gen;
@@ -2046,16 +2055,8 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
             state = state_name(link->session->state());
             if (const auto &stream = link->session->active_video_stream();
                 stream.has_value()) {
-              std::ostringstream summary;
-              summary << (stream->profile.encoder ==
-                                  deskmate::protocol::VideoEncoder::Hevc
-                              ? "hevc"
-                              : "h264")
-                      << " " << stream->profile.resolution.width << "x"
-                      << stream->profile.resolution.height << "@"
-                      << deskmate::protocol::format_refresh_hz(
-                             stream->profile.resolution.refresh_hz);
-              negotiated = summary.str();
+              negotiated =
+                  format_active_stream_summary(stream->profile);
             }
           }
         }
@@ -2187,16 +2188,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       {
         std::lock_guard snap_lock(bridge->snapshot_mutex);
         bridge->last_standby_status = "active";
-        bridge->last_recent_disconnect.valid = true;
-        bridge->last_recent_disconnect.reason = "host_disconnect";
-        bridge->last_recent_disconnect.generation =
-            link->session_generation.load(std::memory_order_relaxed);
-        bridge->last_recent_disconnect.link_id = link->link_id;
-        bridge->last_recent_disconnect.at_unix_ms =
-            static_cast<std::uint64_t>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::system_clock::now().time_since_epoch())
-                    .count());
+        record_recent_disconnect_locked(bridge, link, "host_disconnect");
       }
       link->log(
           "[link " + std::to_string(link->link_id) +
@@ -2205,29 +2197,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       publish_authoritative_link_intent(bridge, link, /*force_disable=*/true);
       {
         std::lock_guard lock(link->session_mutex);
-        link->needs_keyframe.store(false);
-        link->keyframe_request_id.store(0);
-        link->negotiated_width.store(0);
-        link->negotiated_height.store(0);
-        link->negotiated_refresh_hz.store(0);
-        link->negotiated_codec.store(0);
-        link->negotiated_pixel_format.store(0);
-      {
-        std::lock_guard snap_lock(link->snapshot_mutex);
-        link->cached_color_profile_mode = 0;
-        link->cached_dynamic_range_mode = 0;
-        link->cached_color_profile_revision = 0;
-      }
-        link->max_supported_refresh_hz.store(0);
-        link->pending_capture_intent = -1;
-        link->pending_input_intent = -1;
-        link->mic_enabled.store(false, std::memory_order_release);
-        link->mic_muted.store(false, std::memory_order_release);
-        link->mic_permission_denied.store(false, std::memory_order_release);
-        link->mic_aec_ns_enabled.store(false, std::memory_order_release);
-        link->mic_rms_level.store(0.0F, std::memory_order_release);
-        link->mic_last_frame_ns.store(0ULL, std::memory_order_release);
-        link->session.reset();
+        reset_link_session_locked(*link, /*clear_aec_ns=*/true);
       }
       clear_mic_owner_if_matches(bridge, link->link_id);
       {
@@ -2253,11 +2223,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
         bridge->links.erase(link->link_id);
         bridge->standby_links.push_back(link);
       }
-      {
-        std::lock_guard lock(bridge->discovery_mutex);
-        bridge->discovery_wakeup = true;
-      }
-      bridge->discovery_cv.notify_one();
+      signal_discovery_wakeup(bridge, false);
 
       wait_stop_or_link(link, std::chrono::milliseconds(200));
       if (link->io != nullptr) {
@@ -2313,16 +2279,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
           std::lock_guard snap_lock(bridge->snapshot_mutex);
           bridge->last_standby_status =
               std::string("ended:") + standby_exit_reason;
-          bridge->last_recent_disconnect.valid = true;
-          bridge->last_recent_disconnect.reason = standby_exit_reason;
-          bridge->last_recent_disconnect.generation =
-              link->session_generation.load(std::memory_order_relaxed);
-          bridge->last_recent_disconnect.link_id = link->link_id;
-          bridge->last_recent_disconnect.at_unix_ms =
-              static_cast<std::uint64_t>(
-                  std::chrono::duration_cast<std::chrono::milliseconds>(
-                      std::chrono::system_clock::now().time_since_epoch())
-                      .count());
+          record_recent_disconnect_locked(bridge, link, standby_exit_reason);
         }
         link->log("[link " + std::to_string(link->link_id) +
                   "] standby ended (" + std::string(standby_exit_reason) + ")");
@@ -2356,25 +2313,10 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       }
       {
         std::lock_guard snap_lock(bridge->snapshot_mutex);
-        auto erase_pair = [&dev_id](std::vector<std::string> &ids,
-                                    std::vector<std::string> &names) {
-          for (std::size_t i = ids.size(); i > 0; --i) {
-            if (ids[i - 1] == dev_id) {
-              ids.erase(ids.begin() + static_cast<std::ptrdiff_t>(i - 1));
-              if (i - 1 < names.size()) {
-                names.erase(names.begin() + static_cast<std::ptrdiff_t>(i - 1));
-              }
-            }
-          }
-        };
-        erase_pair(bridge->manually_disconnected_device_ids,
-                   bridge->manually_disconnected_device_names);
+        erase_parallel_pair(bridge->manually_disconnected_device_ids,
+                            bridge->manually_disconnected_device_names, dev_id);
       }
-      {
-        std::lock_guard lock(bridge->discovery_mutex);
-        bridge->discovery_wakeup = true;
-      }
-      bridge->discovery_cv.notify_one();
+      signal_discovery_wakeup(bridge, false);
 
       if (link->io != nullptr) {
         link->io->clear_out_failure();
@@ -2442,17 +2384,9 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       link->reconnect_started_at = std::chrono::steady_clock::now();
       {
         std::lock_guard snap_lock(bridge->snapshot_mutex);
-        bridge->last_recent_disconnect.valid = true;
-        bridge->last_recent_disconnect.reason =
-            failure.empty() ? "session_terminated" : failure;
-        bridge->last_recent_disconnect.generation =
-            link->session_generation.load(std::memory_order_relaxed);
-        bridge->last_recent_disconnect.link_id = link->link_id;
-        bridge->last_recent_disconnect.at_unix_ms =
-            static_cast<std::uint64_t>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::system_clock::now().time_since_epoch())
-                    .count());
+        record_recent_disconnect_locked(
+            bridge, link,
+            failure.empty() ? "session_terminated" : failure);
       }
       if (handshake_retry) {
         link->set_error(failure +
@@ -2480,16 +2414,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
         failure.empty() ? "session terminated" : failure;
     {
       std::lock_guard snap_lock(bridge->snapshot_mutex);
-      bridge->last_recent_disconnect.valid = true;
-      bridge->last_recent_disconnect.reason = passive_reason;
-      bridge->last_recent_disconnect.generation =
-          link->session_generation.load(std::memory_order_relaxed);
-      bridge->last_recent_disconnect.link_id = link->link_id;
-      bridge->last_recent_disconnect.at_unix_ms =
-          static_cast<std::uint64_t>(
-              std::chrono::duration_cast<std::chrono::milliseconds>(
-                  std::chrono::system_clock::now().time_since_epoch())
-                  .count());
+      record_recent_disconnect_locked(bridge, link, passive_reason);
     }
     {
       std::string dev_id;
@@ -2525,11 +2450,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
           bridge->standby_links.end());
       bridge->finished_links.push_back(link);
     }
-    {
-      std::lock_guard lock(bridge->discovery_mutex);
-      bridge->discovery_wakeup = true;
-    }
-    bridge->discovery_cv.notify_one();
+    signal_discovery_wakeup(bridge, false);
   }
 }
 

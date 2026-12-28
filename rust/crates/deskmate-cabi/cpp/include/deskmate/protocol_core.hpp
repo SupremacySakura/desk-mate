@@ -201,6 +201,48 @@ namespace detail {
                        static_cast<ErrorAction>(e.action),
                        cabi_detail::to_string_view(e.detail)};
 }
+
+template <typename F, typename... Args>
+[[nodiscard]] inline Result<std::vector<std::uint8_t>> encode_bytes(
+    F f, Args&&... args) {
+  cabi_detail::OwnedBytesGuard out;
+  const DmProtoError err =
+      f(std::forward<Args>(args)..., &out.buf);
+  if (err.code != 0) {
+    return Result<std::vector<std::uint8_t>>::failure(from_c_error(err));
+  }
+  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+}
+
+template <typename T, typename C, typename F, typename Conv>
+[[nodiscard]] inline Result<T> decode_value(
+    std::span<const std::uint8_t> body, F f, Conv conv) {
+  C c{};
+  const DmProtoError err = f(cabi_detail::to_slice(body), &c);
+  if (err.code != 0) {
+    return Result<T>::failure(from_c_error(err));
+  }
+  return Result<T>::success(conv(c));
+}
+
+template <typename T, typename C, auto Conv, typename F>
+[[nodiscard]] inline Result<T> decode_cb(
+    std::span<const std::uint8_t> body, F f) {
+  T out{};
+  auto cb = [](void* ctx, const C* m) {
+    *static_cast<T*>(ctx) = Conv(m);
+  };
+  const DmProtoError err = f(cabi_detail::to_slice(body), &out, cb);
+  if (err.code != 0) {
+    return Result<T>::failure(from_c_error(err));
+  }
+  return Result<T>::success(std::move(out));
+}
+
+template <typename Enum, typename F>
+[[nodiscard]] inline std::string_view enum_name(Enum v, F f) noexcept {
+  return cabi_detail::to_string_view(f(static_cast<std::uint8_t>(v)));
+}
 }  // namespace detail
 
 [[nodiscard]] inline std::array<std::uint8_t, kWireHeaderSize> encode_header(
@@ -213,25 +255,15 @@ namespace detail {
 
 [[nodiscard]] inline Result<Header> decode_header(
     std::span<const std::uint8_t> bytes) {
-  dm_wire_header c_hdr{};
-  const DmProtoError err =
-      dm_proto_decode_header(cabi_detail::to_slice(bytes), &c_hdr);
-  if (err.code != 0) {
-    return Result<Header>::failure(detail::from_c_error(err));
-  }
-  return Result<Header>::success(detail::from_c_header(c_hdr));
+  return detail::decode_value<Header, dm_wire_header>(
+      bytes, dm_proto_decode_header, detail::from_c_header);
 }
 
 [[nodiscard]] inline Result<std::vector<std::uint8_t>> encode_packet(
     const Packet& packet) {
   const dm_wire_header c_hdr = detail::to_c_header(packet.header);
-  cabi_detail::OwnedBytesGuard owned;
-  const DmProtoError err = dm_proto_encode_packet(
-      &c_hdr, cabi_detail::to_slice(packet.payload), &owned.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
-  }
-  return Result<std::vector<std::uint8_t>>::success(owned.to_vector());
+  return detail::encode_bytes(
+      dm_proto_encode_packet, &c_hdr, cabi_detail::to_slice(packet.payload));
 }
 
 [[nodiscard]] inline Result<std::vector<std::vector<std::uint8_t>>>

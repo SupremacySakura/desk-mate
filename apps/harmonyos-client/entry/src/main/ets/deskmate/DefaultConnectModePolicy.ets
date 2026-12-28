@@ -189,62 +189,43 @@ export class PerHostModeMemory {
     entry.defaultPreference = normalizeDefaultConnectModePreference(rawPref);
   }
 
+  private findEntry(rawHostId: string): HostModeEntry | undefined {
+    const id: string = normalizeHostId(rawHostId);
+    return id.length === 0 ? undefined : this.entries.get(id);
+  }
+
   getHostDefaultPreference(hostId: string, fallbackGlobalPref: string): string {
     const fallback: string = normalizeDefaultConnectModePreference(fallbackGlobalPref);
-    const id: string = normalizeHostId(hostId);
-    if (id.length === 0) {
-      return fallback;
-    }
-    const entry: HostModeEntry | undefined = this.entries.get(id);
-    if (entry === undefined || entry.defaultPreference.length === 0) {
-      return fallback;
-    }
-    return entry.defaultPreference;
+    const entry: HostModeEntry | undefined = this.findEntry(hostId);
+    return entry === undefined || entry.defaultPreference.length === 0
+      ? fallback : entry.defaultPreference;
   }
 
   recordModeOutcome(hostId: string, rawWorkMode: string, succeeded: boolean): boolean {
-    if (!succeeded) {
-      return false;
-    }
-    const id: string = normalizeHostId(hostId);
-    if (id.length === 0) {
-      return false;
-    }
-    const isVibe: boolean = isVibeCodingAlias(rawWorkMode);
     const normalized: string = normalizeLastWorkMode(rawWorkMode);
-    if (normalized.length === 0) {
+    const id: string = normalizeHostId(hostId);
+    if (!succeeded || id.length === 0 || normalized.length === 0) {
       return false;
     }
     const entry: HostModeEntry = this.getOrCreate(id);
     entry.lastSuccessfulWorkMode = normalized;
-    entry.lastWasVibeLayout = isVibe;
+    entry.lastWasVibeLayout = isVibeCodingAlias(rawWorkMode);
     return true;
   }
 
   getLastSuccessfulWorkMode(hostId: string): string {
-    const id: string = normalizeHostId(hostId);
-    if (id.length === 0) {
-      return '';
-    }
-    const entry: HostModeEntry | undefined = this.entries.get(id);
+    const entry: HostModeEntry | undefined = this.findEntry(hostId);
     return entry === undefined ? '' : entry.lastSuccessfulWorkMode;
   }
 
   wasLastModeVibeLayout(hostId: string): boolean {
-    const id: string = normalizeHostId(hostId);
-    if (id.length === 0) {
-      return false;
-    }
-    const entry: HostModeEntry | undefined = this.entries.get(id);
+    const entry: HostModeEntry | undefined = this.findEntry(hostId);
     return entry !== undefined && entry.lastWasVibeLayout;
   }
 
   removeHost(hostId: string): boolean {
     const id: string = normalizeHostId(hostId);
-    if (id.length === 0) {
-      return false;
-    }
-    return this.entries.delete(id);
+    return id.length > 0 && this.entries.delete(id);
   }
 
   size(): number {
@@ -446,6 +427,11 @@ export class DefaultConnectModeSessionController {
     this.markActiveSessionConsumed();
   }
 
+  private consumeAndStay(): DefaultConnectModeDecision {
+    this.autoEnterConsumedForSessionFlag = true;
+    return makeDecision('none', '', '');
+  }
+
   evaluate(
     connected: boolean,
     sessionReady: boolean,
@@ -512,14 +498,12 @@ export class DefaultConnectModeSessionController {
       }
 
       if (!isOnHomePage) {
-        this.autoEnterConsumedForSessionFlag = true;
-        return makeDecision('none', '', '');
+        return this.consumeAndStay();
       }
 
       const pref: string = normalizeDefaultConnectModePreference(rawPreference);
       if (pref === DEFAULT_CONNECT_MODE_STAY_HOME) {
-        this.autoEnterConsumedForSessionFlag = true;
-        return makeDecision('none', '', '');
+        return this.consumeAndStay();
       }
 
       if (pref === DEFAULT_CONNECT_MODE_RESTORE_LAST) {
@@ -534,8 +518,7 @@ export class DefaultConnectModeSessionController {
         target = pref;
       }
       if (target.length === 0) {
-        this.autoEnterConsumedForSessionFlag = true;
-        return makeDecision('none', '', '');
+        return this.consumeAndStay();
       }
     }
 

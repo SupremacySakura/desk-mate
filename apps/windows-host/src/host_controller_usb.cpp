@@ -765,28 +765,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       ch->session->enter_standby();
       {
         std::lock_guard lock(mutex_);
-        ch->capture_profile.reset();
-        ch->capture_effective_config = {};
-        ch->last_encoded_frame_ns.store(0, std::memory_order_release);
-        ch->pending_first_frame_gen.store(0, std::memory_order_release);
-        ch->extended_native_width = 0;
-        ch->extended_native_height = 0;
-        ch->extended_native_refresh_hz = 0;
-        ch->resolution_reconfigure_guard.reset();
-        ch->last_color_profile_rev = 0;
-        ch->requested_color_profile_mode =
-            deskmate::protocol::ColorProfileMode::Auto;
-        ch->requested_dynamic_range_raw = 0;
-        ch->requested_dynamic_range_mode =
-            deskmate::protocol::DynamicRangeMode::Sdr8Bit;
-        ch->unknown_dynamic_range_fallback = false;
-        ch->runtime_main10_fallback_latched = false;
-        ch->active_capture_pixel_format = deskmate::protocol::PixelFormat::Nv12;
-        ch->capture_effective_dynamic_range =
-            deskmate::protocol::DynamicRangeMode::Sdr8Bit;
-        ch->capture_fallback_8bit = false;
-        ch->capture_parsec_vdd_hdr_limited = false;
-        ch->pending_color_profile_ack = false;
+        ch->reset_capture_negotiation_state();
         ch->capture_error.clear();
         ch->last_error.clear();
         ch->retry_after = {};
@@ -1100,29 +1079,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
           ch->reconnect_timing.last_source = fail_reason;
           reconnect_timing_ = ch->reconnect_timing;
           last_reconnect_attempts_ = reconnect_timing_.attempts;
-          ch->capture_profile.reset();
-          ch->capture_effective_config = {};
-          ch->last_encoded_frame_ns.store(0, std::memory_order_release);
-          ch->pending_first_frame_gen.store(0, std::memory_order_release);
-          ch->extended_native_width = 0;
-          ch->extended_native_height = 0;
-          ch->extended_native_refresh_hz = 0;
-          ch->resolution_reconfigure_guard.reset();
-          ch->last_color_profile_rev = 0;
-          ch->requested_color_profile_mode =
-              deskmate::protocol::ColorProfileMode::Auto;
-          ch->requested_dynamic_range_raw = 0;
-          ch->requested_dynamic_range_mode =
-              deskmate::protocol::DynamicRangeMode::Sdr8Bit;
-          ch->unknown_dynamic_range_fallback = false;
-          ch->runtime_main10_fallback_latched = false;
-          ch->active_capture_pixel_format =
-              deskmate::protocol::PixelFormat::Nv12;
-          ch->capture_effective_dynamic_range =
-              deskmate::protocol::DynamicRangeMode::Sdr8Bit;
-          ch->capture_fallback_8bit = false;
-          ch->capture_parsec_vdd_hdr_limited = false;
-          ch->pending_color_profile_ack = false;
+          ch->reset_capture_negotiation_state();
           if (handshake_retry) {
             ch->last_error = "等待设备授权（" + fail_reason + "，自动重试中）";
           } else {

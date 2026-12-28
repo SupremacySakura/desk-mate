@@ -462,19 +462,22 @@ export const COLOR_PROFILE_OPTIONS: Array<RefreshOption> = [
   { value: 2, title: '广色域 P3', subtitle: 'Display P3' }
 ];
 
-export function normalizeColorProfileMode(value: number): number {
+function normalizeMode12(value: number): number {
   return value === 1 || value === 2 ? value : 0;
 }
 
+function refreshOptionTitle(options: Array<RefreshOption>, value: number): string {
+  const found: RefreshOption | undefined =
+    options.find((item: RefreshOption) => item.value === value);
+  return found !== undefined ? found.title : options[0].title;
+}
+
+export function normalizeColorProfileMode(value: number): number {
+  return normalizeMode12(value);
+}
+
 export function colorProfileDisplayName(mode: number): string {
-  const normalized: number = normalizeColorProfileMode(mode);
-  if (normalized === 1) {
-    return '标准 sRGB';
-  }
-  if (normalized === 2) {
-    return '广色域 P3';
-  }
-  return '自动';
+  return refreshOptionTitle(COLOR_PROFILE_OPTIONS, normalizeMode12(mode));
 }
 
 export const DYNAMIC_RANGE_OPTIONS: Array<RefreshOption> = [
@@ -484,18 +487,11 @@ export const DYNAMIC_RANGE_OPTIONS: Array<RefreshOption> = [
 ];
 
 export function normalizeDynamicRangeMode(value: number): number {
-  return value === 1 || value === 2 ? value : 0;
+  return normalizeMode12(value);
 }
 
 export function dynamicRangeDisplayName(mode: number): string {
-  const normalized: number = normalizeDynamicRangeMode(mode);
-  if (normalized === 1) {
-    return '10-bit SDR';
-  }
-  if (normalized === 2) {
-    return '真 HDR';
-  }
-  return '关闭（8-bit）';
+  return refreshOptionTitle(DYNAMIC_RANGE_OPTIONS, normalizeMode12(mode));
 }
 
 export function formatCodecWithBitDepth(
@@ -542,12 +538,16 @@ export const TRACKPAD_SCROLL_SPEED_MAX: number = 3.0;
 export const TRACKPAD_SCROLL_SPEED_STEP: number = 0.05;
 export const DEFAULT_TRACKPAD_SCROLL_SPEED: number = 1.0;
 
-export function normalizeTrackpadSpeed(value: number): number {
+function normalizeSpeedStep(value: number, min: number, max: number, fallback: number): number {
   if (!Number.isFinite(value)) {
-    return DEFAULT_TRACKPAD_SPEED;
+    return fallback;
   }
-  const clamped: number = Math.min(TRACKPAD_SPEED_MAX, Math.max(TRACKPAD_SPEED_MIN, value));
+  const clamped: number = Math.min(max, Math.max(min, value));
   return Math.round(clamped * 20) / 20;
+}
+
+export function normalizeTrackpadSpeed(value: number): number {
+  return normalizeSpeedStep(value, TRACKPAD_SPEED_MIN, TRACKPAD_SPEED_MAX, DEFAULT_TRACKPAD_SPEED);
 }
 
 export function formatTrackpadSpeed(value: number): string {
@@ -555,11 +555,9 @@ export function formatTrackpadSpeed(value: number): string {
 }
 
 export function normalizeTrackpadScrollSpeed(value: number): number {
-  if (!Number.isFinite(value)) {
-    return DEFAULT_TRACKPAD_SCROLL_SPEED;
-  }
-  const clamped: number = Math.min(TRACKPAD_SCROLL_SPEED_MAX, Math.max(TRACKPAD_SCROLL_SPEED_MIN, value));
-  return Math.round(clamped * 20) / 20;
+  return normalizeSpeedStep(
+    value, TRACKPAD_SCROLL_SPEED_MIN, TRACKPAD_SCROLL_SPEED_MAX, DEFAULT_TRACKPAD_SCROLL_SPEED
+  );
 }
 
 export function formatTrackpadScrollSpeed(value: number): string {
@@ -713,14 +711,7 @@ export const HARMONY_PHONE_DEFAULT_MODE_ORDER: Array<ModeLaunchEntryId> = [
 ];
 
 export function defaultHarmonyModeOrder(isPhone: boolean): Array<ModeLaunchEntryId> {
-  const src: Array<ModeLaunchEntryId> = isPhone
-    ? HARMONY_PHONE_DEFAULT_MODE_ORDER
-    : HARMONY_TABLET_DEFAULT_MODE_ORDER;
-  const out: Array<ModeLaunchEntryId> = [];
-  for (let i: number = 0; i < src.length; i++) {
-    out.push(src[i]);
-  }
-  return out;
+  return (isPhone ? HARMONY_PHONE_DEFAULT_MODE_ORDER : HARMONY_TABLET_DEFAULT_MODE_ORDER).slice();
 }
 
 export function isValidHarmonyModeEntry(id: string, isPhone: boolean): boolean {

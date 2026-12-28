@@ -392,8 +392,8 @@ void HostController::set_lan_service_enabled(bool enabled) {
   }
 }
 
-void HostController::refresh_lan_local_ips_locked() {
-  const auto ifaces = enumerate_host_lan_ipv4();
+void HostController::apply_lan_interfaces_locked(
+    const platform::LocalLanInterfaces& ifaces) {
   lan_local_interfaces_ = ifaces;
   lan_local_ips_.clear();
   lan_local_ips_.reserve(ifaces.candidates.size());
@@ -409,16 +409,17 @@ void HostController::refresh_lan_local_ips_locked() {
   if (lan_discovery_ != nullptr) {
     lan_discovery_->set_usb_ips(lan_usb_ips_);
   }
-  if (!lan_selected_ip_.empty()) {
-    const bool still_present =
-        std::find(lan_local_ips_.begin(), lan_local_ips_.end(),
-                  lan_selected_ip_) != lan_local_ips_.end();
-    if (!still_present) {
-      lan_selected_ip_.clear();
-    }
+  if (!lan_selected_ip_.empty() &&
+      std::find(lan_local_ips_.begin(), lan_local_ips_.end(),
+                lan_selected_ip_) == lan_local_ips_.end()) {
+    lan_selected_ip_.clear();
   }
   lan_local_ip_ = resolve_effective_lan_ip(lan_local_ips_, lan_selected_ip_);
   refresh_lan_firewall_status_locked(false);
+}
+
+void HostController::refresh_lan_local_ips_locked() {
+  apply_lan_interfaces_locked(enumerate_host_lan_ipv4());
 }
 
 void HostController::refresh_lan_firewall_status_locked(bool force_query) {
@@ -528,28 +529,7 @@ void HostController::set_lan_preferred_ip(const std::string& ip) {
   }
   std::lock_guard llock(lan_mutex_);
   if (refreshed_ifaces.has_value()) {
-    lan_local_interfaces_ = *refreshed_ifaces;
-    lan_local_ips_.clear();
-    lan_local_ips_.reserve(refreshed_ifaces->candidates.size());
-    lan_usb_ips_.clear();
-    for (const auto& cand : refreshed_ifaces->candidates) {
-      if (!cand.ipv4.empty()) {
-        lan_local_ips_.push_back(cand.ipv4);
-        if (cand.is_usb_tether) {
-          lan_usb_ips_.push_back(cand.ipv4);
-        }
-      }
-    }
-    if (lan_discovery_ != nullptr) {
-      lan_discovery_->set_usb_ips(lan_usb_ips_);
-    }
-    if (!lan_selected_ip_.empty() &&
-        std::find(lan_local_ips_.begin(), lan_local_ips_.end(),
-                  lan_selected_ip_) == lan_local_ips_.end()) {
-      lan_selected_ip_.clear();
-    }
-    lan_local_ip_ = resolve_effective_lan_ip(lan_local_ips_, lan_selected_ip_);
-    refresh_lan_firewall_status_locked(false);
+    apply_lan_interfaces_locked(*refreshed_ifaces);
   }
   if (std::find(lan_local_ips_.begin(), lan_local_ips_.end(), ip) ==
       lan_local_ips_.end()) {
@@ -970,29 +950,7 @@ void HostController::lan_worker_loop() {
       // Enumerate adapters outside lan_mutex_ to reduce lock hold time.
       const auto ifaces = enumerate_host_lan_ipv4();
       std::lock_guard llock(lan_mutex_);
-      lan_local_interfaces_ = ifaces;
-      lan_local_ips_.clear();
-      lan_local_ips_.reserve(ifaces.candidates.size());
-      lan_usb_ips_.clear();
-      for (const auto& cand : ifaces.candidates) {
-        if (!cand.ipv4.empty()) {
-          lan_local_ips_.push_back(cand.ipv4);
-          if (cand.is_usb_tether) {
-            lan_usb_ips_.push_back(cand.ipv4);
-          }
-        }
-      }
-      if (lan_discovery_ != nullptr) {
-        lan_discovery_->set_usb_ips(lan_usb_ips_);
-      }
-      if (!lan_selected_ip_.empty() &&
-          std::find(lan_local_ips_.begin(), lan_local_ips_.end(),
-                    lan_selected_ip_) == lan_local_ips_.end()) {
-        lan_selected_ip_.clear();
-      }
-      lan_local_ip_ =
-          resolve_effective_lan_ip(lan_local_ips_, lan_selected_ip_);
-      refresh_lan_firewall_status_locked(false);
+      apply_lan_interfaces_locked(ifaces);
     }
     for (auto& peer : accepted) {
       attach_lan_peer(std::move(peer));
@@ -1050,28 +1008,7 @@ void HostController::attach_lan_peer(deskmate::platform::AcceptedLanPeer peer) {
     // Enumerate adapters outside lan_mutex_ to reduce lock contention.
     const auto ifaces = enumerate_host_lan_ipv4();
     std::lock_guard llock(lan_mutex_);
-    lan_local_interfaces_ = ifaces;
-    lan_local_ips_.clear();
-    lan_local_ips_.reserve(ifaces.candidates.size());
-    lan_usb_ips_.clear();
-    for (const auto& cand : ifaces.candidates) {
-      if (!cand.ipv4.empty()) {
-        lan_local_ips_.push_back(cand.ipv4);
-        if (cand.is_usb_tether) {
-          lan_usb_ips_.push_back(cand.ipv4);
-        }
-      }
-    }
-    if (lan_discovery_ != nullptr) {
-      lan_discovery_->set_usb_ips(lan_usb_ips_);
-    }
-    if (!lan_selected_ip_.empty() &&
-        std::find(lan_local_ips_.begin(), lan_local_ips_.end(),
-                  lan_selected_ip_) == lan_local_ips_.end()) {
-      lan_selected_ip_.clear();
-    }
-    lan_local_ip_ = resolve_effective_lan_ip(lan_local_ips_, lan_selected_ip_);
-    refresh_lan_firewall_status_locked(false);
+    apply_lan_interfaces_locked(ifaces);
     is_usb_ip = deskmate::platform::is_peer_on_usb_network(
         peer.peer_ip, lan_local_interfaces_);
   }

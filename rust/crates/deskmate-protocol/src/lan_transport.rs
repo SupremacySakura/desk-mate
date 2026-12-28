@@ -1630,28 +1630,6 @@ impl<I: ByteIo> ByteIo for EncryptedByteIo<I> {
         self.write_with_owned_completion(source, None)
     }
 
-    fn write_with_completion(
-        &mut self,
-        source: &[u8],
-        on_complete: &mut dyn FnMut(WriteCompletion),
-    ) -> IoResult {
-        let result = self.write(source);
-        if result.status != IoStatus::WouldBlock {
-            let completed = result.bytes;
-            let requested = if result.status == IoStatus::Ok {
-                result.bytes
-            } else {
-                source.len()
-            };
-            on_complete(WriteCompletion {
-                status: result.status,
-                requested_bytes: requested,
-                completed_bytes: completed,
-            });
-        }
-        result
-    }
-
     fn cancel(&mut self) {
         self.notify_tx_completion(IoStatus::Closed, 0);
         self.inner.cancel();

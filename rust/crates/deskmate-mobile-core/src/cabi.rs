@@ -167,6 +167,51 @@ fn lock_unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+macro_rules! mc_deref_or_err {
+    ($ptr:expr, $method:ident, $var:ident) => {
+        let Some($var) = (unsafe { $ptr.$method() }) else {
+            return DM_MC_ERR_INVALID_ARG;
+        };
+    };
+}
+
+macro_rules! mc_create_fn {
+    ($name:ident, $wrapper:ident, $init:expr) => {
+        #[no_mangle]
+        pub extern "C" fn $name() -> *mut $wrapper {
+            Box::into_raw(Box::new($wrapper {
+                inner: Mutex::new($init),
+            }))
+        }
+    };
+}
+
+macro_rules! mc_destroy_fn {
+    ($name:ident, $create:ident, $wrapper:ident) => {
+        /// # Safety
+        #[doc = concat!("`handle` must be null or a pointer returned by [`", stringify!($create), "`].")]
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(handle: *mut $wrapper) {
+            if !handle.is_null() {
+                drop(unsafe { Box::from_raw(handle) });
+            }
+        }
+    };
+}
+
+macro_rules! mc_reset_new_fn {
+    ($name:ident, $wrapper:ident, $inner:ident) => {
+        /// # Safety
+        /// `handle` must be a valid non-null pointer.
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(handle: *mut $wrapper) -> i32 {
+            mc_deref_or_err!(handle, as_ref, h);
+            *lock_unpoison(&h.inner) = $inner::new();
+            DM_MC_OK
+        }
+    };
+}
+
 // ============================================================================
 // Flat #[repr(C)] structs
 // ============================================================================
@@ -692,29 +737,19 @@ pub extern "C" fn dm_mc_pressure_eval(
 // Hot-path exports: pen routing
 // ============================================================================
 
-#[no_mangle]
-pub extern "C" fn dm_mc_pen_router_create() -> *mut DmPenRouter {
-    Box::into_raw(Box::new(DmPenRouter {
-        inner: Mutex::new(PenRoutingLogic::new()),
-    }))
-}
+mc_create_fn!(dm_mc_pen_router_create, DmPenRouter, PenRoutingLogic::new());
 
-/// # Safety
-/// `handle` must be null or a pointer returned by [`dm_mc_pen_router_create`].
-#[no_mangle]
-pub unsafe extern "C" fn dm_mc_pen_router_destroy(handle: *mut DmPenRouter) {
-    if !handle.is_null() {
-        drop(unsafe { Box::from_raw(handle) });
-    }
-}
+mc_destroy_fn!(
+    dm_mc_pen_router_destroy,
+    dm_mc_pen_router_create,
+    DmPenRouter
+);
 
 /// # Safety
 /// `handle` must be null or a valid pointer returned by [`dm_mc_pen_router_create`].
 #[no_mangle]
 pub unsafe extern "C" fn dm_mc_pen_router_reset(handle: *mut DmPenRouter) -> i32 {
-    let Some(h) = (unsafe { handle.as_ref() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
+    mc_deref_or_err!(handle, as_ref, h);
     let mut logic = lock_unpoison(&h.inner);
     logic.reset_state();
     logic.set_software_eraser(false);
@@ -729,12 +764,8 @@ pub unsafe extern "C" fn dm_mc_pen_router_set_config(
     handle: *mut DmPenRouter,
     config: *const DmPenConfig,
 ) -> i32 {
-    let Some(h) = (unsafe { handle.as_ref() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
-    let Some(cfg) = (unsafe { config.as_ref() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
+    mc_deref_or_err!(handle, as_ref, h);
+    mc_deref_or_err!(config, as_ref, cfg);
     let mut logic = lock_unpoison(&h.inner);
     logic.set_software_eraser(cfg.software_eraser != 0);
     logic.set_software_barrel_secondary(cfg.software_barrel_secondary != 0);
@@ -761,15 +792,9 @@ pub unsafe extern "C" fn dm_mc_pen_router_route(
     input: *const DmPenRouteInput,
     output: *mut DmPenRouteOutput,
 ) -> i32 {
-    let Some(h) = (unsafe { handle.as_ref() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
-    let Some(inp) = (unsafe { input.as_ref() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
-    let Some(out) = (unsafe { output.as_mut() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
+    mc_deref_or_err!(handle, as_ref, h);
+    mc_deref_or_err!(input, as_ref, inp);
+    mc_deref_or_err!(output, as_mut, out);
 
     let mut result = DmPenRouteOutput::default();
     let mut logic = lock_unpoison(&h.inner);
@@ -880,9 +905,7 @@ pub unsafe extern "C" fn dm_mc_pen_compute_active_rect(
     inset: f32,
     out_rect: *mut DmSurfaceRect,
 ) -> i32 {
-    let Some(out) = (unsafe { out_rect.as_mut() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
+    mc_deref_or_err!(out_rect, as_mut, out);
     let rect = compute_tablet_active_rect(
         canvas_width,
         canvas_height,
@@ -904,21 +927,17 @@ pub unsafe extern "C" fn dm_mc_pen_compute_active_rect(
 // Hot-path exports: canvas multi-finger gesture
 // ============================================================================
 
-#[no_mangle]
-pub extern "C" fn dm_mc_canvas_gesture_create() -> *mut DmCanvasGesture {
-    Box::into_raw(Box::new(DmCanvasGesture {
-        inner: Mutex::new(CanvasGestureRecognizer::new()),
-    }))
-}
+mc_create_fn!(
+    dm_mc_canvas_gesture_create,
+    DmCanvasGesture,
+    CanvasGestureRecognizer::new()
+);
 
-/// # Safety
-/// `handle` must be null or a pointer returned by [`dm_mc_canvas_gesture_create`].
-#[no_mangle]
-pub unsafe extern "C" fn dm_mc_canvas_gesture_destroy(handle: *mut DmCanvasGesture) {
-    if !handle.is_null() {
-        drop(unsafe { Box::from_raw(handle) });
-    }
-}
+mc_destroy_fn!(
+    dm_mc_canvas_gesture_destroy,
+    dm_mc_canvas_gesture_create,
+    DmCanvasGesture
+);
 
 unsafe fn write_gesture_outputs(
     outputs: &[GestureOutput],
@@ -1021,9 +1040,7 @@ pub unsafe extern "C" fn dm_mc_canvas_gesture_reset(
     out_cap: usize,
     out_count: *mut usize,
 ) -> i32 {
-    let Some(h) = (unsafe { handle.as_ref() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
+    mc_deref_or_err!(handle, as_ref, h);
     let mut outputs = Vec::new();
     {
         let mut recognizer = lock_unpoison(&h.inner);
@@ -1045,9 +1062,7 @@ pub unsafe extern "C" fn dm_mc_canvas_gesture_set_activation_mode(
     is_mac_host: u8,
     pen_only_mode: u8,
 ) -> i32 {
-    let Some(h) = (unsafe { handle.as_ref() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
+    mc_deref_or_err!(handle, as_ref, h);
     let mode_str = if mode == 1 {
         ActivationMode::Always.as_str()
     } else {
@@ -1074,9 +1089,7 @@ pub unsafe extern "C" fn dm_mc_canvas_gesture_record_stylus(
     norm_x: f32,
     norm_y: f32,
 ) -> i32 {
-    let Some(h) = (unsafe { handle.as_ref() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
+    mc_deref_or_err!(handle, as_ref, h);
     let mut recognizer = lock_unpoison(&h.inner);
     if norm_x.is_finite()
         && norm_y.is_finite()
@@ -1102,12 +1115,8 @@ pub unsafe extern "C" fn dm_mc_canvas_gesture_process(
     out_cap: usize,
     out_count: *mut usize,
 ) -> i32 {
-    let Some(h) = (unsafe { handle.as_ref() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
-    let Some(f) = (unsafe { frame.as_ref() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
+    mc_deref_or_err!(handle, as_ref, h);
+    mc_deref_or_err!(frame, as_ref, f);
     if f.input_count > MAX_GESTURE_INPUTS || (f.input_count > 0 && f.inputs.is_null()) {
         return DM_MC_ERR_INVALID_ARG;
     }
@@ -1294,14 +1303,7 @@ pub extern "C" fn dm_mc_vibe_ptt_create(double_tap_gap_ms: i64) -> *mut DmVibePt
     }))
 }
 
-/// # Safety
-/// `handle` must be null or a pointer returned by [`dm_mc_vibe_ptt_create`].
-#[no_mangle]
-pub unsafe extern "C" fn dm_mc_vibe_ptt_destroy(handle: *mut DmVibePtt) {
-    if !handle.is_null() {
-        drop(unsafe { Box::from_raw(handle) });
-    }
-}
+mc_destroy_fn!(dm_mc_vibe_ptt_destroy, dm_mc_vibe_ptt_create, DmVibePtt);
 
 /// # Safety
 /// `handle` must be valid. `out_actions` must be valid for `out_cap` items when `out_cap > 0`.
@@ -1314,9 +1316,7 @@ pub unsafe extern "C" fn dm_mc_vibe_ptt_reset(
     out_cap: usize,
     out_count: *mut usize,
 ) -> i32 {
-    let Some(h) = (unsafe { handle.as_ref() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
+    mc_deref_or_err!(handle, as_ref, h);
     let (actions, snapshot) = {
         let mut ptt = lock_unpoison(&h.inner);
         let acts = ptt.abort_safety(emit_toggle_stop != 0);
@@ -1353,12 +1353,8 @@ pub unsafe extern "C" fn dm_mc_vibe_ptt_step(
     out_cap: usize,
     out_count: *mut usize,
 ) -> i32 {
-    let Some(h) = (unsafe { handle.as_ref() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
-    let Some(ev) = (unsafe { event.as_ref() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
+    mc_deref_or_err!(handle, as_ref, h);
+    mc_deref_or_err!(event, as_ref, ev);
 
     let (actions, snapshot, status_ok) = {
         let mut ptt = lock_unpoison(&h.inner);
@@ -1452,32 +1448,11 @@ pub unsafe extern "C" fn dm_mc_vibe_ptt_step(
 // Hot-path exports: microphone session gate
 // ============================================================================
 
-#[no_mangle]
-pub extern "C" fn dm_mc_mic_gate_create() -> *mut DmMicGate {
-    Box::into_raw(Box::new(DmMicGate {
-        inner: Mutex::new(MicSessionGate::new()),
-    }))
-}
+mc_create_fn!(dm_mc_mic_gate_create, DmMicGate, MicSessionGate::new());
 
-/// # Safety
-/// `handle` must be null or a pointer returned by [`dm_mc_mic_gate_create`].
-#[no_mangle]
-pub unsafe extern "C" fn dm_mc_mic_gate_destroy(handle: *mut DmMicGate) {
-    if !handle.is_null() {
-        drop(unsafe { Box::from_raw(handle) });
-    }
-}
+mc_destroy_fn!(dm_mc_mic_gate_destroy, dm_mc_mic_gate_create, DmMicGate);
 
-/// # Safety
-/// `handle` must be a valid non-null pointer.
-#[no_mangle]
-pub unsafe extern "C" fn dm_mc_mic_gate_reset(handle: *mut DmMicGate) -> i32 {
-    let Some(h) = (unsafe { handle.as_ref() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
-    *lock_unpoison(&h.inner) = MicSessionGate::new();
-    DM_MC_OK
-}
+mc_reset_new_fn!(dm_mc_mic_gate_reset, DmMicGate, MicSessionGate);
 
 /// # Safety
 /// `handle`, `input`, and `output` must be valid non-null pointers.
@@ -1487,15 +1462,9 @@ pub unsafe extern "C" fn dm_mc_mic_gate_step(
     input: *const DmMicGateInput,
     output: *mut DmMicGateOutput,
 ) -> i32 {
-    let Some(h) = (unsafe { handle.as_ref() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
-    let Some(inp) = (unsafe { input.as_ref() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
-    let Some(out) = (unsafe { output.as_mut() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
+    mc_deref_or_err!(handle, as_ref, h);
+    mc_deref_or_err!(input, as_ref, inp);
+    mc_deref_or_err!(output, as_mut, out);
 
     let mut gate = lock_unpoison(&h.inner);
     let mut res = DmMicGateOutput::default();
@@ -1611,32 +1580,23 @@ pub unsafe extern "C" fn dm_mc_mic_gate_step(
 // Hot-path exports: display transition
 // ============================================================================
 
-#[no_mangle]
-pub extern "C" fn dm_mc_display_transition_create() -> *mut DmDisplayTransition {
-    Box::into_raw(Box::new(DmDisplayTransition {
-        inner: Mutex::new(DisplayTransitionState::new()),
-    }))
-}
+mc_create_fn!(
+    dm_mc_display_transition_create,
+    DmDisplayTransition,
+    DisplayTransitionState::new()
+);
 
-/// # Safety
-/// `handle` must be null or a pointer returned by [`dm_mc_display_transition_create`].
-#[no_mangle]
-pub unsafe extern "C" fn dm_mc_display_transition_destroy(handle: *mut DmDisplayTransition) {
-    if !handle.is_null() {
-        drop(unsafe { Box::from_raw(handle) });
-    }
-}
+mc_destroy_fn!(
+    dm_mc_display_transition_destroy,
+    dm_mc_display_transition_create,
+    DmDisplayTransition
+);
 
-/// # Safety
-/// `handle` must be a valid non-null pointer.
-#[no_mangle]
-pub unsafe extern "C" fn dm_mc_display_transition_reset(handle: *mut DmDisplayTransition) -> i32 {
-    let Some(h) = (unsafe { handle.as_ref() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
-    *lock_unpoison(&h.inner) = DisplayTransitionState::new();
-    DM_MC_OK
-}
+mc_reset_new_fn!(
+    dm_mc_display_transition_reset,
+    DmDisplayTransition,
+    DisplayTransitionState
+);
 
 #[inline]
 fn static_str_ptr_len(s: &'static str) -> (*const u8, usize) {
@@ -1671,15 +1631,9 @@ pub unsafe extern "C" fn dm_mc_display_transition_step(
     input: *const DmDisplayTransitionInput,
     output: *mut DmDisplayTransitionOutput,
 ) -> i32 {
-    let Some(h) = (unsafe { handle.as_ref() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
-    let Some(inp) = (unsafe { input.as_ref() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
-    let Some(out) = (unsafe { output.as_mut() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
+    mc_deref_or_err!(handle, as_ref, h);
+    mc_deref_or_err!(input, as_ref, inp);
+    mc_deref_or_err!(output, as_mut, out);
 
     let mut dt = lock_unpoison(&h.inner);
     match inp.op {
@@ -1797,14 +1751,11 @@ pub extern "C" fn dm_mc_display_watchdog_create() -> *mut DmDisplayWatchdog {
     }))
 }
 
-/// # Safety
-/// `handle` must be null or a pointer returned by [`dm_mc_display_watchdog_create`].
-#[no_mangle]
-pub unsafe extern "C" fn dm_mc_display_watchdog_destroy(handle: *mut DmDisplayWatchdog) {
-    if !handle.is_null() {
-        drop(unsafe { Box::from_raw(handle) });
-    }
-}
+mc_destroy_fn!(
+    dm_mc_display_watchdog_destroy,
+    dm_mc_display_watchdog_create,
+    DmDisplayWatchdog
+);
 
 /// # Safety
 /// `handle` must be a valid non-null pointer.
@@ -1813,9 +1764,7 @@ pub unsafe extern "C" fn dm_mc_display_watchdog_reset(
     handle: *mut DmDisplayWatchdog,
     now_ms: i64,
 ) -> i32 {
-    let Some(h) = (unsafe { handle.as_ref() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
+    mc_deref_or_err!(handle, as_ref, h);
     let mut inner = lock_unpoison(&h.inner);
     inner.watchdog.reset(now_ms);
     inner.reconnect.reset_for_new_link_or_manual_reconnect();
@@ -1830,15 +1779,9 @@ pub unsafe extern "C" fn dm_mc_display_watchdog_evaluate(
     input: *const DmDisplayWatchdogInput,
     output: *mut DmDisplayWatchdogOutput,
 ) -> i32 {
-    let Some(h) = (unsafe { handle.as_ref() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
-    let Some(inp) = (unsafe { input.as_ref() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
-    let Some(out) = (unsafe { output.as_mut() }) else {
-        return DM_MC_ERR_INVALID_ARG;
-    };
+    mc_deref_or_err!(handle, as_ref, h);
+    mc_deref_or_err!(input, as_ref, inp);
+    mc_deref_or_err!(output, as_mut, out);
 
     let mut inner = lock_unpoison(&h.inner);
     if inp.reset_reconnect_quota != 0 {
@@ -2101,50 +2044,44 @@ fn dispatch_json_op(
 // ----------------------------------------------------------------------------
 
 fn work_mode_to_json(spec: &WorkModeSpec) -> JsonValue {
-    let mut m = BTreeMap::new();
-    m.insert("id".to_owned(), j_str(spec.id));
-    m.insert("title".to_owned(), j_str(spec.title));
-    m.insert(
-        "directionSubtitle".to_owned(),
-        j_str(spec.direction_subtitle),
-    );
-    m.insert("directionHint".to_owned(), j_str(spec.direction_hint));
-    m.insert("hostResource".to_owned(), j_str(spec.host_resource));
-    m.insert("wireMode".to_owned(), j_int(i64::from(spec.wire_mode)));
-    m.insert("carriesVideo".to_owned(), j_bool(spec.carries_video));
-    m.insert("hiddenOnPhone".to_owned(), j_bool(spec.hidden_on_phone));
-    m.insert(
-        "requiresIndependentConsent".to_owned(),
-        j_bool(spec.requires_independent_consent),
-    );
-    m.insert(
-        "isSixthWorkMode".to_owned(),
-        j_bool(spec.is_sixth_work_mode),
-    );
-    m.insert(
-        "legacyAliases".to_owned(),
-        JsonValue::Array(spec.legacy_aliases.iter().map(|&a| j_str(a)).collect()),
-    );
-    JsonValue::Object(m)
+    mini_json::object([
+        ("id", j_str(spec.id)),
+        ("title", j_str(spec.title)),
+        ("directionSubtitle", j_str(spec.direction_subtitle)),
+        ("directionHint", j_str(spec.direction_hint)),
+        ("hostResource", j_str(spec.host_resource)),
+        ("wireMode", j_int(i64::from(spec.wire_mode))),
+        ("carriesVideo", j_bool(spec.carries_video)),
+        ("hiddenOnPhone", j_bool(spec.hidden_on_phone)),
+        (
+            "requiresIndependentConsent",
+            j_bool(spec.requires_independent_consent),
+        ),
+        ("isSixthWorkMode", j_bool(spec.is_sixth_work_mode)),
+        (
+            "legacyAliases",
+            JsonValue::Array(spec.legacy_aliases.iter().map(|&a| j_str(a)).collect()),
+        ),
+    ])
 }
 
 fn settings_hit_to_json(hit: &SettingsSearchHit) -> JsonValue {
     let item = hit.item;
-    let mut m = BTreeMap::new();
-    m.insert("itemId".to_owned(), j_str(item.item_id));
-    m.insert("groupId".to_owned(), j_str(item.group.id()));
-    m.insert("groupTitle".to_owned(), j_str(item.group.title()));
-    m.insert("title".to_owned(), j_str(item.title));
-    m.insert("pathLabel".to_owned(), j_str(item.path_label));
-    m.insert("scopeLabel".to_owned(), j_str(item.scope_label));
-    m.insert("applyTiming".to_owned(), j_str(item.apply_timing));
-    m.insert("permissionNote".to_owned(), j_str(item.permission_note));
-    m.insert("advanced".to_owned(), j_bool(item.advanced));
-    m.insert("legacyEntryId".to_owned(), j_str(item.legacy_entry_id));
-    m.insert("score".to_owned(), j_int(i64::from(hit.score)));
-    m.insert("expandAdvanced".to_owned(), j_bool(hit.expand_advanced));
-    m.insert("focusTargetId".to_owned(), j_str(hit.focus_target_id));
-    JsonValue::Object(m)
+    mini_json::object([
+        ("itemId", j_str(item.item_id)),
+        ("groupId", j_str(item.group.id())),
+        ("groupTitle", j_str(item.group.title())),
+        ("title", j_str(item.title)),
+        ("pathLabel", j_str(item.path_label)),
+        ("scopeLabel", j_str(item.scope_label)),
+        ("applyTiming", j_str(item.apply_timing)),
+        ("permissionNote", j_str(item.permission_note)),
+        ("advanced", j_bool(item.advanced)),
+        ("legacyEntryId", j_str(item.legacy_entry_id)),
+        ("score", j_int(i64::from(hit.score))),
+        ("expandAdvanced", j_bool(hit.expand_advanced)),
+        ("focusTargetId", j_str(hit.focus_target_id)),
+    ])
 }
 
 fn mw_work_modes(req: &BTreeMap<String, JsonValue>) -> JsonValue {
@@ -2179,35 +2116,32 @@ fn mw_search_settings(req: &BTreeMap<String, JsonValue>) -> JsonValue {
         .iter()
         .map(settings_hit_to_json)
         .collect();
-    let mut out = BTreeMap::new();
-    out.insert("hits".to_owned(), JsonValue::Array(hits));
-    out.insert(
-        "groups".to_owned(),
-        JsonValue::Array(
-            SettingsGroup::ALL
-                .iter()
-                .map(|g| {
-                    let mut gm = BTreeMap::new();
-                    gm.insert("id".to_owned(), j_str(g.id()));
-                    gm.insert("title".to_owned(), j_str(g.title()));
-                    JsonValue::Object(gm)
-                })
-                .collect(),
+    mini_json::object([
+        ("hits", JsonValue::Array(hits)),
+        (
+            "groups",
+            JsonValue::Array(
+                SettingsGroup::ALL
+                    .iter()
+                    .map(|g| {
+                        mini_json::object([("id", j_str(g.id())), ("title", j_str(g.title()))])
+                    })
+                    .collect(),
+            ),
         ),
-    );
-    JsonValue::Object(out)
+    ])
 }
 
 fn mw_resolve_legacy_settings_redirect(req: &BTreeMap<String, JsonValue>) -> JsonValue {
     let key = mini_json::opt_str(req, "legacyEntryKey", "");
     let hit = mobile_workspace::resolve_legacy_settings_redirect(key);
-    let mut out = BTreeMap::new();
-    out.insert("found".to_owned(), j_bool(hit.is_some()));
-    out.insert(
-        "hit".to_owned(),
-        hit.as_ref().map_or(JsonValue::Null, settings_hit_to_json),
-    );
-    JsonValue::Object(out)
+    mini_json::object([
+        ("found", j_bool(hit.is_some())),
+        (
+            "hit",
+            hit.as_ref().map_or(JsonValue::Null, settings_hit_to_json),
+        ),
+    ])
 }
 
 fn parse_hud_action(s: &str) -> Option<HudActionId> {
@@ -2246,19 +2180,13 @@ fn mw_hud_bar_normalize(req: &BTreeMap<String, JsonValue>) -> JsonValue {
         .primary_actions()
         .iter()
         .map(|a| {
-            let mut m = BTreeMap::new();
-            m.insert("id".to_owned(), j_str(a.id()));
-            m.insert("title".to_owned(), j_str(a.title()));
-            m.insert("preservesVideo".to_owned(), j_bool(a.preserves_video()));
-            m.insert(
-                "switchesWorkMode".to_owned(),
-                j_bool(a.switches_work_mode()),
-            );
-            m.insert(
-                "disconnectsSession".to_owned(),
-                j_bool(a.disconnects_session()),
-            );
-            JsonValue::Object(m)
+            mini_json::object([
+                ("id", j_str(a.id())),
+                ("title", j_str(a.title())),
+                ("preservesVideo", j_bool(a.preserves_video())),
+                ("switchesWorkMode", j_bool(a.switches_work_mode())),
+                ("disconnectsSession", j_bool(a.disconnects_session())),
+            ])
         })
         .collect();
 
@@ -2278,12 +2206,7 @@ fn mw_hud_bar_normalize(req: &BTreeMap<String, JsonValue>) -> JsonValue {
     let badges: Vec<JsonValue> = model
         .visible_safety_badges(&safety)
         .into_iter()
-        .map(|b| {
-            let mut m = BTreeMap::new();
-            m.insert("id".to_owned(), j_str(hud_badge_id(b)));
-            m.insert("label".to_owned(), j_str(b.label()));
-            JsonValue::Object(m)
-        })
+        .map(|b| mini_json::object([("id", j_str(hud_badge_id(b))), ("label", j_str(b.label()))]))
         .collect();
 
     let mut out = BTreeMap::new();
@@ -2313,12 +2236,12 @@ fn mw_hud_bar_normalize(req: &BTreeMap<String, JsonValue>) -> JsonValue {
             .build_more_drawer(&caps)
             .into_iter()
             .map(|item| {
-                let mut m = BTreeMap::new();
-                m.insert("id".to_owned(), j_str(item.id));
-                m.insert("title".to_owned(), j_str(item.title));
-                m.insert("executable".to_owned(), j_bool(item.executable));
-                m.insert("unlockHint".to_owned(), j_str(item.unlock_hint));
-                JsonValue::Object(m)
+                mini_json::object([
+                    ("id", j_str(item.id)),
+                    ("title", j_str(item.title)),
+                    ("executable", j_bool(item.executable)),
+                    ("unlockHint", j_str(item.unlock_hint)),
+                ])
             })
             .collect();
         out.insert("moreDrawer".to_owned(), JsonValue::Array(drawer));
@@ -2361,35 +2284,35 @@ fn mw_mode_order_normalize(req: &BTreeMap<String, JsonValue>) -> JsonValue {
         .entries(available.as_deref())
         .into_iter()
         .map(|e| {
-            let mut m = BTreeMap::new();
-            m.insert("id".to_owned(), j_str(e.id));
-            m.insert("title".to_owned(), j_str(e.title));
-            m.insert("available".to_owned(), j_bool(e.available));
-            m.insert("quickEntry".to_owned(), j_bool(e.quick_entry));
-            JsonValue::Object(m)
+            mini_json::object([
+                ("id", j_str(e.id)),
+                ("title", j_str(e.title)),
+                ("available", j_bool(e.available)),
+                ("quickEntry", j_bool(e.quick_entry)),
+            ])
         })
         .collect();
 
-    let mut out = BTreeMap::new();
-    out.insert(
-        "version".to_owned(),
-        j_int(i64::from(mobile_workspace::MODE_ORDER_SCHEMA_VERSION)),
-    );
-    out.insert("isPhone".to_owned(), j_bool(ctrl.is_phone()));
-    out.insert("customLocked".to_owned(), j_bool(ctrl.is_user_customized()));
-    out.insert("gridLayout".to_owned(), j_bool(ctrl.is_grid_layout()));
-    out.insert(
-        "order".to_owned(),
-        JsonValue::Array(
-            ctrl.ordered_ids()
-                .iter()
-                .map(|s| j_str(s.clone()))
-                .collect(),
+    mini_json::object([
+        (
+            "version",
+            j_int(i64::from(mobile_workspace::MODE_ORDER_SCHEMA_VERSION)),
         ),
-    );
-    out.insert("serialized".to_owned(), j_str(ctrl.serialize()));
-    out.insert("entries".to_owned(), JsonValue::Array(entries));
-    JsonValue::Object(out)
+        ("isPhone", j_bool(ctrl.is_phone())),
+        ("customLocked", j_bool(ctrl.is_user_customized())),
+        ("gridLayout", j_bool(ctrl.is_grid_layout())),
+        (
+            "order",
+            JsonValue::Array(
+                ctrl.ordered_ids()
+                    .iter()
+                    .map(|s| j_str(s.clone()))
+                    .collect(),
+            ),
+        ),
+        ("serialized", j_str(ctrl.serialize())),
+        ("entries", JsonValue::Array(entries)),
+    ])
 }
 
 // ----------------------------------------------------------------------------
@@ -2413,22 +2336,16 @@ fn cd_evaluate_health(req: &BTreeMap<String, JsonValue>) -> JsonValue {
         recovering: mini_json::opt_bool(req, "recovering", false),
     };
     let r = connection_diagnostics::evaluate_connection_health(&input);
-    let mut out = BTreeMap::new();
-    out.insert("stabilityPct".to_owned(), j_int(i64::from(r.stability_pct)));
-    out.insert("title".to_owned(), j_str(r.title));
-    out.insert("subtitle".to_owned(), j_str(r.subtitle));
-    out.insert("isUnstable".to_owned(), j_bool(r.is_unstable));
-    out.insert("hasSevereJitter".to_owned(), j_bool(r.has_severe_jitter));
-    out.insert(
-        "hasModerateJitter".to_owned(),
-        j_bool(r.has_moderate_jitter),
-    );
-    out.insert(
-        "singleIdleWakeSpike".to_owned(),
-        j_bool(r.single_idle_wake_spike),
-    );
-    out.insert("worstGapMs".to_owned(), j_float(r.worst_gap_ms));
-    JsonValue::Object(out)
+    mini_json::object([
+        ("stabilityPct", j_int(i64::from(r.stability_pct))),
+        ("title", j_str(r.title)),
+        ("subtitle", j_str(r.subtitle)),
+        ("isUnstable", j_bool(r.is_unstable)),
+        ("hasSevereJitter", j_bool(r.has_severe_jitter)),
+        ("hasModerateJitter", j_bool(r.has_moderate_jitter)),
+        ("singleIdleWakeSpike", j_bool(r.single_idle_wake_spike)),
+        ("worstGapMs", j_float(r.worst_gap_ms)),
+    ])
 }
 
 fn parse_diagnostic_signals(m: &BTreeMap<String, JsonValue>) -> DiagnosticSignals {
@@ -2537,13 +2454,13 @@ fn fault_kind_from_str(s: &str) -> FaultKind {
 }
 
 fn attribution_to_json(a: &FaultAttribution) -> JsonValue {
-    let mut m = BTreeMap::new();
-    m.insert("kind".to_owned(), j_str(a.kind.id()));
-    m.insert("isWarning".to_owned(), j_bool(a.is_warning));
-    m.insert("badgeText".to_owned(), j_str(a.badge_text.clone()));
-    m.insert("title".to_owned(), j_str(a.title.clone()));
-    m.insert("detail".to_owned(), j_str(a.detail.clone()));
-    JsonValue::Object(m)
+    mini_json::object([
+        ("kind", j_str(a.kind.id())),
+        ("isWarning", j_bool(a.is_warning)),
+        ("badgeText", j_str(a.badge_text.clone())),
+        ("title", j_str(a.title.clone())),
+        ("detail", j_str(a.detail.clone())),
+    ])
 }
 
 fn cd_classify_fault(req: &BTreeMap<String, JsonValue>) -> JsonValue {
@@ -2574,10 +2491,10 @@ fn cd_build_summary(req: &BTreeMap<String, JsonValue>) -> JsonValue {
         })
         .unwrap_or_else(|| connection_diagnostics::classify_client_connection_fault(&signals));
     let summary = connection_diagnostics::build_diagnostic_summary(&signals, &attribution);
-    let mut out = BTreeMap::new();
-    out.insert("summary".to_owned(), j_str(summary));
-    out.insert("attribution".to_owned(), attribution_to_json(&attribution));
-    JsonValue::Object(out)
+    mini_json::object([
+        ("summary", j_str(summary)),
+        ("attribution", attribution_to_json(&attribution)),
+    ])
 }
 
 // ----------------------------------------------------------------------------
@@ -2630,56 +2547,41 @@ fn dcm_evaluate(req: &BTreeMap<String, JsonValue>) -> JsonValue {
     let options: Vec<JsonValue> = default_connect_mode::options()
         .iter()
         .map(|o| {
-            let mut m = BTreeMap::new();
-            m.insert("value".to_owned(), j_str(o.value));
-            m.insert("title".to_owned(), j_str(o.title));
-            m.insert("subtitle".to_owned(), j_str(o.subtitle));
-            JsonValue::Object(m)
+            mini_json::object([
+                ("value", j_str(o.value)),
+                ("title", j_str(o.title)),
+                ("subtitle", j_str(o.subtitle)),
+            ])
         })
         .collect();
 
-    let mut out = BTreeMap::new();
-    out.insert("action".to_owned(), j_str(action_str));
-    out.insert(
-        "targetWorkMode".to_owned(),
-        j_str(decision.target_work_mode),
-    );
-    out.insert("noticeMessage".to_owned(), j_str(decision.notice_message));
-    out.insert(
-        "openVibeLayout".to_owned(),
-        j_bool(decision.open_vibe_layout),
-    );
-    out.insert(
-        "resumeRecording".to_owned(),
-        j_bool(decision.resume_recording),
-    );
-    out.insert("resumePttLock".to_owned(), j_bool(decision.resume_ptt_lock));
-    out.insert(
-        "resumePendingSend".to_owned(),
-        j_bool(decision.resume_pending_send),
-    );
-    out.insert(
-        "requiresReview".to_owned(),
-        j_bool(decision.requires_review),
-    );
-    out.insert(
-        "autoEnterConsumed".to_owned(),
-        j_bool(ctrl.is_auto_enter_consumed_for_session()),
-    );
-    out.insert(
-        "normalizedPreference".to_owned(),
-        j_str(default_connect_mode::normalize_preference(raw_pref)),
-    );
-    out.insert(
-        "normalizedLastWorkMode".to_owned(),
-        j_str(default_connect_mode::normalize_last_work_mode(raw_last)),
-    );
-    out.insert(
-        "summaryText".to_owned(),
-        j_str(default_connect_mode::summary_text(raw_pref, raw_last)),
-    );
-    out.insert("options".to_owned(), JsonValue::Array(options));
-    JsonValue::Object(out)
+    mini_json::object([
+        ("action", j_str(action_str)),
+        ("targetWorkMode", j_str(decision.target_work_mode)),
+        ("noticeMessage", j_str(decision.notice_message)),
+        ("openVibeLayout", j_bool(decision.open_vibe_layout)),
+        ("resumeRecording", j_bool(decision.resume_recording)),
+        ("resumePttLock", j_bool(decision.resume_ptt_lock)),
+        ("resumePendingSend", j_bool(decision.resume_pending_send)),
+        ("requiresReview", j_bool(decision.requires_review)),
+        (
+            "autoEnterConsumed",
+            j_bool(ctrl.is_auto_enter_consumed_for_session()),
+        ),
+        (
+            "normalizedPreference",
+            j_str(default_connect_mode::normalize_preference(raw_pref)),
+        ),
+        (
+            "normalizedLastWorkMode",
+            j_str(default_connect_mode::normalize_last_work_mode(raw_last)),
+        ),
+        (
+            "summaryText",
+            j_str(default_connect_mode::summary_text(raw_pref, raw_last)),
+        ),
+        ("options", JsonValue::Array(options)),
+    ])
 }
 
 // ----------------------------------------------------------------------------
@@ -2732,10 +2634,10 @@ fn allowlist_entries_to_json(entries: &BTreeMap<String, String>) -> JsonValue {
         entries
             .iter()
             .map(|(hash, name)| {
-                let mut m = BTreeMap::new();
-                m.insert("hostIdentityHash".to_owned(), j_str(hash.clone()));
-                m.insert("hostDisplayName".to_owned(), j_str(name.clone()));
-                JsonValue::Object(m)
+                mini_json::object([
+                    ("hostIdentityHash", j_str(hash.clone())),
+                    ("hostDisplayName", j_str(name.clone())),
+                ])
             })
             .collect(),
     )
@@ -2834,64 +2736,58 @@ fn isc_evaluate(req: &BTreeMap<String, JsonValue>) -> JsonValue {
         }
     }
 
-    let mut out = BTreeMap::new();
-    out.insert("phase".to_owned(), j_str(consent_phase_str(ctrl.phase())));
-    out.insert(
-        "stopReason".to_owned(),
-        j_str(consent_stop_reason_str(ctrl.stop_reason())),
-    );
-    out.insert("authGeneration".to_owned(), j_int(ctrl.auth_generation()));
-    out.insert("authorized".to_owned(), j_bool(ctrl.is_authorized()));
-    out.insert(
-        "activelyControlling".to_owned(),
-        j_bool(ctrl.is_actively_controlling()),
-    );
-    out.insert(
-        "allowAlwaysOptionEnabled".to_owned(),
-        j_bool(ctrl.is_allow_always_option_enabled()),
-    );
-    out.insert(
-        "defaultChoice".to_owned(),
-        j_str(consent_choice_str(ctrl.default_choice())),
-    );
-    out.insert(
-        "lastEffectiveChoice".to_owned(),
-        j_str(consent_choice_str(ctrl.last_effective_choice())),
-    );
-    out.insert(
-        "lastEffectiveChoiceLabel".to_owned(),
-        j_str(input_share_consent::choice_label(
-            ctrl.last_effective_choice(),
-        )),
-    );
-    out.insert(
-        "persistedLongTerm".to_owned(),
-        j_bool(ctrl.was_persisted_long_term()),
-    );
-    out.insert(
-        "trustedHostRecognized".to_owned(),
-        j_bool(ctrl.is_trusted_host_recognized()),
-    );
-    out.insert(
-        "preservesOtherFourModes".to_owned(),
-        j_bool(ctrl.preserves_other_four_modes()),
-    );
-    out.insert(
-        "mustSendStopControl".to_owned(),
-        j_bool(ctrl.is_must_send_stop_control()),
-    );
-    out.insert(
-        "persistentStopBannerRequired".to_owned(),
-        j_bool(ctrl.is_persistent_stop_banner_required()),
-    );
-    out.insert(
-        "appInBackground".to_owned(),
-        j_bool(ctrl.is_app_in_background()),
-    );
-    out.insert("explanation".to_owned(), j_str(ctrl.explanation()));
-    out.insert("statusLabel".to_owned(), j_str(ctrl.status_label()));
-    out.insert("allowList".to_owned(), allowlist_entries_to_json(&mirror));
-    JsonValue::Object(out)
+    mini_json::object([
+        ("phase", j_str(consent_phase_str(ctrl.phase()))),
+        (
+            "stopReason",
+            j_str(consent_stop_reason_str(ctrl.stop_reason())),
+        ),
+        ("authGeneration", j_int(ctrl.auth_generation())),
+        ("authorized", j_bool(ctrl.is_authorized())),
+        (
+            "activelyControlling",
+            j_bool(ctrl.is_actively_controlling()),
+        ),
+        (
+            "allowAlwaysOptionEnabled",
+            j_bool(ctrl.is_allow_always_option_enabled()),
+        ),
+        (
+            "defaultChoice",
+            j_str(consent_choice_str(ctrl.default_choice())),
+        ),
+        (
+            "lastEffectiveChoice",
+            j_str(consent_choice_str(ctrl.last_effective_choice())),
+        ),
+        (
+            "lastEffectiveChoiceLabel",
+            j_str(input_share_consent::choice_label(
+                ctrl.last_effective_choice(),
+            )),
+        ),
+        ("persistedLongTerm", j_bool(ctrl.was_persisted_long_term())),
+        (
+            "trustedHostRecognized",
+            j_bool(ctrl.is_trusted_host_recognized()),
+        ),
+        (
+            "preservesOtherFourModes",
+            j_bool(ctrl.preserves_other_four_modes()),
+        ),
+        (
+            "mustSendStopControl",
+            j_bool(ctrl.is_must_send_stop_control()),
+        ),
+        (
+            "persistentStopBannerRequired",
+            j_bool(ctrl.is_persistent_stop_banner_required()),
+        ),
+        ("appInBackground", j_bool(ctrl.is_app_in_background())),
+        ("explanation", j_str(ctrl.explanation())),
+        ("statusLabel", j_str(ctrl.status_label())),
+        ("allowList", allowlist_entries_to_json(&mirror)),
+    ])
 }
 
 fn isc_allowlist_parse_serialize(req: &BTreeMap<String, JsonValue>) -> JsonValue {
@@ -2964,10 +2860,7 @@ fn isc_allowlist_parse_serialize(req: &BTreeMap<String, JsonValue>) -> JsonValue
 fn tek_config_response(cfg: &tablet_express_keys::Config) -> JsonValue {
     let serialized = tablet_express_keys::serialize_config(cfg);
     let parsed = mini_json::parse(&serialized).unwrap_or(JsonValue::Null);
-    let mut out = BTreeMap::new();
-    out.insert("config".to_owned(), parsed);
-    out.insert("serialized".to_owned(), j_str(serialized));
-    JsonValue::Object(out)
+    mini_json::object([("config", parsed), ("serialized", j_str(serialized))])
 }
 
 fn parse_tek_slot_from_obj(m: &BTreeMap<String, JsonValue>) -> TekKeySlot {
@@ -3020,35 +2913,29 @@ fn tek_format_shortcut(req: &BTreeMap<String, JsonValue>) -> JsonValue {
     let is_held = mini_json::opt_bool(req, "isHeld", false);
     let resolved = tablet_express_keys::resolve_effective_tap(&slot, is_mac);
 
-    let mut out = BTreeMap::new();
-    out.insert(
-        "shortcut".to_owned(),
-        j_str(tablet_express_keys::format_shortcut(&slot, is_mac)),
-    );
-    out.insert(
-        "sidebarSubLabel".to_owned(),
-        j_str(tablet_express_keys::format_sidebar_sub_label(
-            &slot,
-            is_mac,
-            software_eraser,
-            is_held,
-        )),
-    );
-    out.insert(
-        "actionTypeDisplayName".to_owned(),
-        j_str(tablet_express_keys::action_type_display_name(
-            &slot.action_type,
-        )),
-    );
-    out.insert(
-        "resolvedModMask".to_owned(),
-        j_int(i64::from(resolved.mod_mask)),
-    );
-    out.insert(
-        "resolvedHidUsage".to_owned(),
-        j_int(i64::from(resolved.hid_usage)),
-    );
-    JsonValue::Object(out)
+    mini_json::object([
+        (
+            "shortcut",
+            j_str(tablet_express_keys::format_shortcut(&slot, is_mac)),
+        ),
+        (
+            "sidebarSubLabel",
+            j_str(tablet_express_keys::format_sidebar_sub_label(
+                &slot,
+                is_mac,
+                software_eraser,
+                is_held,
+            )),
+        ),
+        (
+            "actionTypeDisplayName",
+            j_str(tablet_express_keys::action_type_display_name(
+                &slot.action_type,
+            )),
+        ),
+        ("resolvedModMask", j_int(i64::from(resolved.mod_mask))),
+        ("resolvedHidUsage", j_int(i64::from(resolved.hid_usage))),
+    ])
 }
 
 fn tek_resolve_tap(req: &BTreeMap<String, JsonValue>) -> JsonValue {
@@ -3061,15 +2948,15 @@ fn tek_resolve_tap(req: &BTreeMap<String, JsonValue>) -> JsonValue {
     let resolved = tablet_express_keys::resolve_effective_tap(&slot, is_mac);
     let hold_usage = tablet_express_keys::resolve_hold_usage(&slot, is_mac);
 
-    let mut out = BTreeMap::new();
-    out.insert("modMask".to_owned(), j_int(i64::from(resolved.mod_mask)));
-    out.insert("hidUsage".to_owned(), j_int(i64::from(resolved.hid_usage)));
-    out.insert("holdUsage".to_owned(), j_int(i64::from(hold_usage)));
-    out.insert(
-        "shortcut".to_owned(),
-        j_str(tablet_express_keys::format_shortcut(&slot, is_mac)),
-    );
-    JsonValue::Object(out)
+    mini_json::object([
+        ("modMask", j_int(i64::from(resolved.mod_mask))),
+        ("hidUsage", j_int(i64::from(resolved.hid_usage))),
+        ("holdUsage", j_int(i64::from(hold_usage))),
+        (
+            "shortcut",
+            j_str(tablet_express_keys::format_shortcut(&slot, is_mac)),
+        ),
+    ])
 }
 
 // ----------------------------------------------------------------------------
@@ -3079,10 +2966,7 @@ fn tek_resolve_tap(req: &BTreeMap<String, JsonValue>) -> JsonValue {
 fn tbs_config_response(cfg: &touch_bar_scenes::TouchBarConfig) -> JsonValue {
     let serialized = touch_bar_scenes::serialize_config(cfg);
     let parsed = mini_json::parse(&serialized).unwrap_or(JsonValue::Null);
-    let mut out = BTreeMap::new();
-    out.insert("config".to_owned(), parsed);
-    out.insert("serialized".to_owned(), j_str(serialized));
-    JsonValue::Object(out)
+    mini_json::object([("config", parsed), ("serialized", j_str(serialized))])
 }
 
 fn parse_tb_slot_from_obj(m: &BTreeMap<String, JsonValue>) -> TbSlot {
@@ -3152,15 +3036,12 @@ fn tbs_match_app(req: &BTreeMap<String, JsonValue>) -> JsonValue {
     let scene_name = touch_bar_scenes::find_scene_by_id(&cfg.scenes, &mres.scene_id)
         .map_or("", |s| s.name.as_str());
 
-    let mut out = BTreeMap::new();
-    out.insert("sceneId".to_owned(), j_str(mres.scene_id));
-    out.insert("sceneName".to_owned(), j_str(scene_name));
-    out.insert("matchSource".to_owned(), j_str(mres.match_source));
-    out.insert(
-        "explicitAppMatch".to_owned(),
-        j_bool(mres.explicit_app_match),
-    );
-    JsonValue::Object(out)
+    mini_json::object([
+        ("sceneId", j_str(mres.scene_id)),
+        ("sceneName", j_str(scene_name)),
+        ("matchSource", j_str(mres.match_source)),
+        ("explicitAppMatch", j_bool(mres.explicit_app_match)),
+    ])
 }
 
 fn tbs_resolve_shortcut(req: &BTreeMap<String, JsonValue>) -> JsonValue {
@@ -3173,17 +3054,17 @@ fn tbs_resolve_shortcut(req: &BTreeMap<String, JsonValue>) -> JsonValue {
     let sc = touch_bar_scenes::resolve_shortcut_for_host(&slot, is_mac_layout);
     let md = touch_bar_scenes::resolve_modifier_for_host(&slot, is_mac_layout);
 
-    let mut out = BTreeMap::new();
-    out.insert("actionType".to_owned(), j_str(slot.action_type.clone()));
-    out.insert("modMask".to_owned(), j_int(i64::from(sc.mod_mask)));
-    out.insert("hidUsage".to_owned(), j_int(i64::from(sc.hid_usage)));
-    out.insert("modifierBit".to_owned(), j_int(i64::from(md.mod_bit)));
-    out.insert("modifierUsage".to_owned(), j_int(i64::from(md.hid_usage)));
-    out.insert(
-        "hint".to_owned(),
-        j_str(touch_bar_scenes::format_slot_hint(&slot, is_mac_layout)),
-    );
-    JsonValue::Object(out)
+    mini_json::object([
+        ("actionType", j_str(slot.action_type.clone())),
+        ("modMask", j_int(i64::from(sc.mod_mask))),
+        ("hidUsage", j_int(i64::from(sc.hid_usage))),
+        ("modifierBit", j_int(i64::from(md.mod_bit))),
+        ("modifierUsage", j_int(i64::from(md.hid_usage))),
+        (
+            "hint",
+            j_str(touch_bar_scenes::format_slot_hint(&slot, is_mac_layout)),
+        ),
+    ])
 }
 
 // ----------------------------------------------------------------------------
@@ -3193,10 +3074,7 @@ fn tbs_resolve_shortcut(req: &BTreeMap<String, JsonValue>) -> JsonValue {
 fn vc_settings_response(settings: &vibe_coding::VibeSettings) -> JsonValue {
     let serialized = vibe_coding::serialize_settings(settings);
     let parsed = mini_json::parse(&serialized).unwrap_or(JsonValue::Null);
-    let mut out = BTreeMap::new();
-    out.insert("settings".to_owned(), parsed);
-    out.insert("serialized".to_owned(), j_str(serialized));
-    JsonValue::Object(out)
+    mini_json::object([("settings", parsed), ("serialized", j_str(serialized))])
 }
 
 fn vc_default_settings() -> JsonValue {
@@ -3225,25 +3103,16 @@ fn vc_validate_prompt(req: &BTreeMap<String, JsonValue>) -> JsonValue {
         PromptValidationResult::Empty => "empty",
         PromptValidationResult::TooLong => "too_long",
     };
-    let mut out = BTreeMap::new();
-    out.insert("result".to_owned(), j_str(result_str));
-    out.insert(
-        "valid".to_owned(),
-        j_bool(result == PromptValidationResult::Valid),
-    );
-    out.insert(
-        "byteLength".to_owned(),
-        j_int(vibe_coding::utf8_byte_length(text) as i64),
-    );
-    out.insert(
-        "maxBytes".to_owned(),
-        j_int(vibe_coding::MAX_PROMPT_UTF8_BYTES as i64),
-    );
-    out.insert(
-        "error".to_owned(),
-        err.map_or(JsonValue::Null, JsonValue::String),
-    );
-    JsonValue::Object(out)
+    mini_json::object([
+        ("result", j_str(result_str)),
+        ("valid", j_bool(result == PromptValidationResult::Valid)),
+        (
+            "byteLength",
+            j_int(vibe_coding::utf8_byte_length(text) as i64),
+        ),
+        ("maxBytes", j_int(vibe_coding::MAX_PROMPT_UTF8_BYTES as i64)),
+        ("error", err.map_or(JsonValue::Null, JsonValue::String)),
+    ])
 }
 
 fn vc_resolve_profile_for_app(req: &BTreeMap<String, JsonValue>) -> JsonValue {
@@ -3265,48 +3134,43 @@ fn vc_resolve_profile_for_app(req: &BTreeMap<String, JsonValue>) -> JsonValue {
         .slots
         .iter()
         .map(|slot| {
-            let mut sm = BTreeMap::new();
-            sm.insert("id".to_owned(), j_str(slot.id.clone()));
-            sm.insert("label".to_owned(), j_str(slot.label.clone()));
-            sm.insert("type".to_owned(), j_str(slot.action_type.wire_name()));
-            sm.insert("hidUsage".to_owned(), j_int(i64::from(slot.hid_usage)));
-            sm.insert(
-                "resolvedModifiers".to_owned(),
-                j_int(i64::from(slot.resolve_modifiers(is_windows))),
-            );
-            sm.insert("hintLabel".to_owned(), j_str(slot.hint_label(is_windows)));
-            sm.insert("autoEnter".to_owned(), j_bool(slot.auto_enter));
-            JsonValue::Object(sm)
+            mini_json::object([
+                ("id", j_str(slot.id.clone())),
+                ("label", j_str(slot.label.clone())),
+                ("type", j_str(slot.action_type.wire_name())),
+                ("hidUsage", j_int(i64::from(slot.hid_usage))),
+                (
+                    "resolvedModifiers",
+                    j_int(i64::from(slot.resolve_modifiers(is_windows))),
+                ),
+                ("hintLabel", j_str(slot.hint_label(is_windows))),
+                ("autoEnter", j_bool(slot.auto_enter)),
+            ])
         })
         .collect();
 
-    let mut pm = BTreeMap::new();
-    pm.insert("id".to_owned(), j_str(profile.id.clone()));
-    pm.insert("name".to_owned(), j_str(profile.name.clone()));
-    pm.insert("shortName".to_owned(), j_str(profile.short_name.clone()));
-    pm.insert("builtIn".to_owned(), j_bool(profile.built_in));
-    pm.insert("slots".to_owned(), JsonValue::Array(slots));
+    let profile_json = mini_json::object([
+        ("id", j_str(profile.id.clone())),
+        ("name", j_str(profile.name.clone())),
+        ("shortName", j_str(profile.short_name.clone())),
+        ("builtIn", j_bool(profile.built_in)),
+        ("slots", JsonValue::Array(slots)),
+    ]);
+    let hotkey_json = mini_json::object([
+        ("hidUsage", j_int(i64::from(eff_hk.hid_usage))),
+        ("modifiers", j_int(i64::from(eff_hk.modifiers))),
+        (
+            "triggerMode",
+            j_str(vibe_coding::trigger_mode_wire_name(eff_hk.trigger_mode)),
+        ),
+        ("displayLabel", j_str(eff_hk.display_label(is_windows))),
+    ]);
 
-    let mut hk = BTreeMap::new();
-    hk.insert("hidUsage".to_owned(), j_int(i64::from(eff_hk.hid_usage)));
-    hk.insert("modifiers".to_owned(), j_int(i64::from(eff_hk.modifiers)));
-    hk.insert(
-        "triggerMode".to_owned(),
-        j_str(vibe_coding::trigger_mode_wire_name(eff_hk.trigger_mode)),
-    );
-    hk.insert(
-        "displayLabel".to_owned(),
-        j_str(eff_hk.display_label(is_windows)),
-    );
-
-    let mut out = BTreeMap::new();
-    out.insert(
-        "mappedProfileId".to_owned(),
-        mapped.map_or(JsonValue::Null, j_str),
-    );
-    out.insert("profile".to_owned(), JsonValue::Object(pm));
-    out.insert("effectiveHotkey".to_owned(), JsonValue::Object(hk));
-    JsonValue::Object(out)
+    mini_json::object([
+        ("mappedProfileId", mapped.map_or(JsonValue::Null, j_str)),
+        ("profile", profile_json),
+        ("effectiveHotkey", hotkey_json),
+    ])
 }
 
 fn vc_should_use_phone_mic(req: &BTreeMap<String, JsonValue>) -> JsonValue {
@@ -3316,7 +3180,5 @@ fn vc_should_use_phone_mic(req: &BTreeMap<String, JsonValue>) -> JsonValue {
         mini_json::opt_bool(req, "micDriverUnavailable", false),
         mini_json::opt_bool(req, "micStandbyActive", false),
     );
-    let mut out = BTreeMap::new();
-    out.insert("shouldUsePhoneMic".to_owned(), j_bool(use_mic));
-    JsonValue::Object(out)
+    mini_json::object([("shouldUsePhoneMic", j_bool(use_mic))])
 }

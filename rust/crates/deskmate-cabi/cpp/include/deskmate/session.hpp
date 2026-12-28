@@ -44,7 +44,206 @@ namespace detail {
   return ClockEstimate{e.offset_ns, e.rtt_ns, e.drift_ppb, e.error_bound_ns,
                        e.sample_count};
 }
+[[nodiscard]] inline ReceivedTouchBarMessage from_c_tb_msg(
+    const DmReceivedTouchBarMessage& m) {
+  return ReceivedTouchBarMessage{
+      static_cast<ControlOpcode>(m.opcode), cabi_detail::to_vector(m.body)};
+}
+[[nodiscard]] inline ReceivedClipboardText from_c_clip_text(
+    const DmReceivedClipboardText& m) {
+  return ReceivedClipboardText{m.transfer_id, m.content_hash32,
+                               cabi_detail::to_string(m.text)};
+}
+[[nodiscard]] inline InputShareControlMessage from_c_isc(
+    const DmInputShareControlMessage& m) {
+  return InputShareControlMessage{
+      m.version, static_cast<InputShareAction>(m.action), m.flags,
+      m.auth_generation, m.lease_ttl_ms, m.reason_code,
+      cabi_detail::to_string(m.host_identity_hash)};
+}
 }  // namespace detail
+
+#define DESKMATE_HOST_SESSION_CALL(name) dm_host_session_##name
+#define DESKMATE_DEVICE_SESSION_CALL(name) dm_device_session_##name
+#define DESKMATE_SESSION_COMMON_METHODS(CALL) \
+  void start() { CALL(start)(handle_); } \
+  void pump() { CALL(pump)(handle_); } \
+  [[nodiscard]] SessionState state() const { \
+    return static_cast<SessionState>(CALL(state)(handle_)); \
+  } \
+  [[nodiscard]] bool is_terminal() const { \
+    return CALL(is_terminal)(handle_); \
+  } \
+  [[nodiscard]] std::optional<SessionFailure> failure() const { \
+    std::uint8_t f = 0; \
+    if (CALL(failure)(handle_, &f)) { \
+      return static_cast<SessionFailure>(f); \
+    } \
+    return std::nullopt; \
+  } \
+  [[nodiscard]] std::string_view failure_detail() const { \
+    return cabi_detail::to_string_view(CALL(failure_detail)(handle_)); \
+  } \
+  [[nodiscard]] std::uint32_t session_nonce() const { \
+    return CALL(session_nonce)(handle_); \
+  } \
+  [[nodiscard]] const std::optional<NegotiatedStream>& negotiated_stream() const { \
+    return cabi_detail::optional_cache<NegotiatedStream, DmNegotiatedStream>( \
+    negotiated_cache_, CALL(negotiated_stream), detail::from_c_neg, handle_); \
+  } \
+  [[nodiscard]] WorkMode work_mode() const { \
+    return static_cast<WorkMode>(CALL(work_mode)(handle_)); \
+  } \
+  [[nodiscard]] StreamQualityMessage stream_quality() const { \
+    return detail::from_c_sq(CALL(stream_quality)(handle_)); \
+  } \
+  void request_stop() { CALL(request_stop)(handle_); } \
+  void complete_stop() { CALL(complete_stop)(handle_); } \
+  void stop() { CALL(stop)(handle_); } \
+  [[nodiscard]] SessionCommandStatus request_clock_sync() { \
+    return static_cast<SessionCommandStatus>( \
+    CALL(request_clock_sync)(handle_)); \
+  } \
+  [[nodiscard]] const std::optional<ReconfigurationStatus>& reconfiguration() const { \
+    return cabi_detail::optional_cache<ReconfigurationStatus, DmReconfigurationStatus>( \
+    reconfig_cache_, CALL(reconfiguration), detail::from_c_reconfig, handle_); \
+  } \
+  [[nodiscard]] const std::optional<ClockEstimate>& clock_estimate() const { \
+    return cabi_detail::optional_cache<ClockEstimate, DmClockEstimate>( \
+    clock_cache_, CALL(clock_estimate), detail::from_c_clock_est, handle_); \
+  } \
+  [[nodiscard]] const std::optional<TabletTargetInfoMessage>& \
+  tablet_target_info() const { \
+    return cabi_detail::optional_cache<TabletTargetInfoMessage, DmTabletTargetInfoMessage>( \
+    tablet_cache_, CALL(tablet_target_info), detail::from_c_tti, handle_); \
+  } \
+  [[nodiscard]] SessionCommandStatus send_touch_bar_message( \
+  ControlOpcode opcode, std::span<const std::uint8_t> body) { \
+    return static_cast<SessionCommandStatus>( \
+    CALL(send_touch_bar_message)( \
+    handle_, static_cast<std::uint8_t>(opcode), \
+    cabi_detail::to_slice(body))); \
+  } \
+  [[nodiscard]] std::vector<ReceivedTouchBarMessage> take_touch_bar_messages() { \
+    return cabi_detail::collect_vec<ReceivedTouchBarMessage, DmReceivedTouchBarMessage, \
+    detail::from_c_tb_msg>(CALL(take_touch_bar_messages), handle_); \
+  } \
+  [[nodiscard]] bool peer_supports_clipboard_sync() const { \
+    return CALL(peer_supports_clipboard_sync)(handle_); \
+  } \
+  [[nodiscard]] bool clipboard_sync_negotiated() const { \
+    return CALL(clipboard_sync_negotiated)(handle_); \
+  } \
+  [[nodiscard]] ClipboardSendStatus send_clipboard_text(std::string_view utf8) { \
+    return static_cast<ClipboardSendStatus>(CALL(send_clipboard_text)( \
+    handle_, cabi_detail::to_slice(utf8))); \
+  } \
+  [[nodiscard]] std::vector<ReceivedClipboardText> take_clipboard_texts() { \
+    return cabi_detail::collect_vec<ReceivedClipboardText, DmReceivedClipboardText, \
+    detail::from_c_clip_text>(CALL(take_clipboard_texts), handle_); \
+  } \
+  [[nodiscard]] SessionCommandStatus send_color_profile( \
+  const ColorProfileMessage& message) { \
+    const DmColorProfileMessage c = detail::to_c_cp(message); \
+    return static_cast<SessionCommandStatus>( \
+    CALL(send_color_profile)(handle_, &c)); \
+  } \
+  [[nodiscard]] std::vector<ColorProfileMessage> take_color_profile_messages() { \
+    return cabi_detail::collect_vec<ColorProfileMessage, DmColorProfileMessage, \
+    detail::from_c_cp>(CALL(take_color_profile_messages), handle_); \
+  } \
+  [[nodiscard]] ColorProfileMessage color_profile() const { \
+    return detail::from_c_cp(CALL(color_profile)(handle_)); \
+  } \
+  [[nodiscard]] std::uint64_t color_profile_revision() const { \
+    return CALL(color_profile_revision)(handle_); \
+  } \
+  [[nodiscard]] SessionCommandStatus send_mic_control( \
+  const MicControlMessage& message) { \
+    const DmMicControlMessage c = detail::to_c_mic(message); \
+    return static_cast<SessionCommandStatus>( \
+    CALL(send_mic_control)(handle_, &c)); \
+  } \
+  [[nodiscard]] std::vector<MicControlMessage> take_mic_control_messages() { \
+    return cabi_detail::collect_vec<MicControlMessage, DmMicControlMessage, \
+    detail::from_c_mic>(CALL(take_mic_control_messages), handle_); \
+  } \
+  [[nodiscard]] SessionCommandStatus send_lan_video_config( \
+  const LanVideoConfigMessage& message) { \
+    const DmLanVideoConfigMessage c = detail::to_c_lvc(message); \
+    return static_cast<SessionCommandStatus>( \
+    CALL(send_lan_video_config)(handle_, &c)); \
+  } \
+  [[nodiscard]] std::vector<LanVideoConfigMessage> \
+  take_lan_video_config_messages() { \
+    return cabi_detail::collect_vec<LanVideoConfigMessage, DmLanVideoConfigMessage, \
+    detail::from_c_lvc>(CALL(take_lan_video_config_messages), handle_); \
+  } \
+  [[nodiscard]] const std::optional<LanVideoConfigMessage>& lan_video_config() const { \
+    return cabi_detail::optional_cache<LanVideoConfigMessage, DmLanVideoConfigMessage>( \
+    lan_cfg_cache_, CALL(lan_video_config), detail::from_c_lvc, handle_); \
+  } \
+  [[nodiscard]] std::uint64_t lan_video_config_revision() const { \
+    return CALL(lan_video_config_revision)(handle_); \
+  } \
+  [[nodiscard]] SessionCommandStatus send_lan_transport_feedback( \
+  const LanTransportFeedbackMessage& message) { \
+    const DmLanTransportFeedbackMessage c = detail::to_c_ltf(message); \
+    return static_cast<SessionCommandStatus>( \
+    CALL(send_lan_transport_feedback)(handle_, &c)); \
+  } \
+  [[nodiscard]] std::vector<LanTransportFeedbackMessage> \
+  take_lan_transport_feedback_messages() { \
+    return cabi_detail::collect_vec<LanTransportFeedbackMessage, DmLanTransportFeedbackMessage, \
+    detail::from_c_ltf>(CALL(take_lan_transport_feedback_messages), handle_); \
+  } \
+  [[nodiscard]] const std::optional<LanTransportFeedbackMessage>& \
+  last_lan_transport_feedback() const { \
+    return cabi_detail::optional_cache<LanTransportFeedbackMessage, DmLanTransportFeedbackMessage>( \
+    lan_fb_cache_, CALL(last_lan_transport_feedback), detail::from_c_ltf, handle_); \
+  } \
+  [[nodiscard]] bool peer_supports_readiness_feedback() const { \
+    return CALL(peer_supports_readiness_feedback)(handle_); \
+  } \
+  [[nodiscard]] bool readiness_feedback_negotiated() const { \
+    return CALL(readiness_feedback_negotiated)(handle_); \
+  } \
+  [[nodiscard]] bool peer_supports_input_share() const { \
+    return CALL(peer_supports_input_share)(handle_); \
+  } \
+  [[nodiscard]] bool input_share_negotiated() const { \
+    return CALL(input_share_negotiated)(handle_); \
+  } \
+  [[nodiscard]] SessionCommandStatus send_session_readiness( \
+  const SessionReadinessMessage& message) { \
+    const DmSessionReadinessMessage c = detail::to_c_sr(message); \
+    return static_cast<SessionCommandStatus>( \
+    CALL(send_session_readiness)(handle_, &c)); \
+  } \
+  [[nodiscard]] std::vector<SessionReadinessMessage> \
+  take_session_readiness_messages() { \
+    return cabi_detail::collect_vec<SessionReadinessMessage, DmSessionReadinessMessage, \
+    detail::from_c_sr>(CALL(take_session_readiness_messages), handle_); \
+  } \
+  [[nodiscard]] SessionCommandStatus send_input_share_control( \
+  const InputShareControlMessage& message) { \
+    const DmInputShareControlMessage c{ \
+      message.version, \
+      static_cast<std::uint8_t>(message.action), \
+      message.flags, \
+      message.auth_generation, \
+      message.lease_ttl_ms, \
+      message.reason_code, \
+      cabi_detail::to_slice(message.host_identity_hash)}; \
+    return static_cast<SessionCommandStatus>( \
+    CALL(send_input_share_control)(handle_, &c)); \
+  } \
+  [[nodiscard]] std::vector<InputShareControlMessage> \
+  take_input_share_control_messages() { \
+    return cabi_detail::collect_vec<InputShareControlMessage, \
+    DmInputShareControlMessage, detail::from_c_isc>( \
+    CALL(take_input_share_control_messages), handle_); \
+  }
 
 class HostSession {
  public:
@@ -99,46 +298,12 @@ class HostSession {
 
   HostSession(const HostSession&) = delete;
   HostSession& operator=(const HostSession&) = delete;
+  DESKMATE_SESSION_COMMON_METHODS(DESKMATE_HOST_SESSION_CALL)
 
-  void start() { dm_host_session_start(handle_); }
-  void pump() { dm_host_session_pump(handle_); }
-
-  [[nodiscard]] SessionState state() const {
-    return static_cast<SessionState>(dm_host_session_state(handle_));
-  }
-  [[nodiscard]] bool is_terminal() const {
-    return dm_host_session_is_terminal(handle_);
-  }
-  [[nodiscard]] std::optional<SessionFailure> failure() const {
-    std::uint8_t f = 0;
-    if (dm_host_session_failure(handle_, &f)) {
-      return static_cast<SessionFailure>(f);
-    }
-    return std::nullopt;
-  }
-  [[nodiscard]] std::string_view failure_detail() const {
-    return cabi_detail::to_string_view(dm_host_session_failure_detail(handle_));
-  }
-  [[nodiscard]] std::uint32_t session_nonce() const {
-    return dm_host_session_session_nonce(handle_);
-  }
-  [[nodiscard]] const std::optional<NegotiatedStream>& negotiated_stream() const {
-    DmNegotiatedStream n{};
-    if (dm_host_session_negotiated_stream(handle_, &n)) {
-      negotiated_cache_ = detail::from_c_neg(n);
-    } else {
-      negotiated_cache_.reset();
-    }
-    return negotiated_cache_;
-  }
   [[nodiscard]] const std::optional<NegotiatedStream>& active_video_stream() const {
-    DmNegotiatedStream n{};
-    if (dm_host_session_active_video_stream(handle_, &n)) {
-      active_video_cache_ = detail::from_c_neg(n);
-    } else {
-      active_video_cache_.reset();
-    }
-    return active_video_cache_;
+    return cabi_detail::optional_cache<NegotiatedStream, DmNegotiatedStream>(
+        active_video_cache_, dm_host_session_active_video_stream,
+        detail::from_c_neg, handle_);
   }
   [[nodiscard]] const std::optional<CapabilitySet>& peer_capabilities() const {
     CapabilitySet caps{};
@@ -241,9 +406,6 @@ class HostSession {
   [[nodiscard]] bool extended_display_present() const {
     return dm_host_session_extended_display_present(handle_);
   }
-  [[nodiscard]] WorkMode work_mode() const {
-    return static_cast<WorkMode>(dm_host_session_work_mode(handle_));
-  }
   void set_mirror_available(bool available) {
     dm_host_session_set_mirror_available(handle_, available);
   }
@@ -259,9 +421,6 @@ class HostSession {
   [[nodiscard]] SessionCommandStatus set_work_mode(WorkMode mode) {
     return static_cast<SessionCommandStatus>(
         dm_host_session_set_work_mode(handle_, static_cast<std::uint8_t>(mode)));
-  }
-  [[nodiscard]] StreamQualityMessage stream_quality() const {
-    return detail::from_c_sq(dm_host_session_stream_quality(handle_));
   }
   [[nodiscard]] std::uint64_t stream_quality_revision() const {
     return dm_host_session_stream_quality_revision(handle_);
@@ -281,9 +440,6 @@ class HostSession {
         handle_, static_cast<std::uint8_t>(event)));
   }
   void request_disconnect() { dm_host_session_request_disconnect(handle_); }
-  void request_stop() { dm_host_session_request_stop(handle_); }
-  void complete_stop() { dm_host_session_complete_stop(handle_); }
-  void stop() { dm_host_session_stop(handle_); }
   [[nodiscard]] SessionCommandStatus pause() {
     return static_cast<SessionCommandStatus>(dm_host_session_pause(handle_));
   }
@@ -303,28 +459,6 @@ class HostSession {
   }
   [[nodiscard]] bool cancel_pending_reconfiguration() {
     return dm_host_session_cancel_pending_reconfiguration(handle_);
-  }
-  [[nodiscard]] SessionCommandStatus request_clock_sync() {
-    return static_cast<SessionCommandStatus>(
-        dm_host_session_request_clock_sync(handle_));
-  }
-  [[nodiscard]] const std::optional<ReconfigurationStatus>& reconfiguration() const {
-    DmReconfigurationStatus r{};
-    if (dm_host_session_reconfiguration(handle_, &r)) {
-      reconfig_cache_ = detail::from_c_reconfig(r);
-    } else {
-      reconfig_cache_.reset();
-    }
-    return reconfig_cache_;
-  }
-  [[nodiscard]] const std::optional<ClockEstimate>& clock_estimate() const {
-    DmClockEstimate e{};
-    if (dm_host_session_clock_estimate(handle_, &e)) {
-      clock_cache_ = detail::from_c_clock_est(e);
-    } else {
-      clock_cache_.reset();
-    }
-    return clock_cache_;
   }
   [[nodiscard]] VideoSendStatus send_video_frame(
       std::span<const std::uint8_t> payload, std::uint64_t timestamp_us,
@@ -395,198 +529,6 @@ class HostSession {
                                       info.target_height_px};
     return static_cast<SessionCommandStatus>(
         dm_host_session_send_tablet_target_info(handle_, &c));
-  }
-  [[nodiscard]] const std::optional<TabletTargetInfoMessage>&
-  tablet_target_info() const {
-    DmTabletTargetInfoMessage c{};
-    if (dm_host_session_tablet_target_info(handle_, &c)) {
-      tablet_cache_ =
-          TabletTargetInfoMessage{c.flags, c.target_width_px, c.target_height_px};
-    } else {
-      tablet_cache_.reset();
-    }
-    return tablet_cache_;
-  }
-  [[nodiscard]] SessionCommandStatus send_touch_bar_message(
-      ControlOpcode opcode, std::span<const std::uint8_t> body) {
-    return static_cast<SessionCommandStatus>(
-        dm_host_session_send_touch_bar_message(
-            handle_, static_cast<std::uint8_t>(opcode),
-            cabi_detail::to_slice(body)));
-  }
-  [[nodiscard]] std::vector<ReceivedTouchBarMessage> take_touch_bar_messages() {
-    std::vector<ReceivedTouchBarMessage> out;
-    auto cb = [](void* ctx, const DmReceivedTouchBarMessage* m) {
-      static_cast<std::vector<ReceivedTouchBarMessage>*>(ctx)->push_back(
-          ReceivedTouchBarMessage{static_cast<ControlOpcode>(m->opcode),
-                                  cabi_detail::to_vector(m->body)});
-    };
-    dm_host_session_take_touch_bar_messages(handle_, &out, cb);
-    return out;
-  }
-  [[nodiscard]] bool peer_supports_clipboard_sync() const {
-    return dm_host_session_peer_supports_clipboard_sync(handle_);
-  }
-  [[nodiscard]] bool clipboard_sync_negotiated() const {
-    return dm_host_session_clipboard_sync_negotiated(handle_);
-  }
-  [[nodiscard]] ClipboardSendStatus send_clipboard_text(std::string_view utf8) {
-    return static_cast<ClipboardSendStatus>(dm_host_session_send_clipboard_text(
-        handle_, cabi_detail::to_slice(utf8)));
-  }
-  [[nodiscard]] std::vector<ReceivedClipboardText> take_clipboard_texts() {
-    std::vector<ReceivedClipboardText> out;
-    auto cb = [](void* ctx, const DmReceivedClipboardText* t) {
-      static_cast<std::vector<ReceivedClipboardText>*>(ctx)->push_back(
-          ReceivedClipboardText{t->transfer_id, t->content_hash32,
-                                cabi_detail::to_string(t->text)});
-    };
-    dm_host_session_take_clipboard_texts(handle_, &out, cb);
-    return out;
-  }
-  [[nodiscard]] SessionCommandStatus send_color_profile(
-      const ColorProfileMessage& message) {
-    const DmColorProfileMessage c = detail::to_c_cp(message);
-    return static_cast<SessionCommandStatus>(
-        dm_host_session_send_color_profile(handle_, &c));
-  }
-  [[nodiscard]] std::vector<ColorProfileMessage> take_color_profile_messages() {
-    std::vector<ColorProfileMessage> out;
-    auto cb = [](void* ctx, const DmColorProfileMessage* m) {
-      static_cast<std::vector<ColorProfileMessage>*>(ctx)->push_back(
-          detail::from_c_cp(*m));
-    };
-    dm_host_session_take_color_profile_messages(handle_, &out, cb);
-    return out;
-  }
-  [[nodiscard]] ColorProfileMessage color_profile() const {
-    return detail::from_c_cp(dm_host_session_color_profile(handle_));
-  }
-  [[nodiscard]] std::uint64_t color_profile_revision() const {
-    return dm_host_session_color_profile_revision(handle_);
-  }
-  [[nodiscard]] SessionCommandStatus send_mic_control(
-      const MicControlMessage& message) {
-    const DmMicControlMessage c = detail::to_c_mic(message);
-    return static_cast<SessionCommandStatus>(
-        dm_host_session_send_mic_control(handle_, &c));
-  }
-  [[nodiscard]] std::vector<MicControlMessage> take_mic_control_messages() {
-    std::vector<MicControlMessage> out;
-    auto cb = [](void* ctx, const DmMicControlMessage* m) {
-      static_cast<std::vector<MicControlMessage>*>(ctx)->push_back(
-          detail::from_c_mic(*m));
-    };
-    dm_host_session_take_mic_control_messages(handle_, &out, cb);
-    return out;
-  }
-  [[nodiscard]] SessionCommandStatus send_lan_video_config(
-      const LanVideoConfigMessage& message) {
-    const DmLanVideoConfigMessage c = detail::to_c_lvc(message);
-    return static_cast<SessionCommandStatus>(
-        dm_host_session_send_lan_video_config(handle_, &c));
-  }
-  [[nodiscard]] std::vector<LanVideoConfigMessage>
-  take_lan_video_config_messages() {
-    std::vector<LanVideoConfigMessage> out;
-    auto cb = [](void* ctx, const DmLanVideoConfigMessage* m) {
-      static_cast<std::vector<LanVideoConfigMessage>*>(ctx)->push_back(
-          detail::from_c_lvc(*m));
-    };
-    dm_host_session_take_lan_video_config_messages(handle_, &out, cb);
-    return out;
-  }
-  [[nodiscard]] const std::optional<LanVideoConfigMessage>& lan_video_config() const {
-    DmLanVideoConfigMessage c{};
-    if (dm_host_session_lan_video_config(handle_, &c)) {
-      lan_cfg_cache_ = detail::from_c_lvc(c);
-    } else {
-      lan_cfg_cache_.reset();
-    }
-    return lan_cfg_cache_;
-  }
-  [[nodiscard]] std::uint64_t lan_video_config_revision() const {
-    return dm_host_session_lan_video_config_revision(handle_);
-  }
-  [[nodiscard]] SessionCommandStatus send_lan_transport_feedback(
-      const LanTransportFeedbackMessage& message) {
-    const DmLanTransportFeedbackMessage c = detail::to_c_ltf(message);
-    return static_cast<SessionCommandStatus>(
-        dm_host_session_send_lan_transport_feedback(handle_, &c));
-  }
-  [[nodiscard]] std::vector<LanTransportFeedbackMessage>
-  take_lan_transport_feedback_messages() {
-    std::vector<LanTransportFeedbackMessage> out;
-    auto cb = [](void* ctx, const DmLanTransportFeedbackMessage* m) {
-      static_cast<std::vector<LanTransportFeedbackMessage>*>(ctx)->push_back(
-          detail::from_c_ltf(*m));
-    };
-    dm_host_session_take_lan_transport_feedback_messages(handle_, &out, cb);
-    return out;
-  }
-  [[nodiscard]] const std::optional<LanTransportFeedbackMessage>&
-  last_lan_transport_feedback() const {
-    DmLanTransportFeedbackMessage c{};
-    if (dm_host_session_last_lan_transport_feedback(handle_, &c)) {
-      lan_fb_cache_ = detail::from_c_ltf(c);
-    } else {
-      lan_fb_cache_.reset();
-    }
-    return lan_fb_cache_;
-  }
-  [[nodiscard]] bool peer_supports_readiness_feedback() const {
-    return dm_host_session_peer_supports_readiness_feedback(handle_);
-  }
-  [[nodiscard]] bool readiness_feedback_negotiated() const {
-    return dm_host_session_readiness_feedback_negotiated(handle_);
-  }
-  [[nodiscard]] bool peer_supports_input_share() const {
-    return dm_host_session_peer_supports_input_share(handle_);
-  }
-  [[nodiscard]] bool input_share_negotiated() const {
-    return dm_host_session_input_share_negotiated(handle_);
-  }
-  [[nodiscard]] SessionCommandStatus send_session_readiness(
-      const SessionReadinessMessage& message) {
-    const DmSessionReadinessMessage c = detail::to_c_sr(message);
-    return static_cast<SessionCommandStatus>(
-        dm_host_session_send_session_readiness(handle_, &c));
-  }
-  [[nodiscard]] std::vector<SessionReadinessMessage>
-  take_session_readiness_messages() {
-    std::vector<SessionReadinessMessage> out;
-    auto cb = [](void* ctx, const DmSessionReadinessMessage* m) {
-      static_cast<std::vector<SessionReadinessMessage>*>(ctx)->push_back(
-          detail::from_c_sr(*m));
-    };
-    dm_host_session_take_session_readiness_messages(handle_, &out, cb);
-    return out;
-  }
-  [[nodiscard]] SessionCommandStatus send_input_share_control(
-      const InputShareControlMessage& message) {
-    const DmInputShareControlMessage c{
-        message.version,
-        static_cast<std::uint8_t>(message.action),
-        message.flags,
-        message.auth_generation,
-        message.lease_ttl_ms,
-        message.reason_code,
-        cabi_detail::to_slice(message.host_identity_hash)};
-    return static_cast<SessionCommandStatus>(
-        dm_host_session_send_input_share_control(handle_, &c));
-  }
-  [[nodiscard]] std::vector<InputShareControlMessage>
-  take_input_share_control_messages() {
-    std::vector<InputShareControlMessage> out;
-    auto cb = [](void* ctx, const DmInputShareControlMessage* m) {
-      static_cast<std::vector<InputShareControlMessage>*>(ctx)->push_back(
-          InputShareControlMessage{
-              m->version, static_cast<InputShareAction>(m->action), m->flags,
-              m->auth_generation, m->lease_ttl_ms, m->reason_code,
-              cabi_detail::to_string(m->host_identity_hash)});
-    };
-    dm_host_session_take_input_share_control_messages(handle_, &out, cb);
-    return out;
   }
 
   [[nodiscard]] const DmHostSession* cabi_handle() const noexcept { return handle_; }
@@ -668,50 +610,10 @@ class DeviceSession {
 
   DeviceSession(const DeviceSession&) = delete;
   DeviceSession& operator=(const DeviceSession&) = delete;
+  DESKMATE_SESSION_COMMON_METHODS(DESKMATE_DEVICE_SESSION_CALL)
 
-  void start() { dm_device_session_start(handle_); }
-  void pump() { dm_device_session_pump(handle_); }
-
-  [[nodiscard]] SessionState state() const {
-    return static_cast<SessionState>(dm_device_session_state(handle_));
-  }
-  [[nodiscard]] bool is_terminal() const {
-    return dm_device_session_is_terminal(handle_);
-  }
-  [[nodiscard]] std::optional<SessionFailure> failure() const {
-    std::uint8_t f = 0;
-    if (dm_device_session_failure(handle_, &f)) {
-      return static_cast<SessionFailure>(f);
-    }
-    return std::nullopt;
-  }
-  [[nodiscard]] std::string_view failure_detail() const {
-    return cabi_detail::to_string_view(
-        dm_device_session_failure_detail(handle_));
-  }
-  [[nodiscard]] std::uint32_t session_nonce() const {
-    return dm_device_session_session_nonce(handle_);
-  }
   [[nodiscard]] std::uint32_t video_stream_id() const {
     return dm_device_session_video_stream_id(handle_);
-  }
-  [[nodiscard]] const std::optional<NegotiatedStream>& negotiated_stream() const {
-    DmNegotiatedStream n{};
-    if (dm_device_session_negotiated_stream(handle_, &n)) {
-      negotiated_cache_ = detail::from_c_neg(n);
-    } else {
-      negotiated_cache_.reset();
-    }
-    return negotiated_cache_;
-  }
-  [[nodiscard]] const std::optional<ReconfigurationStatus>& reconfiguration() const {
-    DmReconfigurationStatus r{};
-    if (dm_device_session_reconfiguration(handle_, &r)) {
-      reconfig_cache_ = detail::from_c_reconfig(r);
-    } else {
-      reconfig_cache_.reset();
-    }
-    return reconfig_cache_;
   }
   [[nodiscard]] std::uint64_t attach_surface() {
     return dm_device_session_attach_surface(handle_);
@@ -721,9 +623,6 @@ class DeviceSession {
     return dm_device_session_surface_available(handle_);
   }
   void request_reconnect() { dm_device_session_request_reconnect(handle_); }
-  void request_stop() { dm_device_session_request_stop(handle_); }
-  void complete_stop() { dm_device_session_complete_stop(handle_); }
-  void stop() { dm_device_session_stop(handle_); }
   [[nodiscard]] std::vector<ReceivedVideoFrame> take_video_frames() {
     std::vector<ReceivedVideoFrame> out;
     auto cb = [](void* ctx, const DmReceivedVideoFrame* f) {
@@ -799,207 +698,8 @@ class DeviceSession {
     return static_cast<SessionCommandStatus>(
         dm_device_session_request_stream_quality(handle_, &c));
   }
-  [[nodiscard]] StreamQualityMessage stream_quality() const {
-    return detail::from_c_sq(dm_device_session_stream_quality(handle_));
-  }
-  [[nodiscard]] const std::optional<TabletTargetInfoMessage>&
-  tablet_target_info() const {
-    DmTabletTargetInfoMessage c{};
-    if (dm_device_session_tablet_target_info(handle_, &c)) {
-      tablet_cache_ =
-          TabletTargetInfoMessage{c.flags, c.target_width_px, c.target_height_px};
-    } else {
-      tablet_cache_.reset();
-    }
-    return tablet_cache_;
-  }
   [[nodiscard]] std::uint64_t tablet_target_info_revision() const {
     return dm_device_session_tablet_target_info_revision(handle_);
-  }
-  [[nodiscard]] SessionCommandStatus send_touch_bar_message(
-      ControlOpcode opcode, std::span<const std::uint8_t> body) {
-    return static_cast<SessionCommandStatus>(
-        dm_device_session_send_touch_bar_message(
-            handle_, static_cast<std::uint8_t>(opcode),
-            cabi_detail::to_slice(body)));
-  }
-  [[nodiscard]] std::vector<ReceivedTouchBarMessage> take_touch_bar_messages() {
-    std::vector<ReceivedTouchBarMessage> out;
-    auto cb = [](void* ctx, const DmReceivedTouchBarMessage* m) {
-      static_cast<std::vector<ReceivedTouchBarMessage>*>(ctx)->push_back(
-          ReceivedTouchBarMessage{static_cast<ControlOpcode>(m->opcode),
-                                  cabi_detail::to_vector(m->body)});
-    };
-    dm_device_session_take_touch_bar_messages(handle_, &out, cb);
-    return out;
-  }
-  [[nodiscard]] bool peer_supports_clipboard_sync() const {
-    return dm_device_session_peer_supports_clipboard_sync(handle_);
-  }
-  [[nodiscard]] bool clipboard_sync_negotiated() const {
-    return dm_device_session_clipboard_sync_negotiated(handle_);
-  }
-  [[nodiscard]] ClipboardSendStatus send_clipboard_text(std::string_view utf8) {
-    return static_cast<ClipboardSendStatus>(
-        dm_device_session_send_clipboard_text(handle_,
-                                              cabi_detail::to_slice(utf8)));
-  }
-  [[nodiscard]] std::vector<ReceivedClipboardText> take_clipboard_texts() {
-    std::vector<ReceivedClipboardText> out;
-    auto cb = [](void* ctx, const DmReceivedClipboardText* t) {
-      static_cast<std::vector<ReceivedClipboardText>*>(ctx)->push_back(
-          ReceivedClipboardText{t->transfer_id, t->content_hash32,
-                                cabi_detail::to_string(t->text)});
-    };
-    dm_device_session_take_clipboard_texts(handle_, &out, cb);
-    return out;
-  }
-  [[nodiscard]] SessionCommandStatus send_color_profile(
-      const ColorProfileMessage& message) {
-    const DmColorProfileMessage c = detail::to_c_cp(message);
-    return static_cast<SessionCommandStatus>(
-        dm_device_session_send_color_profile(handle_, &c));
-  }
-  [[nodiscard]] std::vector<ColorProfileMessage> take_color_profile_messages() {
-    std::vector<ColorProfileMessage> out;
-    auto cb = [](void* ctx, const DmColorProfileMessage* m) {
-      static_cast<std::vector<ColorProfileMessage>*>(ctx)->push_back(
-          detail::from_c_cp(*m));
-    };
-    dm_device_session_take_color_profile_messages(handle_, &out, cb);
-    return out;
-  }
-  [[nodiscard]] ColorProfileMessage color_profile() const {
-    return detail::from_c_cp(dm_device_session_color_profile(handle_));
-  }
-  [[nodiscard]] std::uint64_t color_profile_revision() const {
-    return dm_device_session_color_profile_revision(handle_);
-  }
-  [[nodiscard]] SessionCommandStatus send_mic_control(
-      const MicControlMessage& message) {
-    const DmMicControlMessage c = detail::to_c_mic(message);
-    return static_cast<SessionCommandStatus>(
-        dm_device_session_send_mic_control(handle_, &c));
-  }
-  [[nodiscard]] std::vector<MicControlMessage> take_mic_control_messages() {
-    std::vector<MicControlMessage> out;
-    auto cb = [](void* ctx, const DmMicControlMessage* m) {
-      static_cast<std::vector<MicControlMessage>*>(ctx)->push_back(
-          detail::from_c_mic(*m));
-    };
-    dm_device_session_take_mic_control_messages(handle_, &out, cb);
-    return out;
-  }
-  [[nodiscard]] SessionCommandStatus send_lan_video_config(
-      const LanVideoConfigMessage& message) {
-    const DmLanVideoConfigMessage c = detail::to_c_lvc(message);
-    return static_cast<SessionCommandStatus>(
-        dm_device_session_send_lan_video_config(handle_, &c));
-  }
-  [[nodiscard]] std::vector<LanVideoConfigMessage>
-  take_lan_video_config_messages() {
-    std::vector<LanVideoConfigMessage> out;
-    auto cb = [](void* ctx, const DmLanVideoConfigMessage* m) {
-      static_cast<std::vector<LanVideoConfigMessage>*>(ctx)->push_back(
-          detail::from_c_lvc(*m));
-    };
-    dm_device_session_take_lan_video_config_messages(handle_, &out, cb);
-    return out;
-  }
-  [[nodiscard]] const std::optional<LanVideoConfigMessage>& lan_video_config() const {
-    DmLanVideoConfigMessage c{};
-    if (dm_device_session_lan_video_config(handle_, &c)) {
-      lan_cfg_cache_ = detail::from_c_lvc(c);
-    } else {
-      lan_cfg_cache_.reset();
-    }
-    return lan_cfg_cache_;
-  }
-  [[nodiscard]] std::uint64_t lan_video_config_revision() const {
-    return dm_device_session_lan_video_config_revision(handle_);
-  }
-  [[nodiscard]] SessionCommandStatus send_lan_transport_feedback(
-      const LanTransportFeedbackMessage& message) {
-    const DmLanTransportFeedbackMessage c = detail::to_c_ltf(message);
-    return static_cast<SessionCommandStatus>(
-        dm_device_session_send_lan_transport_feedback(handle_, &c));
-  }
-  [[nodiscard]] std::vector<LanTransportFeedbackMessage>
-  take_lan_transport_feedback_messages() {
-    std::vector<LanTransportFeedbackMessage> out;
-    auto cb = [](void* ctx, const DmLanTransportFeedbackMessage* m) {
-      static_cast<std::vector<LanTransportFeedbackMessage>*>(ctx)->push_back(
-          detail::from_c_ltf(*m));
-    };
-    dm_device_session_take_lan_transport_feedback_messages(handle_, &out, cb);
-    return out;
-  }
-  [[nodiscard]] const std::optional<LanTransportFeedbackMessage>&
-  last_lan_transport_feedback() const {
-    DmLanTransportFeedbackMessage c{};
-    if (dm_device_session_last_lan_transport_feedback(handle_, &c)) {
-      lan_fb_cache_ = detail::from_c_ltf(c);
-    } else {
-      lan_fb_cache_.reset();
-    }
-    return lan_fb_cache_;
-  }
-  [[nodiscard]] bool peer_supports_readiness_feedback() const {
-    return dm_device_session_peer_supports_readiness_feedback(handle_);
-  }
-  [[nodiscard]] bool readiness_feedback_negotiated() const {
-    return dm_device_session_readiness_feedback_negotiated(handle_);
-  }
-  [[nodiscard]] bool peer_supports_input_share() const {
-    return dm_device_session_peer_supports_input_share(handle_);
-  }
-  [[nodiscard]] bool input_share_negotiated() const {
-    return dm_device_session_input_share_negotiated(handle_);
-  }
-  [[nodiscard]] SessionCommandStatus send_session_readiness(
-      const SessionReadinessMessage& message) {
-    const DmSessionReadinessMessage c = detail::to_c_sr(message);
-    return static_cast<SessionCommandStatus>(
-        dm_device_session_send_session_readiness(handle_, &c));
-  }
-  [[nodiscard]] std::vector<SessionReadinessMessage>
-  take_session_readiness_messages() {
-    std::vector<SessionReadinessMessage> out;
-    auto cb = [](void* ctx, const DmSessionReadinessMessage* m) {
-      static_cast<std::vector<SessionReadinessMessage>*>(ctx)->push_back(
-          detail::from_c_sr(*m));
-    };
-    dm_device_session_take_session_readiness_messages(handle_, &out, cb);
-    return out;
-  }
-  [[nodiscard]] SessionCommandStatus send_input_share_control(
-      const InputShareControlMessage& message) {
-    const DmInputShareControlMessage c{
-        message.version,
-        static_cast<std::uint8_t>(message.action),
-        message.flags,
-        message.auth_generation,
-        message.lease_ttl_ms,
-        message.reason_code,
-        cabi_detail::to_slice(message.host_identity_hash)};
-    return static_cast<SessionCommandStatus>(
-        dm_device_session_send_input_share_control(handle_, &c));
-  }
-  [[nodiscard]] std::vector<InputShareControlMessage>
-  take_input_share_control_messages() {
-    std::vector<InputShareControlMessage> out;
-    auto cb = [](void* ctx, const DmInputShareControlMessage* m) {
-      static_cast<std::vector<InputShareControlMessage>*>(ctx)->push_back(
-          InputShareControlMessage{
-              m->version, static_cast<InputShareAction>(m->action), m->flags,
-              m->auth_generation, m->lease_ttl_ms, m->reason_code,
-              cabi_detail::to_string(m->host_identity_hash)});
-    };
-    dm_device_session_take_input_share_control_messages(handle_, &out, cb);
-    return out;
-  }
-  [[nodiscard]] WorkMode work_mode() const {
-    return static_cast<WorkMode>(dm_device_session_work_mode(handle_));
   }
   [[nodiscard]] HostCapabilities host_capabilities() const {
     return detail::from_c_host_caps(
@@ -1011,19 +711,6 @@ class DeviceSession {
   }
   [[nodiscard]] bool acknowledge_external_recovery_idr() {
     return dm_device_session_acknowledge_external_recovery_idr(handle_);
-  }
-  [[nodiscard]] SessionCommandStatus request_clock_sync() {
-    return static_cast<SessionCommandStatus>(
-        dm_device_session_request_clock_sync(handle_));
-  }
-  [[nodiscard]] const std::optional<ClockEstimate>& clock_estimate() const {
-    DmClockEstimate e{};
-    if (dm_device_session_clock_estimate(handle_, &e)) {
-      clock_cache_ = detail::from_c_clock_est(e);
-    } else {
-      clock_cache_.reset();
-    }
-    return clock_cache_;
   }
   [[nodiscard]] bool recovery_gated() const {
     return dm_device_session_recovery_gated(handle_);
@@ -1069,5 +756,9 @@ class DeviceSession {
   mutable std::optional<std::uint32_t> recovery_id_cache_;
   mutable std::optional<ReceivedVideoFrame> last_good_frame_cache_;
 };
+
+#undef DESKMATE_SESSION_COMMON_METHODS
+#undef DESKMATE_DEVICE_SESSION_CALL
+#undef DESKMATE_HOST_SESSION_CALL
 
 }  // namespace deskmate::protocol

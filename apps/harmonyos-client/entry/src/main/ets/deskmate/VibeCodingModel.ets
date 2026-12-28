@@ -114,7 +114,8 @@ export interface VibeKeyChoice {
   shortLabel: string;
 }
 
-export const VIBE_KEY_CHOICES: Array<VibeKeyChoice> = [
+function buildVibeKeyChoices(): Array<VibeKeyChoice> {
+  const choices: Array<VibeKeyChoice> = [
   { usage: VIBE_KEY_FN, label: 'Fn', shortLabel: 'Fn' },
   { usage: VIBE_KEY_RALT, label: '右 Option / Alt', shortLabel: 'R-Opt/Alt' },
   { usage: VIBE_KEY_RCTRL, label: '右 Ctrl', shortLabel: 'R-Ctrl' },
@@ -132,77 +133,63 @@ export const VIBE_KEY_CHOICES: Array<VibeKeyChoice> = [
   { usage: VIBE_KEY_ESC, label: 'Esc', shortLabel: 'Esc' },
   { usage: VIBE_KEY_TAB, label: 'Tab', shortLabel: 'Tab' },
   { usage: VIBE_KEY_BACKSPACE, label: 'Backspace', shortLabel: '⌫' },
-  { usage: VIBE_KEY_GRAVE, label: '` (反引号)', shortLabel: '`' },
-  { usage: 0x04, label: 'A', shortLabel: 'A' },
-  { usage: 0x05, label: 'B', shortLabel: 'B' },
-  { usage: 0x06, label: 'C', shortLabel: 'C' },
-  { usage: 0x07, label: 'D', shortLabel: 'D' },
-  { usage: 0x08, label: 'E', shortLabel: 'E' },
-  { usage: 0x09, label: 'F', shortLabel: 'F' },
-  { usage: 0x0A, label: 'G', shortLabel: 'G' },
-  { usage: 0x0B, label: 'H', shortLabel: 'H' },
-  { usage: 0x0C, label: 'I', shortLabel: 'I' },
-  { usage: 0x0D, label: 'J', shortLabel: 'J' },
-  { usage: 0x0E, label: 'K', shortLabel: 'K' },
-  { usage: 0x0F, label: 'L', shortLabel: 'L' },
-  { usage: 0x10, label: 'M', shortLabel: 'M' },
-  { usage: 0x11, label: 'N', shortLabel: 'N' },
-  { usage: 0x12, label: 'O', shortLabel: 'O' },
-  { usage: 0x13, label: 'P', shortLabel: 'P' },
-  { usage: 0x14, label: 'Q', shortLabel: 'Q' },
-  { usage: 0x15, label: 'R', shortLabel: 'R' },
-  { usage: 0x16, label: 'S', shortLabel: 'S' },
-  { usage: 0x17, label: 'T', shortLabel: 'T' },
-  { usage: 0x18, label: 'U', shortLabel: 'U' },
-  { usage: 0x19, label: 'V', shortLabel: 'V' },
-  { usage: 0x1A, label: 'W', shortLabel: 'W' },
-  { usage: 0x1B, label: 'X', shortLabel: 'X' },
-  { usage: 0x1C, label: 'Y', shortLabel: 'Y' },
-  { usage: 0x1D, label: 'Z', shortLabel: 'Z' }
-];
+  { usage: VIBE_KEY_GRAVE, label: '` (反引号)', shortLabel: '`' }
+  ];
+  for (let i: number = 0; i < 26; i++) {
+    const letter: string = String.fromCharCode(65 + i);
+    choices.push({ usage: 0x04 + i, label: letter, shortLabel: letter });
+  }
+  return choices;
+}
+
+export const VIBE_KEY_CHOICES: Array<VibeKeyChoice> = buildVibeKeyChoices();
+
+function presetHotkey(modMask: number, primaryUsage: number, triggerMode: VibeTriggerMode, label: string): VibeHotkeyBinding {
+  return { modMask, primaryUsage, triggerMode, label };
+}
 
 export const VIBE_DICTATION_PRESETS: Array<VibeDictationPreset> = [
   {
     id: 'doubao',
     name: '豆包输入法',
     subtitle: 'Mac Fn 长按（也可改右 ⌥）· Win 右 Alt 长按',
-    macos: { modMask: 0, primaryUsage: VIBE_KEY_FN, triggerMode: 'hold', label: 'Fn 长按' },
-    windows: { modMask: 0, primaryUsage: VIBE_KEY_RALT, triggerMode: 'hold', label: '右 Alt 长按' }
+    macos: presetHotkey(0, VIBE_KEY_FN, 'hold', 'Fn 长按'),
+    windows: presetHotkey(0, VIBE_KEY_RALT, 'hold', '右 Alt 长按')
   },
   {
     id: 'typeless',
     name: 'Typeless / VoiceInk',
     subtitle: 'Mac 右 Option 长按 · Win F20 长按',
-    macos: { modMask: 0, primaryUsage: VIBE_KEY_RALT, triggerMode: 'hold', label: '右 ⌥ 长按' },
-    windows: { modMask: 0, primaryUsage: VIBE_KEY_F20, triggerMode: 'hold', label: 'F20 长按' }
+    macos: presetHotkey(0, VIBE_KEY_RALT, 'hold', '右 ⌥ 长按'),
+    windows: presetHotkey(0, VIBE_KEY_F20, 'hold', 'F20 长按')
   },
   {
     id: 'macos_dictation',
     name: 'macOS 听写',
     subtitle: '双击 Fn 切换系统听写',
-    macos: { modMask: 0, primaryUsage: VIBE_KEY_FN, triggerMode: 'double_tap_toggle', label: 'Fn 双击' },
-    windows: { modMask: 0, primaryUsage: VIBE_KEY_FN, triggerMode: 'double_tap_toggle', label: 'Fn 双击' }
+    macos: presetHotkey(0, VIBE_KEY_FN, 'double_tap_toggle', 'Fn 双击'),
+    windows: presetHotkey(0, VIBE_KEY_FN, 'double_tap_toggle', 'Fn 双击')
   },
   {
     id: 'win_voice',
     name: 'Windows 语音输入',
     subtitle: '单击 Win+H 切换听写',
-    macos: { modMask: VIBE_MOD_META, primaryUsage: VIBE_KEY_H, triggerMode: 'tap_toggle', label: 'Win+H 单击' },
-    windows: { modMask: VIBE_MOD_META, primaryUsage: VIBE_KEY_H, triggerMode: 'tap_toggle', label: 'Win+H 单击' }
+    macos: presetHotkey(VIBE_MOD_META, VIBE_KEY_H, 'tap_toggle', 'Win+H 单击'),
+    windows: presetHotkey(VIBE_MOD_META, VIBE_KEY_H, 'tap_toggle', 'Win+H 单击')
   },
   {
     id: 'claude_voice',
     name: 'Claude Code /voice',
     subtitle: '长按 Space 语音输入',
-    macos: { modMask: 0, primaryUsage: VIBE_KEY_SPACE, triggerMode: 'hold', label: 'Space 长按' },
-    windows: { modMask: 0, primaryUsage: VIBE_KEY_SPACE, triggerMode: 'hold', label: 'Space 长按' }
+    macos: presetHotkey(0, VIBE_KEY_SPACE, 'hold', 'Space 长按'),
+    windows: presetHotkey(0, VIBE_KEY_SPACE, 'hold', 'Space 长按')
   },
   {
     id: 'custom',
     name: '自定义热键',
     subtitle: '自选修饰键、主键与触发方式',
-    macos: { modMask: 0, primaryUsage: VIBE_KEY_F18, triggerMode: 'hold', label: 'F18 长按' },
-    windows: { modMask: 0, primaryUsage: VIBE_KEY_F18, triggerMode: 'hold', label: 'F18 长按' }
+    macos: presetHotkey(0, VIBE_KEY_F18, 'hold', 'F18 长按'),
+    windows: presetHotkey(0, VIBE_KEY_F18, 'hold', 'F18 长按')
   }
 ];
 
@@ -292,18 +279,19 @@ export function createBuiltInVibeProfiles(): Array<VibeAgentProfile> {
   ];
 }
 
-export function clampVibeTailHoldMs(value: number): number {
+function clampVibeMs(value: number, minMs: number, maxMs: number, fallbackMs: number): number {
   if (!Number.isFinite(value)) {
-    return VIBE_TAIL_HOLD_DEFAULT_MS;
+    return fallbackMs;
   }
-  return Math.min(VIBE_TAIL_HOLD_MAX_MS, Math.max(VIBE_TAIL_HOLD_MIN_MS, Math.round(value)));
+  return Math.min(maxMs, Math.max(minMs, Math.round(value)));
+}
+
+export function clampVibeTailHoldMs(value: number): number {
+  return clampVibeMs(value, VIBE_TAIL_HOLD_MIN_MS, VIBE_TAIL_HOLD_MAX_MS, VIBE_TAIL_HOLD_DEFAULT_MS);
 }
 
 export function clampVibeAutoSendDelayMs(value: number): number {
-  if (!Number.isFinite(value)) {
-    return VIBE_AUTO_SEND_DEFAULT_MS;
-  }
-  return Math.min(VIBE_AUTO_SEND_MAX_MS, Math.max(VIBE_AUTO_SEND_MIN_MS, Math.round(value)));
+  return clampVibeMs(value, VIBE_AUTO_SEND_MIN_MS, VIBE_AUTO_SEND_MAX_MS, VIBE_AUTO_SEND_DEFAULT_MS);
 }
 
 export function triggerModeLabel(mode: VibeTriggerMode): string {
@@ -405,17 +393,10 @@ export function cloneVibeHotkey(b: VibeHotkeyBinding): VibeHotkeyBinding {
 }
 
 export function cloneVibeAction(a: VibeActionItem): VibeActionItem {
-  return {
-    id: a.id,
-    label: a.label,
-    kind: a.kind,
-    modMask: a.modMask,
-    usePrimaryMod: a.usePrimaryMod,
-    primaryUsage: a.primaryUsage,
-    repeatCount: a.repeatCount,
-    promptText: a.promptText,
-    autoEnter: a.autoEnter
-  };
+  return createAction(
+    a.id, a.label, a.kind, a.modMask, a.usePrimaryMod,
+    a.primaryUsage, a.repeatCount, a.promptText, a.autoEnter
+  );
 }
 
 export function cloneVibeProfile(p: VibeAgentProfile): VibeAgentProfile {

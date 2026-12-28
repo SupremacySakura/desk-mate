@@ -112,6 +112,27 @@ pub struct ConnectionAttempt {
     pub in_flight_status: String,
 }
 
+impl ConnectionAttempt {
+    fn new(
+        attempt_id: u64,
+        device_id: &str,
+        pending_action: PendingAction,
+        status: &str,
+    ) -> Self {
+        Self {
+            attempt_id,
+            device_id: device_id.to_string(),
+            pending_action,
+            pending_work_mode: None,
+            negotiated_session_gen: None,
+            negotiated_stream_id: None,
+            expected_surface_gen: None,
+            cancelled: false,
+            in_flight_status: status.to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeviceCard {
     pub id: String,
@@ -151,6 +172,50 @@ pub struct DeviceCard {
     pub peer_protocol_caps: u16,
     pub peer_is_legacy: bool,
     pub aoa_hid_verified: bool,
+}
+
+impl Default for DeviceCard {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            link_id: None,
+            display_id: None,
+            mirror_source_display_id: None,
+            name: String::new(),
+            platform: ClientPlatform::Unknown,
+            transport: DeviceTransport::UsbAoa,
+            transport_kind: "usb_aoa".to_string(),
+            available_transports: Vec::new(),
+            video_enabled: true,
+            input_enabled: true,
+            lifecycle: DeviceLifecycle::Pending,
+            resolution: String::new(),
+            work_mode: 1,
+            scale_preset: DisplayScalePreset::Default,
+            hi_dpi_capable: false,
+            signal_bars: 0,
+            latency_ms: 0.0,
+            fps: 0.0,
+            audio_enabled: false,
+            mic_enabled: false,
+            mic_muted: false,
+            allowed: true,
+            manual_connect_only: false,
+            preferred_position: None,
+            last_seen_label: String::new(),
+            session_gen: 0,
+            surface_gen: 0,
+            video_stream_id: 0,
+            in_flight_attempt_id: None,
+            in_flight_status: None,
+            pending_work_mode: None,
+            last_confirmed_work_mode: 1,
+            ready: false,
+            peer_protocol_caps: 0,
+            peer_is_legacy: false,
+            aoa_hid_verified: false,
+        }
+    }
 }
 
 impl DeviceCard {
@@ -462,120 +527,47 @@ impl AppState {
         self.devices = vec![
             DeviceCard {
                 id: "dev-matepad".to_string(),
-                link_id: None,
-                display_id: None,
-                mirror_source_display_id: None,
                 name: "HUAWEI MatePad Pro 13.2".to_string(),
                 platform: ClientPlatform::HarmonyOS,
-                transport: DeviceTransport::UsbAoa,
-                transport_kind: "usb_aoa".to_string(),
-                available_transports: vec![],
-                video_enabled: true,
-                input_enabled: true,
                 lifecycle: DeviceLifecycle::Online,
                 resolution: "2800 × 1920 @ 60Hz".to_string(),
-                work_mode: 1,
-                scale_preset: DisplayScalePreset::Default,
                 hi_dpi_capable: true,
                 signal_bars: 3,
                 latency_ms: 1.8,
                 fps: 60.0,
                 audio_enabled: true,
-                mic_enabled: false,
-                mic_muted: false,
-                allowed: true,
-                manual_connect_only: false,
                 preferred_position: Some(DisplayPosition::Right),
                 last_seen_label: "在线".to_string(),
                 session_gen: 1,
                 surface_gen: 1,
                 video_stream_id: 1,
-                in_flight_attempt_id: None,
-                in_flight_status: None,
-                pending_work_mode: None,
-                last_confirmed_work_mode: 1,
                 ready: true,
-                peer_protocol_caps: 0,
-                peer_is_legacy: false,
-                aoa_hid_verified: false,
+                ..Default::default()
             },
             DeviceCard {
                 id: "dev-android-pending".to_string(),
-                link_id: None,
-                display_id: None,
-                mirror_source_display_id: None,
                 name: "Xiaomi Pad 6S Pro".to_string(),
                 platform: ClientPlatform::Android,
                 transport: DeviceTransport::UsbNet,
                 transport_kind: "usb_ip".to_string(),
-                available_transports: vec![],
-                video_enabled: true,
-                input_enabled: true,
-                lifecycle: DeviceLifecycle::Pending,
                 resolution: "2560 × 1600 @ 60Hz".to_string(),
-                work_mode: 1,
-                scale_preset: DisplayScalePreset::Default,
                 hi_dpi_capable: true,
                 signal_bars: 3,
                 latency_ms: 2.4,
-                fps: 0.0,
-                audio_enabled: false,
-                mic_enabled: false,
-                mic_muted: false,
-                allowed: true,
-                manual_connect_only: false,
                 preferred_position: Some(DisplayPosition::Left),
                 last_seen_label: "USB 已接入".to_string(),
-                session_gen: 0,
-                surface_gen: 0,
-                video_stream_id: 0,
-                in_flight_attempt_id: None,
-                in_flight_status: None,
-                pending_work_mode: None,
-                last_confirmed_work_mode: 1,
-                ready: false,
-                peer_protocol_caps: 0,
-                peer_is_legacy: false,
-                aoa_hid_verified: false,
+                ..Default::default()
             },
             DeviceCard {
                 id: "dev-win-offline".to_string(),
-                link_id: None,
-                display_id: None,
-                mirror_source_display_id: None,
                 name: "Surface Pro 11".to_string(),
                 platform: ClientPlatform::Windows,
                 transport: DeviceTransport::LanWifi,
                 transport_kind: "lan".to_string(),
-                available_transports: vec![],
-                video_enabled: true,
-                input_enabled: true,
                 lifecycle: DeviceLifecycle::Offline,
                 resolution: "2880 × 1920 @ 60Hz".to_string(),
-                work_mode: 1,
-                scale_preset: DisplayScalePreset::Default,
-                hi_dpi_capable: false,
-                signal_bars: 0,
-                latency_ms: 0.0,
-                fps: 0.0,
-                audio_enabled: false,
-                mic_enabled: false,
-                mic_muted: false,
-                allowed: true,
-                manual_connect_only: false,
-                preferred_position: None,
                 last_seen_label: "昨天".to_string(),
-                session_gen: 0,
-                surface_gen: 0,
-                video_stream_id: 0,
-                in_flight_attempt_id: None,
-                in_flight_status: None,
-                pending_work_mode: None,
-                last_confirmed_work_mode: 1,
-                ready: false,
-                peer_protocol_caps: 0,
-                peer_is_legacy: false,
-                aoa_hid_verified: false,
+                ..Default::default()
             },
         ];
         self.lan_enabled = true;
@@ -653,21 +645,20 @@ impl AppState {
             self.perf_device_id = None;
             self.perf_session_gen = None;
         }
-        if !snap.platform.is_empty() {
-            self.host_platform = snap.platform.clone();
+        macro_rules! copy_nonempty {
+            ($($dst:expr, $src:expr);* $(;)?) => { $(
+                if !$src.is_empty() {
+                    $dst = $src.clone();
+                }
+            )* };
         }
-        if !snap.host_name.is_empty() {
-            self.host_name = snap.host_name.clone();
-        }
-        if !snap.status.title.is_empty() {
-            self.status_title = snap.status.title.clone();
-        }
-        if !snap.status.guidance.is_empty() {
-            self.status_guidance = snap.status.guidance.clone();
-        }
-        if !snap.status.badge.is_empty() {
-            self.status_badge = snap.status.badge.clone();
-        }
+        copy_nonempty!(
+            self.host_platform, snap.platform;
+            self.host_name, snap.host_name;
+            self.status_title, snap.status.title;
+            self.status_guidance, snap.status.guidance;
+            self.status_badge, snap.status.badge;
+        );
         self.service_running = snap.status.service_running;
         self.auto_start_service = snap.status.auto_start_service;
         self.auto_connect_on_plug = snap.status.auto_connect_on_plug;
@@ -712,12 +703,7 @@ impl AppState {
                 "windows" => ClientPlatform::Windows,
                 _ => ClientPlatform::Unknown,
             };
-            let parse_pos = |raw: &str| match raw.trim().to_ascii_lowercase().as_str() {
-                "left" => DisplayPosition::Left,
-                "top" => DisplayPosition::Top,
-                "bottom" => DisplayPosition::Bottom,
-                _ => DisplayPosition::Right,
-            };
+            let parse_pos = DisplayPosition::from_host_id;
             let parse_scale = |raw: &str| match raw.trim() {
                 "largerText" | "large" => DisplayScalePreset::LargerText,
                 "moreSpace" | "sharp" => DisplayScalePreset::MoreSpace,
@@ -867,7 +853,6 @@ impl AppState {
                     audio_enabled: audio_targets.contains(id.as_str()),
                     mic_enabled: sess.mic_enabled,
                     mic_muted: sess.mic_muted,
-                    allowed: true,
                     manual_connect_only: paired_manual_only
                         .get(id.as_str())
                         .copied()
@@ -893,6 +878,7 @@ impl AppState {
                     peer_protocol_caps: sess.peer_protocol_caps,
                     peer_is_legacy: sess.peer_is_legacy,
                     aoa_hid_verified: sess.aoa_hid_verified,
+                    ..Default::default()
                 });
             }
 
@@ -915,51 +901,24 @@ impl AppState {
                 };
                 merged.push(DeviceCard {
                     id: pend.id.clone(),
-                    link_id: None,
-                    display_id: None,
-                    mirror_source_display_id: None,
                     name: if pend.name.is_empty() {
                         pend.id.clone()
                     } else {
                         pend.name.clone()
                     },
                     platform: parse_platform(&pend.platform),
-                    transport: DeviceTransport::UsbAoa,
-                    transport_kind: "usb_aoa".to_string(),
-                    available_transports: vec![],
-                    video_enabled: true,
-                    input_enabled: true,
-                    lifecycle: DeviceLifecycle::Pending,
-                    resolution: String::new(),
-                    work_mode: 1,
-                    scale_preset: DisplayScalePreset::Default,
-                    hi_dpi_capable: false,
                     signal_bars: 3,
-                    latency_ms: 0.0,
-                    fps: 0.0,
                     audio_enabled: audio_targets.contains(pend.id.as_str()),
-                    mic_enabled: false,
-                    mic_muted: false,
-                    allowed: true,
                     manual_connect_only: paired_manual_only
                         .get(pend.id.as_str())
                         .copied()
                         .unwrap_or(pend.manual_only),
-                    preferred_position: None,
                     last_seen_label: in_flight_status
                         .clone()
                         .unwrap_or_else(|| "USB 已接入".to_string()),
-                    session_gen: 0,
-                    surface_gen: 0,
-                    video_stream_id: 0,
                     in_flight_attempt_id,
                     in_flight_status,
-                    pending_work_mode: None,
-                    last_confirmed_work_mode: 1,
-                    ready: false,
-                    peer_protocol_caps: 0,
-                    peer_is_legacy: false,
-                    aoa_hid_verified: false,
+                    ..Default::default()
                 });
             }
 
@@ -988,27 +947,12 @@ impl AppState {
                 };
                 merged.push(DeviceCard {
                     id: pd.id.clone(),
-                    link_id: None,
-                    display_id: None,
-                    mirror_source_display_id: None,
                     name: display_name,
                     platform: parse_platform(&pd.platform),
-                    transport: DeviceTransport::UsbAoa,
-                    transport_kind: "usb_aoa".to_string(),
-                    available_transports: vec![],
-                    video_enabled: true,
-                    input_enabled: true,
                     lifecycle: DeviceLifecycle::Offline,
                     resolution: pd.last_resolution.clone(),
-                    work_mode: 1,
                     scale_preset: parse_scale(&pd.scale_preset),
-                    hi_dpi_capable: false,
-                    signal_bars: 0,
-                    latency_ms: 0.0,
-                    fps: 0.0,
                     audio_enabled: audio_targets.contains(pd.id.as_str()),
-                    mic_enabled: false,
-                    mic_muted: false,
                     allowed: pd.allowed,
                     manual_connect_only: pd.manual_connect_only,
                     preferred_position: Some(parse_pos(&pd.preferred_position)),
@@ -1023,17 +967,9 @@ impl AppState {
                     } else {
                         "离线".to_string()
                     },
-                    session_gen: 0,
-                    surface_gen: 0,
-                    video_stream_id: 0,
                     in_flight_attempt_id,
                     in_flight_status,
-                    pending_work_mode: None,
-                    last_confirmed_work_mode: 1,
-                    ready: false,
-                    peer_protocol_caps: 0,
-                    peer_is_legacy: false,
-                    aoa_hid_verified: false,
+                    ..Default::default()
                 });
             }
 
@@ -1200,23 +1136,15 @@ impl AppState {
                 snap.lan.mdns_status.clone()
             };
         } else {
-            if !snap.lan.local_ip.is_empty() {
-                self.lan_local_ip = snap.lan.local_ip.clone();
-            }
-            if !snap.lan.local_ips.is_empty() {
-                self.lan_local_ips = snap.lan.local_ips.clone();
-            }
-            if !snap.lan.pin.is_empty() {
-                self.lan_pin = snap.lan.pin.clone();
-            }
+            copy_nonempty!(
+                self.lan_local_ip, snap.lan.local_ip;
+                self.lan_local_ips, snap.lan.local_ips;
+                self.lan_pin, snap.lan.pin;
+                self.lan_qr_uri, snap.lan.qr_uri;
+                self.lan_bonjour_status, snap.lan.mdns_status;
+            );
             if snap.lan.qr_remaining_seconds > 0 {
                 self.lan_qr_remaining_s = snap.lan.qr_remaining_seconds;
-            }
-            if !snap.lan.qr_uri.is_empty() {
-                self.lan_qr_uri = snap.lan.qr_uri.clone();
-            }
-            if !snap.lan.mdns_status.is_empty() {
-                self.lan_bonjour_status = snap.lan.mdns_status.clone();
             }
         }
         self.lan_trusted_count = snap.lan.trusted_count;
@@ -1226,9 +1154,7 @@ impl AppState {
         self.lan_firewall_fix_message
             .clone_from(&snap.lan.firewall_fix_message);
 
-        if !snap.update.current_version.is_empty() {
-            self.app_version = snap.update.current_version.clone();
-        }
+        copy_nonempty!(self.app_version, snap.update.current_version);
         self.auto_check_updates = snap.update.auto_check_updates;
         self.update_phase = snap.update.phase;
         self.host_restart_requested = snap.status.needs_restart || snap.update.restart_requested;
@@ -1236,15 +1162,11 @@ impl AppState {
         self.update_skipped = snap.update.is_skipped;
         self.update_skipped_version
             .clone_from(&snap.update.skipped_version);
-        if !snap.update.status_text.is_empty() {
-            self.update_status_text = snap.update.status_text.clone();
-        }
-        if !snap.diagnostic_text.is_empty() {
-            self.diagnostic_text = snap.diagnostic_text.clone();
-        }
-        if !snap.recent_logs.is_empty() {
-            self.recent_logs = snap.recent_logs.clone();
-        }
+        copy_nonempty!(
+            self.update_status_text, snap.update.status_text;
+            self.diagnostic_text, snap.diagnostic_text;
+            self.recent_logs, snap.recent_logs;
+        );
 
         self.host_battery_percent = snap.power_thermal.battery_percent;
         self.host_is_charging = snap.power_thermal.is_charging;
@@ -1360,25 +1282,23 @@ impl AppState {
         perf_panel_size(self.perf_mini_mode, self.perf_details_expanded)
     }
 
-    pub fn online_devices(&self) -> Vec<&DeviceCard> {
+    fn devices_with_lifecycle(&self, lifecycle: DeviceLifecycle) -> Vec<&DeviceCard> {
         self.devices
             .iter()
-            .filter(|d| d.lifecycle == DeviceLifecycle::Online)
+            .filter(|d| d.lifecycle == lifecycle)
             .collect()
+    }
+
+    pub fn online_devices(&self) -> Vec<&DeviceCard> {
+        self.devices_with_lifecycle(DeviceLifecycle::Online)
     }
 
     pub fn pending_devices(&self) -> Vec<&DeviceCard> {
-        self.devices
-            .iter()
-            .filter(|d| d.lifecycle == DeviceLifecycle::Pending)
-            .collect()
+        self.devices_with_lifecycle(DeviceLifecycle::Pending)
     }
 
     pub fn offline_devices(&self) -> Vec<&DeviceCard> {
-        self.devices
-            .iter()
-            .filter(|d| d.lifecycle == DeviceLifecycle::Offline)
-            .collect()
+        self.devices_with_lifecycle(DeviceLifecycle::Offline)
     }
 
     /// Resolves the currently selected device strictly from `selected_device_id`
@@ -1475,17 +1395,7 @@ impl AppState {
         let dev_name = self.devices[idx].name.clone();
         self.connection_attempts.insert(
             device_id.to_string(),
-            ConnectionAttempt {
-                attempt_id,
-                device_id: device_id.to_string(),
-                pending_action: PendingAction::Connect,
-                pending_work_mode: None,
-                negotiated_session_gen: None,
-                negotiated_stream_id: None,
-                expected_surface_gen: None,
-                cancelled: false,
-                in_flight_status: "正在连接...".to_string(),
-            },
+            ConnectionAttempt::new(attempt_id, device_id, PendingAction::Connect, "正在连接..."),
         );
         let dev = &mut self.devices[idx];
         dev.in_flight_attempt_id = Some(attempt_id);
@@ -1656,15 +1566,8 @@ impl AppState {
         self.connection_attempts.insert(
             device_id.to_string(),
             ConnectionAttempt {
-                attempt_id,
-                device_id: device_id.to_string(),
-                pending_action: PendingAction::Disconnect,
-                pending_work_mode: None,
                 negotiated_session_gen: Some(sess_gen),
-                negotiated_stream_id: None,
-                expected_surface_gen: None,
-                cancelled: false,
-                in_flight_status: "正在断开...".to_string(),
+                ..ConnectionAttempt::new(attempt_id, device_id, PendingAction::Disconnect, "正在断开...")
             },
         );
         let dev = &mut self.devices[idx];
@@ -1690,15 +1593,14 @@ impl AppState {
         self.connection_attempts.insert(
             device_id.to_string(),
             ConnectionAttempt {
-                attempt_id,
-                device_id: device_id.to_string(),
-                pending_action: PendingAction::SwitchWorkMode(target_mode),
                 pending_work_mode: Some(target_mode),
                 negotiated_session_gen: Some(sess_gen),
-                negotiated_stream_id: None,
-                expected_surface_gen: None,
-                cancelled: false,
-                in_flight_status: "正在切换模式...".to_string(),
+                ..ConnectionAttempt::new(
+                    attempt_id,
+                    device_id,
+                    PendingAction::SwitchWorkMode(target_mode),
+                    "正在切换模式...",
+                )
             },
         );
         let dev = &mut self.devices[idx];
@@ -2032,25 +1934,19 @@ impl AppState {
             .push(crate::config::PairedDeviceV2 {
                 id: dev.id.clone(),
                 default_name: dev.name.clone(),
-                custom_name: None,
-                serial: String::new(),
-                manufacturer: String::new(),
                 allowed: dev.allowed,
                 platform: Some(dev.platform.label().to_string()),
                 last_resolution: (!dev.resolution.is_empty()).then(|| dev.resolution.clone()),
-                preferred_position: dev.preferred_position.map(|p| format!("{p:?}").to_ascii_lowercase()),
-                preferred_scale_preset: None,
+                preferred_position: dev.preferred_position.map(|p| p.host_id().to_string()),
                 manual_connect_only: dev.manual_connect_only,
                 source: "desktop_gpui".to_string(),
-                trusted_fingerprint: None,
                 preferred_transport: Some(dev.transport_kind.clone()),
                 preferred_audio_enabled: Some(dev.audio_enabled),
                 preferred_performance_preset: self.device_preset_overrides.get(device_id).copied(),
                 preferred_priority_tier: self.device_priorities.get(device_id).copied(),
-                preferred_mirror_source: None,
                 preferred_work_mode: Some(dev.work_mode),
                 last_successful_work_mode: Some(dev.last_confirmed_work_mode),
-                custom_bitrate_mbps: None,
+                ..Default::default()
             });
     }
 
@@ -2322,44 +2218,22 @@ impl AppState {
     }
 
     pub fn performance_preset_wire_id(preset: PerformancePreferencePreset) -> &'static str {
-        match preset {
-            PerformancePreferencePreset::SmartBalanced => "smart_balanced",
-            PerformancePreferencePreset::TextOffice => "text_office",
-            PerformancePreferencePreset::LowLatency => "low_latency",
-            PerformancePreferencePreset::HighQuality => "high_quality",
-            PerformancePreferencePreset::PowerSaver => "power_saver",
-            PerformancePreferencePreset::Custom => "custom",
-        }
+        preset.wire_id()
     }
 
     pub fn priority_tier_wire_id(tier: DevicePriorityTier) -> &'static str {
-        match tier {
-            DevicePriorityTier::Auto => "auto",
-            DevicePriorityTier::Prioritized => "prioritized",
-            DevicePriorityTier::Background => "background",
-        }
+        tier.wire_id()
     }
 }
 
 fn parse_priority_tier_str(raw: &str) -> Option<DevicePriorityTier> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "auto" => Some(DevicePriorityTier::Auto),
-        "prioritized" => Some(DevicePriorityTier::Prioritized),
-        "background" => Some(DevicePriorityTier::Background),
-        _ => None,
-    }
+    DevicePriorityTier::ALL
+        .into_iter()
+        .find(|tier| tier.wire_id() == raw.trim().to_ascii_lowercase())
 }
 
 fn parse_performance_preset_str(raw: &str) -> Option<PerformancePreferencePreset> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "smart_balanced" => Some(PerformancePreferencePreset::SmartBalanced),
-        "text_office" => Some(PerformancePreferencePreset::TextOffice),
-        "low_latency" => Some(PerformancePreferencePreset::LowLatency),
-        "high_quality" => Some(PerformancePreferencePreset::HighQuality),
-        "power_saver" => Some(PerformancePreferencePreset::PowerSaver),
-        "custom" => Some(PerformancePreferencePreset::Custom),
-        _ => None,
-    }
+    PerformancePreferencePreset::from_wire_id(raw)
 }
 
 fn default_reports_dir() -> Option<std::path::PathBuf> {
@@ -2394,34 +2268,16 @@ mod tests {
             } else {
                 None
             },
-            display_id: None,
-            mirror_source_display_id: None,
             name: id.to_string(),
             platform: ClientPlatform::Android,
-            transport: DeviceTransport::UsbAoa,
-            transport_kind: "usb_aoa".to_string(),
-            available_transports: vec![],
-            video_enabled: true,
-            input_enabled: true,
             lifecycle,
-            resolution: String::new(),
             work_mode,
-            scale_preset: DisplayScalePreset::Default,
-            hi_dpi_capable: false,
             signal_bars: if lifecycle == DeviceLifecycle::Online {
                 3
             } else {
                 0
             },
-            latency_ms: 0.0,
             fps,
-            audio_enabled: false,
-            mic_enabled: false,
-            mic_muted: false,
-            allowed: true,
-            manual_connect_only: false,
-            preferred_position: None,
-            last_seen_label: String::new(),
             session_gen: if lifecycle == DeviceLifecycle::Online {
                 1
             } else {
@@ -2437,14 +2293,9 @@ mod tests {
             } else {
                 0
             },
-            in_flight_attempt_id: None,
-            in_flight_status: None,
-            pending_work_mode: None,
             last_confirmed_work_mode: work_mode,
             ready: lifecycle == DeviceLifecycle::Online,
-            peer_protocol_caps: 0,
-            peer_is_legacy: false,
-            aoa_hid_verified: false,
+            ..Default::default()
         }
     }
 

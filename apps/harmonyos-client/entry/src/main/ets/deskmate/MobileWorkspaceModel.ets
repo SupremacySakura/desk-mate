@@ -240,11 +240,7 @@ export const PHONE_DEFAULT_MODE_ORDER: Array<string> = [
 
 export function defaultModeOrderForFormFactor(isPhone: boolean): Array<string> {
   const src: Array<string> = isPhone ? PHONE_DEFAULT_MODE_ORDER : TABLET_DEFAULT_MODE_ORDER;
-  const copy: Array<string> = [];
-  for (let i: number = 0; i < src.length; i++) {
-    copy.push(src[i]);
-  }
-  return copy;
+  return src.slice();
 }
 
 export interface OrderedModeSlot {
@@ -304,11 +300,7 @@ export class ModeOrderController {
   }
 
   getOrder(): Array<string> {
-    const copy: Array<string> = [];
-    for (let i: number = 0; i < this.order.length; i++) {
-      copy.push(this.order[i]);
-    }
-    return copy;
+    return this.order.slice();
   }
 
   getOrderedSlots(unavailableIds: Array<string>): Array<OrderedModeSlot> {
@@ -646,6 +638,23 @@ export interface HostSwitchImpact {
   cancelKeepsCurrentState: boolean;
 }
 
+function makeHostSwitchImpact(
+  allowed: boolean,
+  requiresConfirmation: boolean,
+  currentHostId: string,
+  targetHostId: string,
+  impactSummary: string
+): HostSwitchImpact {
+  return {
+    allowed: allowed,
+    requiresConfirmation: requiresConfirmation,
+    currentHostId: currentHostId,
+    targetHostId: targetHostId,
+    impactSummary: impactSummary,
+    cancelKeepsCurrentState: true
+  };
+}
+
 export function evaluateHostSwitchImpact(
   hosts: Array<WorkspaceHostSummary>,
   currentHostId: string,
@@ -656,54 +665,23 @@ export function evaluateHostSwitchImpact(
   // Strictly resolve by stable hostIdentityId — never match by display name alone.
   const targetHost: WorkspaceHostSummary | undefined = findHostByIdentityId(hosts, targetId);
   if (targetHost === undefined) {
-    return {
-      allowed: false,
-      requiresConfirmation: false,
-      currentHostId: currentId,
-      targetHostId: targetId,
-      impactSummary: '未找到指定身份的目标电脑，已保留当前状态',
-      cancelKeepsCurrentState: true
-    };
+    return makeHostSwitchImpact(false, false, currentId, targetId, '未找到指定身份的目标电脑，已保留当前状态');
   }
   if (!targetHost.online) {
-    return {
-      allowed: false,
-      requiresConfirmation: false,
-      currentHostId: currentId,
-      targetHostId: targetId,
-      impactSummary: `「${targetHost.displayName}」当前离线，无法作为活跃目标切换`,
-      cancelKeepsCurrentState: true
-    };
+    return makeHostSwitchImpact(
+      false, false, currentId, targetId, `「${targetHost.displayName}」当前离线，无法作为活跃目标切换`);
   }
   if (currentId.length > 0 && currentId === targetId) {
-    return {
-      allowed: true,
-      requiresConfirmation: false,
-      currentHostId: currentId,
-      targetHostId: targetId,
-      impactSummary: '当前已位于该电脑',
-      cancelKeepsCurrentState: true
-    };
+    return makeHostSwitchImpact(true, false, currentId, targetId, '当前已位于该电脑');
   }
   const currentHost: WorkspaceHostSummary | undefined = findHostByIdentityId(hosts, currentId);
   if (currentHost !== undefined && currentHost.activeSession) {
-    return {
-      allowed: true,
-      requiresConfirmation: true,
-      currentHostId: currentId,
-      targetHostId: targetId,
-      impactSummary: `切换到「${targetHost.displayName}」将中断与「${currentHost.displayName}」的当前会话，取消可保留当前连接与模式`,
-      cancelKeepsCurrentState: true
-    };
+    return makeHostSwitchImpact(
+      true, true, currentId, targetId,
+      `切换到「${targetHost.displayName}」将中断与「${currentHost.displayName}」的当前会话，取消可保留当前连接与模式`);
   }
-  return {
-    allowed: true,
-    requiresConfirmation: false,
-    currentHostId: currentId,
-    targetHostId: targetId,
-    impactSummary: `将切换至「${targetHost.displayName}」`,
-    cancelKeepsCurrentState: true
-  };
+  return makeHostSwitchImpact(
+    true, false, currentId, targetId, `将切换至「${targetHost.displayName}」`);
 }
 
 export interface SettingsOrigin {
@@ -737,13 +715,7 @@ export class SettingsReturnTracker {
   private origin: SettingsOrigin | undefined = undefined;
 
   capture(origin: SettingsOrigin): void {
-    this.origin = {
-      originPage: origin.originPage,
-      hostId: origin.hostId,
-      modeId: origin.modeId,
-      anchorId: origin.anchorId,
-      sessionGeneration: origin.sessionGeneration
-    };
+    this.origin = this.cloneOrigin(origin);
   }
 
   hasOrigin(): boolean {
@@ -751,15 +723,16 @@ export class SettingsReturnTracker {
   }
 
   peek(): SettingsOrigin | undefined {
-    if (this.origin === undefined) {
-      return undefined;
-    }
+    return this.origin === undefined ? undefined : this.cloneOrigin(this.origin);
+  }
+
+  private cloneOrigin(origin: SettingsOrigin): SettingsOrigin {
     return {
-      originPage: this.origin.originPage,
-      hostId: this.origin.hostId,
-      modeId: this.origin.modeId,
-      anchorId: this.origin.anchorId,
-      sessionGeneration: this.origin.sessionGeneration
+      originPage: origin.originPage,
+      hostId: origin.hostId,
+      modeId: origin.modeId,
+      anchorId: origin.anchorId,
+      sessionGeneration: origin.sessionGeneration
     };
   }
 
@@ -864,322 +837,163 @@ export interface SettingsSearchResult {
   focusTargetId: string;
 }
 
-export const SETTINGS_SEARCH_CATALOG: Array<SettingsSearchItem> = [
-  {
-    id: 'general_appearance',
-    groupId: SettingsGroupId.GENERAL,
-    groupTitle: '通用',
-    title: '外观与主题',
-    path: '通用 → 外观与主题',
-    scope: 'local_app',
-    scopeLabel: '本机应用',
-    applyTiming: 'immediate',
-    applyTimingLabel: '立即生效',
-    permissionHint: '无需额外权限',
-    keywords: ['深色', '浅色', '主题', '强调色', '外观', '界面', '减少动态'],
-    advanced: false,
-    legacyEntryId: 'ui'
-  },
-  {
-    id: 'general_default_mode',
-    groupId: SettingsGroupId.GENERAL,
-    groupTitle: '通用',
-    title: '默认工作模式',
-    path: '通用 → 默认工作模式',
-    scope: 'per_host',
-    scopeLabel: '每台电脑独立',
-    applyTiming: 'next_connect',
-    applyTimingLabel: '下次连接生效',
-    permissionHint: '无需额外权限',
-    keywords: ['默认模式', '恢复上次', '自动进入', '开机', '启动'],
-    advanced: false,
-    legacyEntryId: 'default_connect_mode'
-  },
-  {
-    id: 'general_update',
-    groupId: SettingsGroupId.GENERAL,
-    groupTitle: '通用',
-    title: '检查更新',
-    path: '通用 → 更新',
-    scope: 'local_app',
-    scopeLabel: '本机应用',
-    applyTiming: 'immediate',
-    applyTimingLabel: '立即生效',
-    permissionHint: '仅在主动检查更新时联网',
-    keywords: ['更新', '版本', '新版本', '升级', 'update'],
-    advanced: false,
-    legacyEntryId: 'about_update'
-  },
-  {
-    id: 'general_about_download',
-    groupId: SettingsGroupId.GENERAL,
-    groupTitle: '通用',
-    title: '关于与电脑端下载指引',
-    path: '通用 → 关于与下载指引',
-    scope: 'local_app',
-    scopeLabel: '本机应用',
-    applyTiming: 'read_only',
-    applyTimingLabel: '仅查看',
-    permissionHint: '无需额外权限',
-    keywords: ['关于', '下载', '安装包', '官方渠道', '版本号'],
-    advanced: false,
-    legacyEntryId: 'about'
-  },
-  {
-    id: 'connection_usb_aoa',
-    groupId: SettingsGroupId.CONNECTION,
-    groupTitle: '连接',
-    title: 'USB 直连（AOA）',
-    path: '连接 → USB 直连',
-    scope: 'global_default',
-    scopeLabel: '全局默认',
-    applyTiming: 'next_connect',
-    applyTimingLabel: '下次连接生效',
-    permissionHint: '首次连接需在本机确认 USB 配件授权',
-    keywords: ['usb', 'aoa', '有线', '数据线', '链路偏好'],
-    advanced: false,
-    legacyEntryId: 'link'
-  },
-  {
-    id: 'connection_usb_rndis',
-    groupId: SettingsGroupId.CONNECTION,
-    groupTitle: '连接',
-    title: '高速有线（RNDIS）',
-    path: '连接 → 高速有线',
-    scope: 'global_default',
-    scopeLabel: '全局默认',
-    applyTiming: 'next_connect',
-    applyTimingLabel: '下次连接生效',
-    permissionHint: '需在系统设置开启 USB 网络共享',
-    keywords: ['rndis', 'ip-over-usb', '高速有线', 'usb网络共享', '有线'],
-    advanced: true,
-    legacyEntryId: 'link_rndis'
-  },
-  {
-    id: 'connection_wireless_pair',
-    groupId: SettingsGroupId.CONNECTION,
-    groupTitle: '连接',
-    title: '无线与扫码配对',
-    path: '连接 → 无线与配对',
-    scope: 'per_host',
-    scopeLabel: '每台电脑独立',
-    applyTiming: 'immediate',
-    applyTimingLabel: '立即生效',
-    permissionHint: '点击扫码时按需请求相机权限',
-    keywords: ['无线', '局域网', 'lan', 'wifi', '扫码', '配对码', '6位码', '手动连接'],
-    advanced: false,
-    legacyEntryId: 'link_lan'
-  },
-  {
-    id: 'connection_auto_reconnect',
-    groupId: SettingsGroupId.CONNECTION,
-    groupTitle: '连接',
-    title: '自动重连与仅手动连接',
-    path: '连接 → 自动重连',
-    scope: 'global_default',
-    scopeLabel: '全局默认',
-    applyTiming: 'immediate',
-    applyTimingLabel: '立即生效',
-    permissionHint: '无需额外权限',
-    keywords: ['自动重连', '重连', '仅手动连接', '断线'],
-    advanced: false,
-    legacyEntryId: 'link_reconnect'
-  },
-  {
-    id: 'display_resolution_scale',
-    groupId: SettingsGroupId.DISPLAY,
-    groupTitle: '显示',
-    title: '分辨率与缩放',
-    path: '显示 → 分辨率与缩放',
-    scope: 'per_host',
-    scopeLabel: '每台电脑独立',
-    applyTiming: 'next_connect',
-    applyTimingLabel: '下次连接生效',
-    permissionHint: '无需额外权限',
-    keywords: ['分辨率', '缩放', '字太小', '看不清', '清晰度', '屏幕大小'],
-    advanced: false,
-    legacyEntryId: 'screen_resolution'
-  },
-  {
-    id: 'display_refresh_rate',
-    groupId: SettingsGroupId.DISPLAY,
-    groupTitle: '显示',
-    title: '刷新率',
-    path: '显示 → 刷新率',
-    scope: 'per_host',
-    scopeLabel: '每台电脑独立',
-    applyTiming: 'next_connect',
-    applyTimingLabel: '下次连接生效',
-    permissionHint: '实际帧率受设备与链路能力限制',
-    keywords: ['刷新率', 'hz', '60', '90', '120', '144', '流畅'],
-    advanced: false,
-    legacyEntryId: 'video_refresh'
-  },
-  {
-    id: 'display_quality_bitrate',
-    groupId: SettingsGroupId.DISPLAY,
-    groupTitle: '显示',
-    title: '编码、画质与性能偏好',
-    path: '显示 → 性能偏好与画质',
-    scope: 'per_host',
-    scopeLabel: '每台电脑独立',
-    applyTiming: 'immediate',
-    applyTimingLabel: '立即生效',
-    permissionHint: '无需额外权限',
-    keywords: ['编码', 'hevc', 'h264', '画质', '码率', '文字清晰', '性能偏好', '补帧', '清晰'],
-    advanced: false,
-    legacyEntryId: 'video_quality'
-  },
-  {
-    id: 'display_hdr_color',
-    groupId: SettingsGroupId.DISPLAY,
-    groupTitle: '显示',
-    title: '色域与 HDR 动态范围',
-    path: '显示 → HDR 与色彩',
-    scope: 'per_host',
-    scopeLabel: '每台电脑独立',
-    applyTiming: 'next_connect',
-    applyTimingLabel: '下次连接生效',
-    permissionHint: '需电脑端与本机屏幕同时支持',
-    keywords: ['hdr', '10-bit', 'p3', 'srgb', '色彩', '动态范围', 'hdr10'],
-    advanced: true,
-    legacyEntryId: 'video_hdr'
-  },
-  {
-    id: 'input_keyboard_trackpad',
-    groupId: SettingsGroupId.INPUT,
-    groupTitle: '输入',
-    title: '键盘与触控板',
-    path: '输入 → 键盘与触控板',
-    scope: 'global_default',
-    scopeLabel: '全局默认',
-    applyTiming: 'immediate',
-    applyTimingLabel: '立即生效',
-    permissionHint: '无需额外权限',
-    keywords: ['键盘与触控板', '无线触控板', '触控板', '鼠标', '指针', '滚动', '手势', '三指', '四指'],
-    advanced: false,
-    legacyEntryId: 'touch'
-  },
-  {
-    id: 'input_drawing_stylus',
-    groupId: SettingsGroupId.INPUT,
-    groupTitle: '输入',
-    title: '数位板与手写笔',
-    path: '输入 → 数位板与手写笔',
-    scope: 'global_default',
-    scopeLabel: '全局默认',
-    applyTiming: 'immediate',
-    applyTimingLabel: '立即生效',
-    permissionHint: '手机形态隐藏纯数位板模式',
-    keywords: ['数位板', '数位屏画板', '压感', '手写笔', '倾斜', '防误触', '仅笔'],
-    advanced: false,
-    legacyEntryId: 'stylus'
-  },
-  {
-    id: 'input_share_consent',
-    groupId: SettingsGroupId.INPUT,
-    groupTitle: '输入',
-    title: '键鼠共享与授权管理',
-    path: '输入 → 键鼠共享与授权',
-    scope: 'independent_consent',
-    scopeLabel: '独立安全授权',
-    applyTiming: 'immediate',
-    applyTimingLabel: '立即生效',
-    permissionHint: '独立于普通配对，可随时撤销长期授权',
-    keywords: ['键鼠共享', '授权', '撤销', 'aoa hid', '紧急取回'],
-    advanced: true,
-    legacyEntryId: 'input_share'
-  },
-  {
-    id: 'audio_output',
-    groupId: SettingsGroupId.AUDIO_COLLAB,
-    groupTitle: '音频与协同',
-    title: '音频输出',
-    path: '音频与协同 → 音频输出',
-    scope: 'global_default',
-    scopeLabel: '全局默认',
-    applyTiming: 'immediate',
-    applyTimingLabel: '立即生效',
-    permissionHint: '无需额外权限',
-    keywords: ['音频', '声音', '没声音', '音量', '静音', '扬声器'],
-    advanced: false,
-    legacyEntryId: 'audio'
-  },
-  {
-    id: 'audio_mic_uplink',
-    groupId: SettingsGroupId.AUDIO_COLLAB,
-    groupTitle: '音频与协同',
-    title: '虚拟麦克风与收音',
-    path: '音频与协同 → 虚拟麦克风',
-    scope: 'per_session',
-    scopeLabel: '本次会话',
-    applyTiming: 'immediate',
-    applyTimingLabel: '立即生效',
-    permissionHint: '启用时需请求本机麦克风权限',
-    keywords: ['麦克风', '收音', '语音', 'vibe', 'ptt', '回声消除', '降噪', '没声音'],
-    advanced: false,
-    legacyEntryId: 'audio_mic'
-  },
-  {
-    id: 'collab_clipboard',
-    groupId: SettingsGroupId.AUDIO_COLLAB,
-    groupTitle: '音频与协同',
-    title: '文本剪贴板同步',
-    path: '音频与协同 → 剪贴板同步',
-    scope: 'global_default',
-    scopeLabel: '全局默认',
-    applyTiming: 'immediate',
-    applyTimingLabel: '立即生效',
-    permissionHint: '受系统粘贴按钮安全限制',
-    keywords: ['剪贴板', '复制', '粘贴', '同步'],
-    advanced: false,
-    legacyEntryId: 'clipboard'
-  },
-  {
-    id: 'diag_permissions',
-    groupId: SettingsGroupId.SYSTEM_DIAG,
-    groupTitle: '系统与诊断',
-    title: '本机权限与驱动说明',
-    path: '系统与诊断 → 权限与驱动',
-    scope: 'local_app',
-    scopeLabel: '本机应用',
-    applyTiming: 'read_only',
-    applyTimingLabel: '仅查看',
-    permissionHint: '权限状态只读取系统真实返回值',
-    keywords: ['权限', '驱动', '防火墙', 'winusb', 'vdd', '授权'],
-    advanced: false,
-    legacyEntryId: 'permissions'
-  },
-  {
-    id: 'diag_connection_health',
-    groupId: SettingsGroupId.SYSTEM_DIAG,
-    groupTitle: '系统与诊断',
-    title: '连接健康与黑屏卡顿排查',
-    path: '系统与诊断 → 连接健康',
-    scope: 'per_session',
-    scopeLabel: '当前会话',
-    applyTiming: 'read_only',
-    applyTimingLabel: '仅查看',
-    permissionHint: '无需额外权限',
-    keywords: ['黑屏', '卡顿', '掉帧', '丢包', '抖动', '诊断', '性能监测', '延迟', 'rtt'],
-    advanced: false,
-    legacyEntryId: 'diag'
-  },
-  {
-    id: 'diag_export_report',
-    groupId: SettingsGroupId.SYSTEM_DIAG,
-    groupTitle: '系统与诊断',
-    title: '脱敏问题报告',
-    path: '系统与诊断 → 问题报告',
-    scope: 'local_app',
-    scopeLabel: '本机应用',
-    applyTiming: 'immediate',
-    applyTimingLabel: '按需生成',
-    permissionHint: '本地脱敏预览，不自动上传',
-    keywords: ['报告', '日志', '导出', '反馈', '脱敏'],
-    advanced: true,
-    legacyEntryId: 'diag_report'
+function settingsGroupTitleForId(groupId: SettingsGroupId): string {
+  for (let i: number = 0; i < SETTINGS_GROUPS_V25.length; i++) {
+    if (SETTINGS_GROUPS_V25[i].id === groupId) {
+      return SETTINGS_GROUPS_V25[i].title;
+    }
   }
+  return '';
+}
+
+function canonicalScopeLabel(scope: SettingsScope): string {
+  if (scope === 'per_host') return '每台电脑独立';
+  if (scope === 'global_default') return '全局默认';
+  if (scope === 'per_session') return '本次会话';
+  if (scope === 'independent_consent') return '独立安全授权';
+  return '本机应用';
+}
+
+function canonicalTimingLabel(timing: SettingsApplyTiming): string {
+  if (timing === 'next_connect') return '下次连接生效';
+  if (timing === 'read_only') return '仅查看';
+  return '立即生效';
+}
+
+function makeSearchItem(
+  id: string,
+  groupId: SettingsGroupId,
+  title: string,
+  pathSuffix: string,
+  scope: SettingsScope,
+  applyTiming: SettingsApplyTiming,
+  permissionHint: string,
+  keywords: Array<string>,
+  legacyEntryId: string,
+  advanced: boolean = false,
+  scopeLabel: string = '',
+  timingLabel: string = ''
+): SettingsSearchItem {
+  const groupTitle: string = settingsGroupTitleForId(groupId);
+  return {
+    id: id,
+    groupId: groupId,
+    groupTitle: groupTitle,
+    title: title,
+    path: `${groupTitle} → ${pathSuffix}`,
+    scope: scope,
+    scopeLabel: scopeLabel || canonicalScopeLabel(scope),
+    applyTiming: applyTiming,
+    applyTimingLabel: timingLabel || canonicalTimingLabel(applyTiming),
+    permissionHint: permissionHint,
+    keywords: keywords,
+    advanced: advanced,
+    legacyEntryId: legacyEntryId
+  };
+}
+
+export const SETTINGS_SEARCH_CATALOG: Array<SettingsSearchItem> = [
+  makeSearchItem(
+    'general_appearance', SettingsGroupId.GENERAL, '外观与主题', '外观与主题', 'local_app',
+    'immediate', '无需额外权限', ['深色', '浅色', '主题', '强调色', '外观', '界面', '减少动态'], 'ui',
+  ),
+  makeSearchItem(
+    'general_default_mode', SettingsGroupId.GENERAL, '默认工作模式', '默认工作模式', 'per_host',
+    'next_connect', '无需额外权限', ['默认模式', '恢复上次', '自动进入', '开机', '启动'],
+    'default_connect_mode',
+  ),
+  makeSearchItem(
+    'general_update', SettingsGroupId.GENERAL, '检查更新', '更新', 'local_app',
+    'immediate', '仅在主动检查更新时联网', ['更新', '版本', '新版本', '升级', 'update'], 'about_update',
+  ),
+  makeSearchItem(
+    'general_about_download', SettingsGroupId.GENERAL, '关于与电脑端下载指引', '关于与下载指引',
+    'local_app', 'read_only', '无需额外权限', ['关于', '下载', '安装包', '官方渠道', '版本号'], 'about',
+  ),
+  makeSearchItem(
+    'connection_usb_aoa', SettingsGroupId.CONNECTION, 'USB 直连（AOA）', 'USB 直连',
+    'global_default', 'next_connect', '首次连接需在本机确认 USB 配件授权', ['usb', 'aoa', '有线',
+    '数据线', '链路偏好'], 'link',
+  ),
+  makeSearchItem(
+    'connection_usb_rndis', SettingsGroupId.CONNECTION, '高速有线（RNDIS）', '高速有线',
+    'global_default', 'next_connect', '需在系统设置开启 USB 网络共享', ['rndis', 'ip-over-usb',
+    '高速有线', 'usb网络共享', '有线'], 'link_rndis', true,
+  ),
+  makeSearchItem(
+    'connection_wireless_pair', SettingsGroupId.CONNECTION, '无线与扫码配对', '无线与配对',
+    'per_host', 'immediate', '点击扫码时按需请求相机权限', ['无线', '局域网', 'lan', 'wifi', '扫码',
+    '配对码', '6位码', '手动连接'], 'link_lan',
+  ),
+  makeSearchItem(
+    'connection_auto_reconnect', SettingsGroupId.CONNECTION, '自动重连与仅手动连接', '自动重连',
+    'global_default', 'immediate', '无需额外权限', ['自动重连', '重连', '仅手动连接', '断线'],
+    'link_reconnect',
+  ),
+  makeSearchItem(
+    'display_resolution_scale', SettingsGroupId.DISPLAY, '分辨率与缩放', '分辨率与缩放',
+    'per_host', 'next_connect', '无需额外权限', ['分辨率', '缩放', '字太小', '看不清', '清晰度',
+    '屏幕大小'], 'screen_resolution',
+  ),
+  makeSearchItem(
+    'display_refresh_rate', SettingsGroupId.DISPLAY, '刷新率', '刷新率', 'per_host',
+    'next_connect', '实际帧率受设备与链路能力限制', ['刷新率', 'hz', '60', '90', '120', '144', '流畅'],
+    'video_refresh',
+  ),
+  makeSearchItem(
+    'display_quality_bitrate', SettingsGroupId.DISPLAY, '编码、画质与性能偏好', '性能偏好与画质',
+    'per_host', 'immediate', '无需额外权限', ['编码', 'hevc', 'h264', '画质', '码率', '文字清晰',
+    '性能偏好', '补帧', '清晰'], 'video_quality',
+  ),
+  makeSearchItem(
+    'display_hdr_color', SettingsGroupId.DISPLAY, '色域与 HDR 动态范围', 'HDR 与色彩',
+    'per_host', 'next_connect', '需电脑端与本机屏幕同时支持', ['hdr', '10-bit', 'p3', 'srgb',
+    '色彩', '动态范围', 'hdr10'], 'video_hdr', true,
+  ),
+  makeSearchItem(
+    'input_keyboard_trackpad', SettingsGroupId.INPUT, '键盘与触控板', '键盘与触控板',
+    'global_default', 'immediate', '无需额外权限', ['键盘与触控板', '无线触控板', '触控板', '鼠标', '指针',
+    '滚动', '手势', '三指', '四指'], 'touch',
+  ),
+  makeSearchItem(
+    'input_drawing_stylus', SettingsGroupId.INPUT, '数位板与手写笔', '数位板与手写笔',
+    'global_default', 'immediate', '手机形态隐藏纯数位板模式', ['数位板', '数位屏画板', '压感', '手写笔',
+    '倾斜', '防误触', '仅笔'], 'stylus',
+  ),
+  makeSearchItem(
+    'input_share_consent', SettingsGroupId.INPUT, '键鼠共享与授权管理', '键鼠共享与授权',
+    'independent_consent', 'immediate', '独立于普通配对，可随时撤销长期授权', ['键鼠共享', '授权', '撤销',
+    'aoa hid', '紧急取回'], 'input_share', true,
+  ),
+  makeSearchItem(
+    'audio_output', SettingsGroupId.AUDIO_COLLAB, '音频输出', '音频输出', 'global_default',
+    'immediate', '无需额外权限', ['音频', '声音', '没声音', '音量', '静音', '扬声器'], 'audio',
+  ),
+  makeSearchItem(
+    'audio_mic_uplink', SettingsGroupId.AUDIO_COLLAB, '虚拟麦克风与收音', '虚拟麦克风',
+    'per_session', 'immediate', '启用时需请求本机麦克风权限', ['麦克风', '收音', '语音', 'vibe', 'ptt',
+    '回声消除', '降噪', '没声音'], 'audio_mic',
+  ),
+  makeSearchItem(
+    'collab_clipboard', SettingsGroupId.AUDIO_COLLAB, '文本剪贴板同步', '剪贴板同步',
+    'global_default', 'immediate', '受系统粘贴按钮安全限制', ['剪贴板', '复制', '粘贴', '同步'],
+    'clipboard',
+  ),
+  makeSearchItem(
+    'diag_permissions', SettingsGroupId.SYSTEM_DIAG, '本机权限与驱动说明', '权限与驱动',
+    'local_app', 'read_only', '权限状态只读取系统真实返回值', ['权限', '驱动', '防火墙', 'winusb', 'vdd',
+    '授权'], 'permissions',
+  ),
+  makeSearchItem(
+    'diag_connection_health', SettingsGroupId.SYSTEM_DIAG, '连接健康与黑屏卡顿排查', '连接健康',
+    'per_session', 'read_only', '无需额外权限', ['黑屏', '卡顿', '掉帧', '丢包', '抖动', '诊断',
+    '性能监测', '延迟', 'rtt'], 'diag', false, '当前会话',
+  ),
+  makeSearchItem(
+    'diag_export_report', SettingsGroupId.SYSTEM_DIAG, '脱敏问题报告', '问题报告',
+    'local_app', 'immediate', '本地脱敏预览，不自动上传', ['报告', '日志', '导出', '反馈', '脱敏'],
+    'diag_report', true, '', '按需生成',
+  ),
 ];
 
 export function searchSettingsItems(query: string): Array<SettingsSearchResult> {
@@ -1261,143 +1075,42 @@ export interface HudActionSpec {
   disconnectsSession: boolean;
 }
 
+function makeHudAction(
+  id: HudActionId,
+  label: string,
+  description: string,
+  keepsVideo: boolean = true,
+  switchesToNonVideoMode: boolean = false,
+  disconnectsSession: boolean = false
+): HudActionSpec {
+  return {
+    id: id,
+    label: label,
+    description: description,
+    keepsVideo: keepsVideo,
+    switchesToNonVideoMode: switchesToNonVideoMode,
+    disconnectsSession: disconnectsSession
+  };
+}
+
 export const HUD_ACTION_SPECS: Array<HudActionSpec> = [
-  {
-    id: HudActionId.BACK,
-    label: '返回',
-    description: '返回首页或工作模式页，不主动断开连接',
-    keepsVideo: true,
-    switchesToNonVideoMode: false,
-    disconnectsSession: false
-  },
-  {
-    id: HudActionId.WORK_MODE,
-    label: '工作模式',
-    description: '切换兼容的工作模式',
-    keepsVideo: true,
-    switchesToNonVideoMode: false,
-    disconnectsSession: false
-  },
-  {
-    id: HudActionId.ROTATE,
-    label: '旋转',
-    description: '切换横竖屏显示方向',
-    keepsVideo: true,
-    switchesToNonVideoMode: false,
-    disconnectsSession: false
-  },
-  {
-    id: HudActionId.FLOATING_KEYBOARD,
-    label: '悬浮键盘',
-    description: '保留当前画面并展开悬浮键盘',
-    keepsVideo: true,
-    switchesToNonVideoMode: false,
-    disconnectsSession: false
-  },
-  {
-    id: HudActionId.MORE,
-    label: '更多',
-    description: '展开更多控制项',
-    keepsVideo: true,
-    switchesToNonVideoMode: false,
-    disconnectsSession: false
-  },
-  {
-    id: HudActionId.RESOLUTION,
-    label: '分辨率',
-    description: '调整显示分辨率',
-    keepsVideo: true,
-    switchesToNonVideoMode: false,
-    disconnectsSession: false
-  },
-  {
-    id: HudActionId.REFRESH_RATE,
-    label: '刷新率',
-    description: '调整目标刷新率',
-    keepsVideo: true,
-    switchesToNonVideoMode: false,
-    disconnectsSession: false
-  },
-  {
-    id: HudActionId.QUALITY,
-    label: '画质',
-    description: '调整画质预设与码率',
-    keepsVideo: true,
-    switchesToNonVideoMode: false,
-    disconnectsSession: false
-  },
-  {
-    id: HudActionId.TOUCH_MODE,
-    label: '触控方式',
-    description: '切换直接触控与触控板模式',
-    keepsVideo: true,
-    switchesToNonVideoMode: false,
-    disconnectsSession: false
-  },
-  {
-    id: HudActionId.PALM_REJECTION,
-    label: '仅笔防误触',
-    description: '用笔时屏蔽手指误触',
-    keepsVideo: true,
-    switchesToNonVideoMode: false,
-    disconnectsSession: false
-  },
-  {
-    id: HudActionId.AUDIO_OUTPUT,
-    label: '音频',
-    description: '控制电脑音频输出',
-    keepsVideo: true,
-    switchesToNonVideoMode: false,
-    disconnectsSession: false
-  },
-  {
-    id: HudActionId.MIC_CONTROL,
-    label: '麦克风',
-    description: '控制收音与静音状态',
-    keepsVideo: true,
-    switchesToNonVideoMode: false,
-    disconnectsSession: false
-  },
-  {
-    id: HudActionId.CLIPBOARD,
-    label: '剪贴板',
-    description: '发送剪贴板文本至电脑',
-    keepsVideo: true,
-    switchesToNonVideoMode: false,
-    disconnectsSession: false
-  },
-  {
-    id: HudActionId.PERF_OVERLAY,
-    label: '性能显示',
-    description: '独立开关实时性能浮窗',
-    keepsVideo: true,
-    switchesToNonVideoMode: false,
-    disconnectsSession: false
-  },
-  {
-    id: HudActionId.DIAGNOSTICS,
-    label: '连接诊断',
-    description: '查看链路健康与诊断信息',
-    keepsVideo: true,
-    switchesToNonVideoMode: false,
-    disconnectsSession: false
-  },
-  {
-    id: HudActionId.RECONNECT,
-    label: '重连',
-    description: '重新建立当前连接',
-    keepsVideo: true,
-    switchesToNonVideoMode: false,
-    disconnectsSession: false
-  },
-  {
-    id: HudActionId.DISCONNECT,
-    label: '断开连接',
-    description: '结束当前连接会话并返回首页',
-    keepsVideo: false,
-    switchesToNonVideoMode: false,
-    disconnectsSession: true
-  }
+  makeHudAction(HudActionId.BACK, '返回', '返回首页或工作模式页，不主动断开连接'),
+  makeHudAction(HudActionId.WORK_MODE, '工作模式', '切换兼容的工作模式'),
+  makeHudAction(HudActionId.ROTATE, '旋转', '切换横竖屏显示方向'),
+  makeHudAction(HudActionId.FLOATING_KEYBOARD, '悬浮键盘', '保留当前画面并展开悬浮键盘'),
+  makeHudAction(HudActionId.MORE, '更多', '展开更多控制项'),
+  makeHudAction(HudActionId.RESOLUTION, '分辨率', '调整显示分辨率'),
+  makeHudAction(HudActionId.REFRESH_RATE, '刷新率', '调整目标刷新率'),
+  makeHudAction(HudActionId.QUALITY, '画质', '调整画质预设与码率'),
+  makeHudAction(HudActionId.TOUCH_MODE, '触控方式', '切换直接触控与触控板模式'),
+  makeHudAction(HudActionId.PALM_REJECTION, '仅笔防误触', '用笔时屏蔽手指误触'),
+  makeHudAction(HudActionId.AUDIO_OUTPUT, '音频', '控制电脑音频输出'),
+  makeHudAction(HudActionId.MIC_CONTROL, '麦克风', '控制收音与静音状态'),
+  makeHudAction(HudActionId.CLIPBOARD, '剪贴板', '发送剪贴板文本至电脑'),
+  makeHudAction(HudActionId.PERF_OVERLAY, '性能显示', '独立开关实时性能浮窗'),
+  makeHudAction(HudActionId.DIAGNOSTICS, '连接诊断', '查看链路健康与诊断信息'),
+  makeHudAction(HudActionId.RECONNECT, '重连', '重新建立当前连接'),
+  makeHudAction(HudActionId.DISCONNECT, '断开连接', '结束当前连接会话并返回首页', false, false, true),
 ];
 
 export const HUD_SWITCH_TO_KEYBOARD_TRACKPAD_SPEC: HudActionSpec = {

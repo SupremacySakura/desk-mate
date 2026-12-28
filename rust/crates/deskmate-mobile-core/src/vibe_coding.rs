@@ -156,63 +156,25 @@ pub struct KeyOption {
     pub label: &'static str,
 }
 
+const fn key_option(hid_usage: i32, label: &'static str) -> KeyOption {
+    KeyOption { hid_usage, label }
+}
+
 pub const CUSTOM_KEY_OPTIONS: [KeyOption; 14] = [
-    KeyOption {
-        hid_usage: HID_FN,
-        label: "Fn",
-    },
-    KeyOption {
-        hid_usage: HID_RALT,
-        label: "右 Option / Alt",
-    },
-    KeyOption {
-        hid_usage: HID_RCTRL,
-        label: "右 Ctrl",
-    },
-    KeyOption {
-        hid_usage: HID_RMETA,
-        label: "右 Cmd / Win",
-    },
-    KeyOption {
-        hid_usage: HID_SPACE,
-        label: "Space",
-    },
-    KeyOption {
-        hid_usage: HID_H,
-        label: "H",
-    },
-    KeyOption {
-        hid_usage: HID_F13,
-        label: "F13",
-    },
-    KeyOption {
-        hid_usage: 0x69,
-        label: "F14",
-    },
-    KeyOption {
-        hid_usage: 0x6A,
-        label: "F15",
-    },
-    KeyOption {
-        hid_usage: 0x6B,
-        label: "F16",
-    },
-    KeyOption {
-        hid_usage: 0x6C,
-        label: "F17",
-    },
-    KeyOption {
-        hid_usage: 0x6D,
-        label: "F18",
-    },
-    KeyOption {
-        hid_usage: 0x6E,
-        label: "F19",
-    },
-    KeyOption {
-        hid_usage: HID_F20,
-        label: "F20",
-    },
+    key_option(HID_FN, "Fn"),
+    key_option(HID_RALT, "右 Option / Alt"),
+    key_option(HID_RCTRL, "右 Ctrl"),
+    key_option(HID_RMETA, "右 Cmd / Win"),
+    key_option(HID_SPACE, "Space"),
+    key_option(HID_H, "H"),
+    key_option(HID_F13, "F13"),
+    key_option(0x69, "F14"),
+    key_option(0x6A, "F15"),
+    key_option(0x6B, "F16"),
+    key_option(0x6C, "F17"),
+    key_option(0x6D, "F18"),
+    key_option(0x6E, "F19"),
+    key_option(HID_F20, "F20"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1426,91 +1388,56 @@ impl PhoneActionDrawerState {
 pub fn serialize_settings(settings: &VibeSettings) -> String {
     let mut s = settings.clone();
     s.normalize();
-    let mut out = String::with_capacity(1536);
-    out.push_str("{\"version\":");
-    out.push_str(&SCHEMA_VERSION.to_string());
-    out.push_str(",\"phoneMicEnabled\":");
-    out.push_str(if s.phone_mic_enabled { "true" } else { "false" });
-    out.push_str(",\"activePresetId\":");
-    mini_json::push_json_string(&mut out, &s.active_preset_id);
-    out.push_str(",\"customHotkey\":{\"hidUsage\":");
-    out.push_str(&s.custom_hotkey.hid_usage.to_string());
-    out.push_str(",\"modifiers\":");
-    out.push_str(&s.custom_hotkey.modifiers.to_string());
-    out.push_str(",\"triggerMode\":");
-    mini_json::push_json_string(
-        &mut out,
+    let mut w = mini_json::JsonWriter::with_capacity(1536);
+    w.begin_object();
+    w.i64("version", i64::from(SCHEMA_VERSION));
+    w.bool("phoneMicEnabled", s.phone_mic_enabled);
+    w.str("activePresetId", &s.active_preset_id);
+    w.key("customHotkey");
+    w.begin_object();
+    w.i64("hidUsage", i64::from(s.custom_hotkey.hid_usage));
+    w.i64("modifiers", i64::from(s.custom_hotkey.modifiers));
+    w.str(
+        "triggerMode",
         trigger_mode_wire_name(s.custom_hotkey.trigger_mode),
     );
-    out.push_str("},\"activeProfileId\":");
-    mini_json::push_json_string(&mut out, &s.active_profile_id);
-    out.push_str(",\"profileLocked\":");
-    out.push_str(if s.profile_locked { "true" } else { "false" });
-    out.push_str(",\"autoSwitchProfile\":");
-    out.push_str(if s.auto_switch_profile {
-        "true"
-    } else {
-        "false"
-    });
-    out.push_str(",\"tailHoldMs\":");
-    out.push_str(&s.tail_hold_ms.to_string());
-    out.push_str(",\"autoSendDelayMs\":");
-    out.push_str(&s.auto_send_delay_ms.to_string());
-    out.push_str(",\"cancelSendsEsc\":");
-    out.push_str(if s.cancel_sends_esc { "true" } else { "false" });
-    out.push_str(",\"profiles\":[");
-    for (i, p) in s.profiles.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+    w.end_object();
+    w.str("activeProfileId", &s.active_profile_id);
+    w.bool("profileLocked", s.profile_locked);
+    w.bool("autoSwitchProfile", s.auto_switch_profile);
+    w.i64("tailHoldMs", i64::from(s.tail_hold_ms));
+    w.i64("autoSendDelayMs", i64::from(s.auto_send_delay_ms));
+    w.bool("cancelSendsEsc", s.cancel_sends_esc);
+    w.key("profiles");
+    w.begin_array();
+    for p in &s.profiles {
+        w.begin_object();
+        w.str("id", &p.id);
+        w.str("name", &p.name);
+        w.str("shortName", &p.short_name);
+        w.bool("builtIn", p.built_in);
+        w.str_array("appPatterns", &p.app_patterns);
+        w.key("slots");
+        w.begin_array();
+        for slot in &p.slots {
+            w.begin_object();
+            w.str("id", &slot.id);
+            w.str("label", &slot.label);
+            w.str("type", slot.action_type.wire_name());
+            w.i64("hidUsage", i64::from(slot.hid_usage));
+            w.i64("modifiers", i64::from(slot.modifiers));
+            w.bool("usePrimaryMod", slot.use_primary_mod);
+            w.i64("repeatCount", i64::from(slot.repeat_count));
+            w.str("promptText", &slot.prompt_text);
+            w.bool("autoEnter", slot.auto_enter);
+            w.end_object();
         }
-        out.push_str("{\"id\":");
-        mini_json::push_json_string(&mut out, &p.id);
-        out.push_str(",\"name\":");
-        mini_json::push_json_string(&mut out, &p.name);
-        out.push_str(",\"shortName\":");
-        mini_json::push_json_string(&mut out, &p.short_name);
-        out.push_str(",\"builtIn\":");
-        out.push_str(if p.built_in { "true" } else { "false" });
-        out.push_str(",\"appPatterns\":[");
-        for (j, pat) in p.app_patterns.iter().enumerate() {
-            if j > 0 {
-                out.push(',');
-            }
-            mini_json::push_json_string(&mut out, pat);
-        }
-        out.push_str("],\"slots\":[");
-        for (j, slot) in p.slots.iter().enumerate() {
-            if j > 0 {
-                out.push(',');
-            }
-            out.push_str("{\"id\":");
-            mini_json::push_json_string(&mut out, &slot.id);
-            out.push_str(",\"label\":");
-            mini_json::push_json_string(&mut out, &slot.label);
-            out.push_str(",\"type\":");
-            mini_json::push_json_string(&mut out, slot.action_type.wire_name());
-            out.push_str(",\"hidUsage\":");
-            out.push_str(&slot.hid_usage.to_string());
-            out.push_str(",\"modifiers\":");
-            out.push_str(&slot.modifiers.to_string());
-            out.push_str(",\"usePrimaryMod\":");
-            out.push_str(if slot.use_primary_mod {
-                "true"
-            } else {
-                "false"
-            });
-            out.push_str(",\"repeatCount\":");
-            out.push_str(&slot.repeat_count.to_string());
-            out.push_str(",\"promptText\":");
-            mini_json::push_json_string(&mut out, &slot.prompt_text);
-            out.push_str(",\"autoEnter\":");
-            out.push_str(if slot.auto_enter { "true" } else { "false" });
-            out.push('}');
-        }
-        out.push_str("]}");
+        w.end_array();
+        w.end_object();
     }
-    out.push_str("]}");
-    out
+    w.end_array();
+    w.end_object();
+    w.finish()
 }
 
 /// Parses unified v2 JSON, Android v1 (`activePresetId` / `slots` / `adaptPrimaryMod`),

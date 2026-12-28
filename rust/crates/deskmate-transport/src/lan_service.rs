@@ -319,7 +319,7 @@ impl LanIdentityStore {
     }
 }
 
-fn json_escape_str(input: &str) -> String {
+pub(crate) fn json_escape_str(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {

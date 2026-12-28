@@ -4,9 +4,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace deskmate::cabi_detail {
@@ -65,6 +67,28 @@ struct OwnedBytesGuard {
     return {};
   }
   return std::vector<std::uint8_t>(s.ptr, s.ptr + s.len);
+}
+
+template <typename T, typename C, typename F, typename Conv, typename... Args>
+[[nodiscard]] inline const std::optional<T>& optional_cache(
+    std::optional<T>& cache, F f, Conv conv, Args&&... args) {
+  C c{};
+  if (f(std::forward<Args>(args)..., &c)) {
+    cache = conv(c);
+  } else {
+    cache.reset();
+  }
+  return cache;
+}
+
+template <typename T, typename C, auto Conv, typename F, typename... Args>
+[[nodiscard]] inline std::vector<T> collect_vec(F f, Args&&... args) {
+  std::vector<T> out;
+  auto cb = [](void* ctx, const C* item) {
+    static_cast<std::vector<T>*>(ctx)->push_back(Conv(*item));
+  };
+  f(std::forward<Args>(args)..., &out, cb);
+  return out;
 }
 
 }  // namespace deskmate::cabi_detail

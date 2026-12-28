@@ -1,4 +1,4 @@
-import { ShortcutModifierChip } from './ShortcutModifierChip';
+import { EditorCloseButton, EditorTabBar, ModifierChipItem, ModifierChipStrip } from './ShortcutModifierChip';
 import {
   HID_MOD_ALT,
   HID_MOD_CTRL,
@@ -1154,39 +1154,23 @@ export struct ExpressKeysEditorModal {
         // Action-specific options
         if (this.activeSlot().actionType === 'key_tap') {
           Column({ space: 8 }) {
-            Flex({ wrap: FlexWrap.Wrap }) {
-              ShortcutModifierChip({
-                label: `主${this.isMac ? '⌘' : 'Ctrl'}`,
-                selected: this.activeSlot().usePrimaryMod,
-                useCardBackground: true,
-                onToggle: () => this.togglePrimaryMod()
-              })
-              ShortcutModifierChip({
-                label: 'Ctrl',
-                selected: this.isModBitChecked(this.activeSlot(), HID_MOD_CTRL),
-                useCardBackground: true,
-                onToggle: () => this.toggleModBit(HID_MOD_CTRL)
-              })
-              ShortcutModifierChip({
-                label: 'Shift',
-                selected: this.isModBitChecked(this.activeSlot(), HID_MOD_SHIFT),
-                useCardBackground: true,
-                onToggle: () => this.toggleModBit(HID_MOD_SHIFT)
-              })
-              ShortcutModifierChip({
-                label: this.isMac ? 'Opt' : 'Alt',
-                selected: this.isModBitChecked(this.activeSlot(), HID_MOD_ALT),
-                useCardBackground: true,
-                onToggle: () => this.toggleModBit(HID_MOD_ALT)
-              })
-              ShortcutModifierChip({
-                label: this.isMac ? 'Cmd' : 'Win',
-                selected: this.isModBitChecked(this.activeSlot(), HID_MOD_META),
-                useCardBackground: true,
-                onToggle: () => this.toggleModBit(HID_MOD_META)
-              })
-            }
-            .width('100%')
+            ModifierChipStrip({
+              items: [
+                { key: 'primary', label: `主${this.isMac ? '⌘' : 'Ctrl'}`, selected: this.activeSlot().usePrimaryMod, bit: 0, isPrimary: true },
+                { key: 'ctrl', label: 'Ctrl', selected: this.isModBitChecked(this.activeSlot(), HID_MOD_CTRL), bit: HID_MOD_CTRL },
+                { key: 'shift', label: 'Shift', selected: this.isModBitChecked(this.activeSlot(), HID_MOD_SHIFT), bit: HID_MOD_SHIFT },
+                { key: 'alt', label: this.isMac ? 'Opt' : 'Alt', selected: this.isModBitChecked(this.activeSlot(), HID_MOD_ALT), bit: HID_MOD_ALT },
+                { key: 'meta', label: this.isMac ? 'Cmd' : 'Win', selected: this.isModBitChecked(this.activeSlot(), HID_MOD_META), bit: HID_MOD_META }
+              ],
+              useCardBackground: true,
+              onToggleItem: (item: ModifierChipItem) => {
+                if (item.isPrimary === true) {
+                  this.togglePrimaryMod();
+                } else {
+                  this.toggleModBit(item.bit);
+                }
+              }
+            })
 
             Row({ space: 10 }) {
               Column({ space: 2 }) {
@@ -1360,47 +1344,19 @@ export struct ExpressKeysEditorModal {
 
           Blank()
 
-          Button({ type: ButtonType.Normal }) {
-            StudioGlyph({ name: 'close', glyphSize: 16, color: this.theme().text2 })
-          }
-          .width(34)
-          .height(34)
-          .backgroundColor(this.theme().well)
-          .borderRadius(10)
-          .accessibilityText('关闭设置')
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-          .onClick(() => this.closeModal())
+          EditorCloseButton({ onClose: () => this.closeModal() })
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
 
-        // Segmented tabs (matches VibeCodingEditorModal)
-        Row({ space: 4 }) {
-          Button('方案与列表', { type: ButtonType.Normal })
-            .height(32)
-            .layoutWeight(1)
-            .fontSize(12.5)
-            .fontWeight(this.tab === 'profiles' ? FontWeight.Medium : FontWeight.Normal)
-            .fontColor(this.tab === 'profiles' ? this.theme().onPrimary : this.theme().text2)
-            .backgroundColor(this.tab === 'profiles' ? this.theme().primary : Color.Transparent)
-            .borderRadius(8)
-            .onClick(() => { this.tab = 'profiles'; })
-
-          Button(`按键编辑 (${this.activeProfile().keys.length})`, { type: ButtonType.Normal })
-            .height(32)
-            .layoutWeight(1)
-            .fontSize(12.5)
-            .fontWeight(this.tab === 'editor' ? FontWeight.Medium : FontWeight.Normal)
-            .fontColor(this.tab === 'editor' ? this.theme().onPrimary : this.theme().text2)
-            .backgroundColor(this.tab === 'editor' ? this.theme().primary : Color.Transparent)
-            .borderRadius(8)
-            .onClick(() => { this.tab = 'editor'; })
-        }
-        .width('100%')
-        .padding(3)
-        .backgroundColor(this.theme().well)
-        .border({ width: 0.7, color: this.theme().divider })
-        .borderRadius(10)
+        EditorTabBar({
+          options: [
+            { value: 'profiles', label: '方案与列表' },
+            { value: 'editor', label: `按键编辑 (${this.activeProfile().keys.length})` }
+          ],
+          selectedValue: this.tab,
+          onSelect: (val: string) => { this.tab = val as EditorTab; }
+        })
 
         Scroll() {
           if (this.tab === 'profiles') {

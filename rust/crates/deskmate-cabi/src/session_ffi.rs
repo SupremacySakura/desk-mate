@@ -34,6 +34,12 @@ use crate::protocol_ffi::{
     DmStreamProfile, DmStreamQualityMessage, DmTabletTargetInfoMessage,
 };
 
+use crate::ffi_util::dm_free_fn;
+
+use crate::ffi_util::{dm_from_fields, dm_handle_const, dm_handle_mut};
+
+use crate::ffi_util::dm_opt_out_fn;
+
 // ---------------------------------------------------------------------------
 // Callback vtables (C++ -> Rust)
 // ---------------------------------------------------------------------------
@@ -318,46 +324,24 @@ pub extern "C" fn dm_surface_owner_new(ops: DmSurfaceRefOpsVTable) -> *mut DmSur
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_surface_owner_free(ptr: *mut DmSurfaceOwner) {
-    if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
+dm_free_fn! {
+    dm_surface_owner_free(DmSurfaceOwner),
+}
+
+dm_handle_const! {
+    dm_surface_owner_attach(ptr: DmSurfaceOwner) -> u64 = 0 => |s| { s.inner.attach() }
+
+    dm_surface_owner_invalidate(ptr: DmSurfaceOwner) -> () = () => |s| { s.inner.invalidate(); }
+
+    dm_surface_owner_available(ptr: DmSurfaceOwner) -> bool = false => |s| { s.inner.available() }
+
+    dm_surface_owner_generation(ptr: DmSurfaceOwner) -> u64 = 0 => |s| { s.inner.generation() }
+
+    dm_surface_owner_reference_count(ptr: DmSurfaceOwner) -> usize = 0 => |s| { s.inner.reference_count() }
+
+    dm_surface_owner_can_render(ptr: DmSurfaceOwner, generation: u64) -> bool = false => |s| {
+        s.inner.can_render(generation)
     }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_surface_owner_attach(ptr: *const DmSurfaceOwner) -> u64 {
-    unsafe { ptr.as_ref() }.map_or(0, |s| s.inner.attach())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_surface_owner_invalidate(ptr: *const DmSurfaceOwner) {
-    if let Some(s) = unsafe { ptr.as_ref() } {
-        s.inner.invalidate();
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_surface_owner_available(ptr: *const DmSurfaceOwner) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.available())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_surface_owner_generation(ptr: *const DmSurfaceOwner) -> u64 {
-    unsafe { ptr.as_ref() }.map_or(0, |s| s.inner.generation())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_surface_owner_reference_count(ptr: *const DmSurfaceOwner) -> usize {
-    unsafe { ptr.as_ref() }.map_or(0, |s| s.inner.reference_count())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_surface_owner_can_render(
-    ptr: *const DmSurfaceOwner,
-    generation: u64,
-) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.can_render(generation))
 }
 
 #[no_mangle]
@@ -373,33 +357,20 @@ pub unsafe extern "C" fn dm_surface_owner_acquire(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_surface_lease_free(ptr: *mut DmSurfaceLease) {
-    if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
-    }
+dm_free_fn! {
+    dm_surface_lease_free(DmSurfaceLease),
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_surface_lease_release(ptr: *mut DmSurfaceLease) {
-    if let Some(l) = unsafe { ptr.as_mut() } {
-        l.inner.release();
-    }
+dm_handle_mut! {
+    dm_surface_lease_release(ptr: DmSurfaceLease) -> () = () => |l| { l.inner.release(); }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_surface_lease_holds_reference(ptr: *const DmSurfaceLease) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|l| l.inner.holds_reference())
-}
+dm_handle_const! {
+    dm_surface_lease_holds_reference(ptr: DmSurfaceLease) -> bool = false => |l| { l.inner.holds_reference() }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_surface_lease_can_render(ptr: *const DmSurfaceLease) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|l| l.inner.can_render())
-}
+    dm_surface_lease_can_render(ptr: DmSurfaceLease) -> bool = false => |l| { l.inner.can_render() }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_surface_lease_generation(ptr: *const DmSurfaceLease) -> u64 {
-    unsafe { ptr.as_ref() }.map_or(0, |l| l.inner.generation())
+    dm_surface_lease_generation(ptr: DmSurfaceLease) -> u64 = 0 => |l| { l.inner.generation() }
 }
 
 // ---------------------------------------------------------------------------
@@ -582,20 +553,32 @@ pub struct DmSchedulerOutputStats {
     pub video_bytes_partial: u64,
 }
 
-impl From<SchedulerOutputStats> for DmSchedulerOutputStats {
-    fn from(s: SchedulerOutputStats) -> Self {
-        Self {
-            video_frames_enqueued: s.video_frames_enqueued,
-            video_frames_submitted: s.video_frames_submitted,
-            video_frames_completed: s.video_frames_completed,
-            video_frames_failed: s.video_frames_failed,
-            video_frames_dropped: s.video_frames_dropped,
-            video_bytes_enqueued: s.video_bytes_enqueued,
-            video_bytes_submitted: s.video_bytes_submitted,
-            video_bytes_completed: s.video_bytes_completed,
-            video_bytes_partial: s.video_bytes_partial,
-        }
-    }
+dm_from_fields! {
+    SchedulerOutputStats => DmSchedulerOutputStats |s| {
+        video_frames_enqueued,
+        video_frames_submitted,
+        video_frames_completed,
+        video_frames_failed,
+        video_frames_dropped,
+        video_bytes_enqueued,
+        video_bytes_submitted,
+        video_bytes_completed,
+        video_bytes_partial,
+    },
+    DmSessionLimits => SessionLimits |l| {
+        stage_timeout_ns,
+        initial_idr_timeout_ns,
+        pause_grace_timeout_ns,
+        video_fragment_payload,
+    },
+    DmSendSchedulerConfig => SendSchedulerConfig |c| {
+        max_video_urbs,
+        max_pending_video_bytes,
+        max_pending_audio_packets,
+        max_oldest_unsent_frame_age_ns,
+        recovery_retry_ns,
+        max_pending_low_priority_packets,
+    },
 }
 
 #[repr(C)]
@@ -637,17 +620,6 @@ pub struct DmSessionLimits {
     pub video_fragment_payload: usize,
 }
 
-impl From<DmSessionLimits> for SessionLimits {
-    fn from(l: DmSessionLimits) -> Self {
-        Self {
-            stage_timeout_ns: l.stage_timeout_ns,
-            initial_idr_timeout_ns: l.initial_idr_timeout_ns,
-            pause_grace_timeout_ns: l.pause_grace_timeout_ns,
-            video_fragment_payload: l.video_fragment_payload,
-        }
-    }
-}
-
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DmSendSchedulerConfig {
@@ -657,19 +629,6 @@ pub struct DmSendSchedulerConfig {
     pub max_oldest_unsent_frame_age_ns: u64,
     pub recovery_retry_ns: u64,
     pub max_pending_low_priority_packets: usize,
-}
-
-impl From<DmSendSchedulerConfig> for SendSchedulerConfig {
-    fn from(c: DmSendSchedulerConfig) -> Self {
-        Self {
-            max_video_urbs: c.max_video_urbs,
-            max_pending_video_bytes: c.max_pending_video_bytes,
-            max_pending_audio_packets: c.max_pending_audio_packets,
-            max_oldest_unsent_frame_age_ns: c.max_oldest_unsent_frame_age_ns,
-            recovery_retry_ns: c.recovery_retry_ns,
-            max_pending_low_priority_packets: c.max_pending_low_priority_packets,
-        }
-    }
 }
 
 pub struct DmHostSendScheduler {
@@ -689,11 +648,8 @@ pub extern "C" fn dm_host_send_scheduler_new(
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_send_scheduler_free(scheduler: *mut DmHostSendScheduler) {
-    if !scheduler.is_null() {
-        drop(unsafe { Box::from_raw(scheduler) });
-    }
+dm_free_fn! {
+    dm_host_send_scheduler_free(DmHostSendScheduler),
 }
 
 #[no_mangle]
@@ -733,9 +689,8 @@ pub unsafe extern "C" fn dm_host_send_scheduler_enqueue_video(
     }) as u8
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_send_scheduler_pump(scheduler: *mut DmHostSendScheduler) {
-    if let Some(s) = unsafe { scheduler.as_mut() } {
+dm_handle_mut! {
+    dm_host_send_scheduler_pump(scheduler: DmHostSendScheduler) -> () = () => |s| {
         s.scheduler.pump(&mut s.io);
     }
 }
@@ -828,6 +783,66 @@ pub struct DmOrderedHostInputItem {
     pub is_text: bool,
     pub input: DmInputEvent,
     pub text: DmSlice,
+}
+
+impl From<&deskmate_protocol::session::ReceivedVideoFrame> for DmReceivedVideoFrame {
+    fn from(f: &deskmate_protocol::session::ReceivedVideoFrame) -> Self {
+        Self {
+            header: f.header,
+            payload: DmSlice::from_bytes(&f.payload),
+            surface_generation: f.surface_generation,
+            has_recovery_id: f.recovery_id.is_some(),
+            recovery_id: f.recovery_id.unwrap_or(0),
+        }
+    }
+}
+
+impl From<&deskmate_protocol::session::ReceivedAudioFrame> for DmReceivedAudioFrame {
+    fn from(item: &deskmate_protocol::session::ReceivedAudioFrame) -> Self {
+        Self {
+            header: item.header,
+            frame: DmAudioFrame {
+                codec: item.frame.codec as u8,
+                channels: item.frame.channels,
+                flags: item.frame.flags,
+                sample_rate_hz: item.frame.sample_rate_hz,
+                data: DmSlice::from_bytes(&item.frame.data),
+            },
+        }
+    }
+}
+
+impl From<&deskmate_protocol::session::ReceivedTouchBarMessage> for DmReceivedTouchBarMessage {
+    fn from(m: &deskmate_protocol::session::ReceivedTouchBarMessage) -> Self {
+        Self {
+            opcode: m.opcode as u8,
+            body: DmSlice::from_bytes(&m.body),
+        }
+    }
+}
+
+impl From<&deskmate_protocol::session::ReceivedClipboardText> for DmReceivedClipboardText {
+    fn from(t: &deskmate_protocol::session::ReceivedClipboardText) -> Self {
+        Self {
+            transfer_id: t.transfer_id,
+            content_hash32: t.content_hash32,
+            text: DmSlice::from_str(&t.text),
+        }
+    }
+}
+
+impl From<&deskmate_protocol::protocol::InputShareControlMessage> for DmInputShareControlMessage {
+    fn from(m: &deskmate_protocol::protocol::InputShareControlMessage) -> Self {
+        Self {
+            version: m.version,
+            action: m.action as u8,
+            flags: m.flags,
+            auth_generation: m.auth_generation,
+            lease_ttl_ms: m.lease_ttl_ms,
+            reason_code: m.reason_code,
+            host_identity_hash: DmSlice::from_str(&m.host_identity_hash),
+        }
+    }
 }
 
 pub(crate) fn client_platform_from_u8(v: u8) -> ClientPlatform {
@@ -933,6 +948,238 @@ fn clipboard_send_status_to_u8(s: deskmate_protocol::session::ClipboardSendStatu
     }
 }
 
+macro_rules! dm_session_take {
+    ($($name:ident($s:ident: $hp:ty, $pm:ident, $item:ident) -> $view_ty:ty,
+        $items:expr, $view:expr);+ $(;)?) => {
+        $(
+            #[no_mangle]
+            pub unsafe extern "C" fn $name(
+                ptr: $hp,
+                ctx: *mut c_void,
+                cb: Option<unsafe extern "C" fn(*mut c_void, *const $view_ty)>,
+            ) {
+                let (Some($s), Some(cb)) = (unsafe { ptr.$pm() }, cb) else {
+                    return;
+                };
+                for $item in $items {
+                    let view: $view_ty = $view;
+                    unsafe { cb(ctx, &view) };
+                }
+            }
+        )+
+    };
+}
+
+macro_rules! dm_session_send_cmd {
+    ($($name:ident($s:ident: $hty:ty, $m:ident: $cty:ty, $p:ident) $conv:expr, $call:expr);+ $(;)?) => {
+        $(
+            #[no_mangle]
+            pub unsafe extern "C" fn $name(ptr: *mut $hty, msg: *const $cty) -> u8 {
+                let (Some($s), Some($m)) =
+                    (unsafe { ptr.as_mut() }, unsafe { msg.as_ref() }) else
+                {
+                    return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
+                };
+                let Some($p) = ($conv) else {
+                    return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
+                };
+                cmd_status_to_u8($call)
+            }
+        )+
+    };
+}
+
+dm_session_send_cmd! {
+    dm_host_session_send_tablet_target_info(s: DmHostSession, m: DmTabletTargetInfoMessage, proto)
+        Some(Into::into(*m)), s.inner.send_tablet_target_info(&proto);
+    dm_host_session_send_color_profile(s: DmHostSession, m: DmColorProfileMessage, proto)
+        m.to_proto().ok(), s.inner.send_color_profile(&proto);
+    dm_host_session_send_mic_control(s: DmHostSession, m: DmMicControlMessage, proto)
+        m.to_proto().ok(), s.inner.send_mic_control(&proto);
+    dm_host_session_send_lan_video_config(s: DmHostSession, m: DmLanVideoConfigMessage, proto)
+        m.to_proto().ok(), s.inner.send_lan_video_config(&proto);
+    dm_host_session_send_lan_transport_feedback(s: DmHostSession, m: DmLanTransportFeedbackMessage, proto)
+        Some(Into::into(*m)), s.inner.send_lan_transport_feedback(&proto);
+    dm_host_session_send_session_readiness(s: DmHostSession, m: DmSessionReadinessMessage, proto)
+        m.to_proto().ok(), s.inner.send_session_readiness(&proto);
+    dm_host_session_send_input_share_control(s: DmHostSession, m: DmInputShareControlMessage, proto)
+        (unsafe { m.to_proto() }).ok(), s.inner.send_input_share_control(&proto);
+    dm_device_session_send_input(s: DmDeviceSession, m: DmInputEvent, proto)
+        m.to_proto().ok(), s.inner.send_input(&proto);
+    dm_device_session_send_pen_input(s: DmDeviceSession, m: DmPenInputEvent, proto)
+        m.to_proto().ok(), s.inner.send_pen_input(&proto);
+    dm_device_session_request_stream_quality(s: DmDeviceSession, m: DmStreamQualityMessage, proto)
+        m.to_proto().ok(), s.inner.request_stream_quality(&proto);
+    dm_device_session_send_color_profile(s: DmDeviceSession, m: DmColorProfileMessage, proto)
+        m.to_proto().ok(), s.inner.send_color_profile(&proto);
+    dm_device_session_send_mic_control(s: DmDeviceSession, m: DmMicControlMessage, proto)
+        m.to_proto().ok(), s.inner.send_mic_control(&proto);
+    dm_device_session_send_lan_video_config(s: DmDeviceSession, m: DmLanVideoConfigMessage, proto)
+        m.to_proto().ok(), s.inner.send_lan_video_config(&proto);
+    dm_device_session_send_lan_transport_feedback(s: DmDeviceSession, m: DmLanTransportFeedbackMessage, proto)
+        Some(Into::into(*m)), s.inner.send_lan_transport_feedback(&proto);
+    dm_device_session_send_session_readiness(s: DmDeviceSession, m: DmSessionReadinessMessage, proto)
+        m.to_proto().ok(), s.inner.send_session_readiness(&proto);
+    dm_device_session_send_input_share_control(s: DmDeviceSession, m: DmInputShareControlMessage, proto)
+        (unsafe { m.to_proto() }).ok(), s.inner.send_input_share_control(&proto);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_host_session_resume(
+    ptr: *mut DmHostSession,
+    profile: *const DmStreamProfile,
+    config_id: u32,
+    video_stream_id: u32,
+) -> u8 {
+    let (Some(s), Some(p)) = (unsafe { ptr.as_mut() }, unsafe { profile.as_ref() }) else {
+        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
+    };
+    let Ok(proto) = p.to_proto() else {
+        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
+    };
+    cmd_status_to_u8(s.inner.resume(proto, config_id, video_stream_id))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_host_session_reconfigure(
+    ptr: *mut DmHostSession,
+    profile: *const DmStreamProfile,
+    config_id: u32,
+    video_stream_id: u32,
+) -> u8 {
+    let (Some(s), Some(p)) = (unsafe { ptr.as_mut() }, unsafe { profile.as_ref() }) else {
+        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
+    };
+    let Ok(proto) = p.to_proto() else {
+        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
+    };
+    cmd_status_to_u8(s.inner.reconfigure(proto, config_id, video_stream_id))
+}
+
+dm_session_take! {
+    dm_host_session_recovery_records(s: *const DmHostSession, as_ref, rec) -> DmSchedulerRecoveryRecord,
+        s.inner.recovery_records(), DmSchedulerRecoveryRecord::from(rec);
+    dm_host_session_take_uplink_audio_frames(s: *mut DmHostSession, as_mut, item) -> DmReceivedAudioFrame,
+        s.inner.take_uplink_audio_frames(), DmReceivedAudioFrame::from(&item);
+    dm_host_session_take_input_events(s: *mut DmHostSession, as_mut, ev) -> DmInputEvent,
+        s.inner.take_input_events(), DmInputEvent::from(ev);
+    dm_host_session_take_pen_input_events(s: *mut DmHostSession, as_mut, ev) -> DmPenInputEvent,
+        s.inner.take_pen_input_events(), DmPenInputEvent::from(ev);
+    dm_host_session_take_ordered_input_and_text(s: *mut DmHostSession, as_mut, item)
+        -> DmOrderedHostInputItem,
+        s.inner.take_ordered_input_and_text(), DmOrderedHostInputItem {
+            seq: item.seq,
+            is_text: item.is_text,
+            input: DmInputEvent::from(item.input),
+            text: DmSlice::from_str(&item.text.text),
+        };
+    dm_host_session_take_touch_bar_messages(s: *mut DmHostSession, as_mut, m) -> DmReceivedTouchBarMessage,
+        s.inner.take_touch_bar_messages(), DmReceivedTouchBarMessage::from(&m);
+    dm_host_session_take_clipboard_texts(s: *mut DmHostSession, as_mut, t) -> DmReceivedClipboardText,
+        s.inner.take_clipboard_texts(), DmReceivedClipboardText::from(&t);
+    dm_host_session_take_color_profile_messages(s: *mut DmHostSession, as_mut, m) -> DmColorProfileMessage,
+        s.inner.take_color_profile_messages(), DmColorProfileMessage::from(m);
+    dm_host_session_take_mic_control_messages(s: *mut DmHostSession, as_mut, m) -> DmMicControlMessage,
+        s.inner.take_mic_control_messages(), DmMicControlMessage::from(m);
+    dm_host_session_take_lan_video_config_messages(s: *mut DmHostSession, as_mut, m)
+        -> DmLanVideoConfigMessage,
+        s.inner.take_lan_video_config_messages(), DmLanVideoConfigMessage::from(m);
+    dm_host_session_take_lan_transport_feedback_messages(s: *mut DmHostSession, as_mut, m)
+        -> DmLanTransportFeedbackMessage,
+        s.inner.take_lan_transport_feedback_messages(), DmLanTransportFeedbackMessage::from(m);
+    dm_host_session_take_session_readiness_messages(s: *mut DmHostSession, as_mut, m)
+        -> DmSessionReadinessMessage,
+        s.inner.take_session_readiness_messages(), DmSessionReadinessMessage::from(m);
+    dm_host_session_take_input_share_control_messages(s: *mut DmHostSession, as_mut, m)
+        -> DmInputShareControlMessage,
+        s.inner.take_input_share_control_messages(), DmInputShareControlMessage::from(&m);
+    dm_device_session_take_video_frames(s: *mut DmDeviceSession, as_mut, f) -> DmReceivedVideoFrame,
+        s.inner.take_video_frames(), DmReceivedVideoFrame::from(&f);
+    dm_device_session_take_audio_frames(s: *mut DmDeviceSession, as_mut, item) -> DmReceivedAudioFrame,
+        s.inner.take_audio_frames(), DmReceivedAudioFrame::from(&item);
+    dm_device_session_take_touch_bar_messages(s: *mut DmDeviceSession, as_mut, m)
+        -> DmReceivedTouchBarMessage,
+        s.inner.take_touch_bar_messages(), DmReceivedTouchBarMessage::from(&m);
+    dm_device_session_take_clipboard_texts(s: *mut DmDeviceSession, as_mut, t) -> DmReceivedClipboardText,
+        s.inner.take_clipboard_texts(), DmReceivedClipboardText::from(&t);
+    dm_device_session_take_color_profile_messages(s: *mut DmDeviceSession, as_mut, m)
+        -> DmColorProfileMessage,
+        s.inner.take_color_profile_messages(), DmColorProfileMessage::from(m);
+    dm_device_session_take_mic_control_messages(s: *mut DmDeviceSession, as_mut, m) -> DmMicControlMessage,
+        s.inner.take_mic_control_messages(), DmMicControlMessage::from(m);
+    dm_device_session_take_lan_video_config_messages(s: *mut DmDeviceSession, as_mut, m)
+        -> DmLanVideoConfigMessage,
+        s.inner.take_lan_video_config_messages(), DmLanVideoConfigMessage::from(m);
+    dm_device_session_take_lan_transport_feedback_messages(s: *mut DmDeviceSession, as_mut, m)
+        -> DmLanTransportFeedbackMessage,
+        s.inner.take_lan_transport_feedback_messages(), DmLanTransportFeedbackMessage::from(m);
+    dm_device_session_take_session_readiness_messages(s: *mut DmDeviceSession, as_mut, m)
+        -> DmSessionReadinessMessage,
+        s.inner.take_session_readiness_messages(), DmSessionReadinessMessage::from(m);
+    dm_device_session_take_input_share_control_messages(s: *mut DmDeviceSession, as_mut, m)
+        -> DmInputShareControlMessage,
+        s.inner.take_input_share_control_messages(), DmInputShareControlMessage::from(&m);
+}
+
+dm_handle_const! {
+    dm_host_session_recovery_stats(ptr: DmHostSession) -> DmSchedulerRecoveryStats =
+        DmSchedulerRecoveryStats::default() => |s| {
+            s.inner.recovery_stats().into()
+        }
+    dm_host_session_output_stats(ptr: DmHostSession) -> DmSchedulerOutputStats =
+        DmSchedulerOutputStats::default() => |s| {
+            s.inner.output_stats().into()
+        }
+    dm_host_session_stream_quality(ptr: DmHostSession) -> DmStreamQualityMessage =
+        DmStreamQualityMessage::default() => |s| {
+            s.inner.stream_quality().into()
+        }
+    dm_host_session_color_profile(ptr: DmHostSession) -> DmColorProfileMessage =
+        DmColorProfileMessage::default() => |s| {
+            s.inner.color_profile().into()
+        }
+    dm_device_session_stream_quality(ptr: DmDeviceSession) -> DmStreamQualityMessage =
+        DmStreamQualityMessage::default() => |s| {
+            s.inner.stream_quality().into()
+        }
+    dm_device_session_color_profile(ptr: DmDeviceSession) -> DmColorProfileMessage =
+        DmColorProfileMessage::default() => |s| {
+            s.inner.color_profile().into()
+        }
+    dm_device_session_host_capabilities(ptr: DmDeviceSession) -> DmHostCapabilities =
+        DmHostCapabilities::default() => |s| {
+            s.inner.host_capabilities().into()
+        }
+}
+
+dm_handle_mut! {
+    dm_host_session_pause(ptr: DmHostSession) -> u8 =
+        cmd_status_to_u8(SessionCommandStatus::InvalidState) => |s| {
+            cmd_status_to_u8(s.inner.pause())
+        }
+
+    dm_host_session_request_clock_sync(ptr: DmHostSession) -> u8 =
+        cmd_status_to_u8(SessionCommandStatus::InvalidState) => |s| {
+            cmd_status_to_u8(s.inner.request_clock_sync())
+        }
+
+    dm_device_session_request_idr(ptr: DmDeviceSession) -> u8 =
+        cmd_status_to_u8(SessionCommandStatus::InvalidState) => |s| {
+            cmd_status_to_u8(s.inner.request_idr())
+        }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_device_session_request_clock_sync(ptr: *mut DmDeviceSession) -> u8 {
+    let Some(s) = (unsafe { ptr.as_mut() }) else {
+        return cmd_status_to_u8(SessionCommandStatus::InvalidState);
+    };
+    cmd_status_to_u8(s.inner.request_clock_sync())
+}
+
+const _: unsafe extern "C" fn(*mut DmHostSession) -> u8 = dm_host_session_request_clock_sync;
+const _: unsafe extern "C" fn(*mut DmDeviceSession) -> u8 = dm_device_session_request_clock_sync;
+
 // ---------------------------------------------------------------------------
 // HostSession handle & methods
 // ---------------------------------------------------------------------------
@@ -982,98 +1229,46 @@ pub unsafe extern "C" fn dm_host_session_new(
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_free(ptr: *mut DmHostSession) {
-    if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
-    }
+dm_free_fn! {
+    dm_host_session_free(DmHostSession),
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_start(ptr: *mut DmHostSession) {
-    if let Some(s) = unsafe { ptr.as_mut() } {
-        s.inner.start();
-    }
+dm_handle_mut! {
+    dm_host_session_start(ptr: DmHostSession) -> () = () => |s| { s.inner.start(); }
+
+    dm_host_session_pump(ptr: DmHostSession) -> () = () => |s| { s.inner.pump(); }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_pump(ptr: *mut DmHostSession) {
-    if let Some(s) = unsafe { ptr.as_mut() } {
-        s.inner.pump();
-    }
+dm_handle_const! {
+    dm_host_session_state(ptr: DmHostSession) -> u8 = 0 => |s| { session_state_to_u8(s.inner.state()) }
+
+    dm_host_session_is_terminal(ptr: DmHostSession) -> bool = false => |s| { s.inner.is_terminal() }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_state(ptr: *const DmHostSession) -> u8 {
-    unsafe { ptr.as_ref() }.map_or(0, |s| session_state_to_u8(s.inner.state()))
+dm_opt_out_fn! {
+    dm_host_session_failure(
+        ptr: *const DmHostSession,
+        out_failure: *mut u8,
+    ) [as_ref] => |s| s.inner.failure(), |f| f as u8;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_is_terminal(ptr: *const DmHostSession) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.is_terminal())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_failure(
-    ptr: *const DmHostSession,
-    out_failure: *mut u8,
-) -> bool {
-    let (Some(s), Some(out)) = (unsafe { ptr.as_ref() }, unsafe { out_failure.as_mut() }) else {
-        return false;
-    };
-    match s.inner.failure() {
-        Some(f) => {
-            *out = f as u8;
-            true
-        }
-        None => false,
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_failure_detail(ptr: *const DmHostSession) -> DmSlice {
-    unsafe { ptr.as_ref() }.map_or(DmSlice::EMPTY, |s| {
+dm_handle_const! {
+    dm_host_session_failure_detail(ptr: DmHostSession) -> DmSlice = DmSlice::EMPTY => |s| {
         DmSlice::from_str(s.inner.failure_detail())
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_session_nonce(ptr: *const DmHostSession) -> u32 {
-    unsafe { ptr.as_ref() }.map_or(0, |s| s.inner.session_nonce())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_negotiated_stream(
-    ptr: *const DmHostSession,
-    out: *mut DmNegotiatedStream,
-) -> bool {
-    let (Some(s), Some(o)) = (unsafe { ptr.as_ref() }, unsafe { out.as_mut() }) else {
-        return false;
-    };
-    match s.inner.negotiated_stream() {
-        Some(n) => {
-            *o = n.into();
-            true
-        }
-        None => false,
     }
+
+    dm_host_session_session_nonce(ptr: DmHostSession) -> u32 = 0 => |s| { s.inner.session_nonce() }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_active_video_stream(
-    ptr: *const DmHostSession,
-    out: *mut DmNegotiatedStream,
-) -> bool {
-    let (Some(s), Some(o)) = (unsafe { ptr.as_ref() }, unsafe { out.as_mut() }) else {
-        return false;
-    };
-    match s.inner.active_video_stream() {
-        Some(n) => {
-            *o = n.into();
-            true
-        }
-        None => false,
-    }
+dm_opt_out_fn! {
+    dm_host_session_negotiated_stream(
+        ptr: *const DmHostSession,
+        out: *mut DmNegotiatedStream,
+    ) [as_ref] => |s| s.inner.negotiated_stream(), |n| n.into();
+    dm_host_session_active_video_stream(
+        ptr: *const DmHostSession,
+        out: *mut DmNegotiatedStream,
+    ) [as_ref] => |s| s.inner.active_video_stream(), |n| n.into();
 }
 
 #[no_mangle]
@@ -1094,162 +1289,88 @@ pub unsafe extern "C" fn dm_host_session_peer_capabilities(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_peer_platform(ptr: *const DmHostSession) -> u8 {
-    unsafe { ptr.as_ref() }.map_or(0, |s| s.inner.peer_platform() as u8)
+dm_handle_const! {
+    dm_host_session_peer_platform(ptr: DmHostSession) -> u8 = 0 => |s| { s.inner.peer_platform() as u8 }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_pending_idr_request(
-    ptr: *const DmHostSession,
-    out: *mut DmSchedulerIdrRequest,
-) -> bool {
-    let (Some(s), Some(o)) = (unsafe { ptr.as_ref() }, unsafe { out.as_mut() }) else {
-        return false;
-    };
-    match s.inner.pending_idr_request() {
-        Some(r) => {
-            *o = r.into();
-            true
-        }
-        None => false,
+dm_opt_out_fn! {
+    dm_host_session_pending_idr_request(
+        ptr: *const DmHostSession,
+        out: *mut DmSchedulerIdrRequest,
+    ) [as_ref] => |s| s.inner.pending_idr_request(), |r| r.into();
+}
+
+dm_handle_mut! {
+    dm_host_session_acknowledge_external_recovery_idr(
+        ptr: DmHostSession,
+        recovery_id: u32,
+    ) -> bool = false => |s| { s.inner.acknowledge_external_recovery_idr(recovery_id) }
+}
+
+dm_opt_out_fn! {
+    dm_host_session_last_recovery_completion(
+        ptr: *const DmHostSession,
+        out: *mut DmSchedulerRecoveryCompletion,
+    ) [as_ref] => |s| s.inner.last_recovery_completion(), |c| c.into();
+}
+
+dm_handle_const! {
+    dm_host_session_pending_recovery_count(ptr: DmHostSession) -> usize = 0 => |s| {
+        s.inner.pending_recovery_count()
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_acknowledge_external_recovery_idr(
-    ptr: *mut DmHostSession,
-    recovery_id: u32,
-) -> bool {
-    unsafe { ptr.as_mut() }.is_some_and(|s| s.inner.acknowledge_external_recovery_idr(recovery_id))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_last_recovery_completion(
-    ptr: *const DmHostSession,
-    out: *mut DmSchedulerRecoveryCompletion,
-) -> bool {
-    let (Some(s), Some(o)) = (unsafe { ptr.as_ref() }, unsafe { out.as_mut() }) else {
-        return false;
-    };
-    match s.inner.last_recovery_completion() {
-        Some(c) => {
-            *o = c.into();
-            true
-        }
-        None => false,
+dm_handle_const! {
+    dm_host_session_has_pending_output(ptr: DmHostSession) -> bool = false => |s| {
+        s.inner.has_pending_output()
     }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_recovery_stats(
-    ptr: *const DmHostSession,
-) -> DmSchedulerRecoveryStats {
-    unsafe { ptr.as_ref() }.map_or_else(DmSchedulerRecoveryStats::default, |s| {
-        s.inner.recovery_stats().into()
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_output_stats(
-    ptr: *const DmHostSession,
-) -> DmSchedulerOutputStats {
-    unsafe { ptr.as_ref() }.map_or_else(DmSchedulerOutputStats::default, |s| {
-        s.inner.output_stats().into()
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_pending_recovery_count(
-    ptr: *const DmHostSession,
-) -> usize {
-    unsafe { ptr.as_ref() }.map_or(0, |s| s.inner.pending_recovery_count())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_recovery_records(
-    ptr: *const DmHostSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmSchedulerRecoveryRecord)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_ref() }, cb) else {
-        return;
-    };
-    for rec in s.inner.recovery_records() {
-        let view = DmSchedulerRecoveryRecord::from(rec);
-        unsafe { cb(ctx, &view) };
+    dm_host_session_pending_video_bytes(ptr: DmHostSession) -> usize = 0 => |s| {
+        s.inner.pending_video_bytes()
     }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_has_pending_output(ptr: *const DmHostSession) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.has_pending_output())
-}
+    dm_host_session_capture_encoding_intent(ptr: DmHostSession) -> bool = false => |s| {
+        s.inner.capture_encoding_intent()
+    }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_pending_video_bytes(ptr: *const DmHostSession) -> usize {
-    unsafe { ptr.as_ref() }.map_or(0, |s| s.inner.pending_video_bytes())
-}
+    dm_host_session_input_injection_intent(ptr: DmHostSession) -> bool = false => |s| {
+        s.inner.input_injection_intent()
+    }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_capture_encoding_intent(
-    ptr: *const DmHostSession,
-) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.capture_encoding_intent())
-}
+    dm_host_session_pause_acknowledged(ptr: DmHostSession) -> bool = false => |s| {
+        s.inner.pause_acknowledged()
+    }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_input_injection_intent(ptr: *const DmHostSession) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.input_injection_intent())
-}
+    dm_host_session_extended_display_present(ptr: DmHostSession) -> bool = false => |s| {
+        s.inner.extended_display_present()
+    }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_pause_acknowledged(ptr: *const DmHostSession) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.pause_acknowledged())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_extended_display_present(
-    ptr: *const DmHostSession,
-) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.extended_display_present())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_work_mode(ptr: *const DmHostSession) -> u8 {
-    unsafe { ptr.as_ref() }.map_or(WorkMode::ExtendedDisplay as u8, |s| {
+    dm_host_session_work_mode(ptr: DmHostSession) -> u8 = WorkMode::ExtendedDisplay as u8 => |s| {
         s.inner.work_mode() as u8
-    })
+    }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_set_mirror_available(
-    ptr: *mut DmHostSession,
-    available: bool,
-) {
-    if let Some(s) = unsafe { ptr.as_mut() } {
+dm_handle_mut! {
+    dm_host_session_set_mirror_available(ptr: DmHostSession, available: bool) -> () = () => |s| {
         s.inner.set_mirror_available(available);
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_mirror_available(ptr: *const DmHostSession) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.mirror_available())
+dm_handle_const! {
+    dm_host_session_mirror_available(ptr: DmHostSession) -> bool = false => |s| { s.inner.mirror_available() }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_set_input_share_available(
-    ptr: *mut DmHostSession,
-    available: bool,
-) {
-    if let Some(s) = unsafe { ptr.as_mut() } {
-        s.inner.set_input_share_available(available);
+dm_handle_mut! {
+    dm_host_session_set_input_share_available(
+        ptr: DmHostSession,
+        available: bool,
+    ) -> () = () => |s| { s.inner.set_input_share_available(available); }
+}
+
+dm_handle_const! {
+    dm_host_session_input_share_available(ptr: DmHostSession) -> bool = false => |s| {
+        s.inner.input_share_available()
     }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_input_share_available(ptr: *const DmHostSession) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.input_share_available())
 }
 
 #[no_mangle]
@@ -1260,38 +1381,27 @@ pub unsafe extern "C" fn dm_host_session_set_work_mode(ptr: *mut DmHostSession, 
     cmd_status_to_u8(s.inner.set_work_mode(m))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_stream_quality(
-    ptr: *const DmHostSession,
-) -> DmStreamQualityMessage {
-    unsafe { ptr.as_ref() }.map_or_else(DmStreamQualityMessage::default, |s| {
-        s.inner.stream_quality().into()
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_stream_quality_revision(ptr: *const DmHostSession) -> u64 {
-    unsafe { ptr.as_ref() }.map_or(0, |s| s.inner.stream_quality_revision())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_set_host_capabilities(
-    ptr: *mut DmHostSession,
-    caps: DmHostCapabilities,
-) {
-    if let Some(s) = unsafe { ptr.as_mut() } {
-        s.inner.set_host_capabilities(HostCapabilities::from(caps));
+dm_handle_const! {
+    dm_host_session_stream_quality_revision(ptr: DmHostSession) -> u64 = 0 => |s| {
+        s.inner.stream_quality_revision()
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_video_state(ptr: *const DmHostSession) -> u8 {
-    unsafe { ptr.as_ref() }.map_or(0, |s| host_video_state_to_u8(s.inner.video_state()))
+dm_handle_mut! {
+    dm_host_session_set_host_capabilities(
+        ptr: DmHostSession,
+        caps: DmHostCapabilities,
+    ) -> () = () => |s| { s.inner.set_host_capabilities(HostCapabilities::from(caps)); }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_input_state(ptr: *const DmHostSession) -> u8 {
-    unsafe { ptr.as_ref() }.map_or(0, |s| host_input_state_to_u8(s.inner.input_state()))
+dm_handle_const! {
+    dm_host_session_video_state(ptr: DmHostSession) -> u8 = 0 => |s| {
+        host_video_state_to_u8(s.inner.video_state())
+    }
+
+    dm_host_session_input_state(ptr: DmHostSession) -> u8 = 0 => |s| {
+        host_input_state_to_u8(s.inner.input_state())
+    }
 }
 
 #[no_mangle]
@@ -1305,121 +1415,31 @@ pub unsafe extern "C" fn dm_host_session_handle_host_event(
     cmd_status_to_u8(s.inner.handle_host_event(e))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_request_disconnect(ptr: *mut DmHostSession) {
-    if let Some(s) = unsafe { ptr.as_mut() } {
-        s.inner.request_disconnect();
+dm_handle_mut! {
+    dm_host_session_request_disconnect(ptr: DmHostSession) -> () = () => |s| { s.inner.request_disconnect(); }
+
+    dm_host_session_request_stop(ptr: DmHostSession) -> () = () => |s| { s.inner.request_stop(); }
+
+    dm_host_session_complete_stop(ptr: DmHostSession) -> () = () => |s| { s.inner.complete_stop(); }
+
+    dm_host_session_stop(ptr: DmHostSession) -> () = () => |s| { s.inner.stop(); }
+}
+
+dm_handle_mut! {
+    dm_host_session_cancel_pending_reconfiguration(ptr: DmHostSession) -> bool = false => |s| {
+        s.inner.cancel_pending_reconfiguration()
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_request_stop(ptr: *mut DmHostSession) {
-    if let Some(s) = unsafe { ptr.as_mut() } {
-        s.inner.request_stop();
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_complete_stop(ptr: *mut DmHostSession) {
-    if let Some(s) = unsafe { ptr.as_mut() } {
-        s.inner.complete_stop();
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_stop(ptr: *mut DmHostSession) {
-    if let Some(s) = unsafe { ptr.as_mut() } {
-        s.inner.stop();
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_pause(ptr: *mut DmHostSession) -> u8 {
-    let Some(s) = (unsafe { ptr.as_mut() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidState);
-    };
-    cmd_status_to_u8(s.inner.pause())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_resume(
-    ptr: *mut DmHostSession,
-    profile: *const DmStreamProfile,
-    config_id: u32,
-    video_stream_id: u32,
-) -> u8 {
-    let (Some(s), Some(p)) = (unsafe { ptr.as_mut() }, unsafe { profile.as_ref() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    let Ok(proto) = p.to_proto() else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    cmd_status_to_u8(s.inner.resume(proto, config_id, video_stream_id))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_reconfigure(
-    ptr: *mut DmHostSession,
-    profile: *const DmStreamProfile,
-    config_id: u32,
-    video_stream_id: u32,
-) -> u8 {
-    let (Some(s), Some(p)) = (unsafe { ptr.as_mut() }, unsafe { profile.as_ref() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    let Ok(proto) = p.to_proto() else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    cmd_status_to_u8(s.inner.reconfigure(proto, config_id, video_stream_id))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_cancel_pending_reconfiguration(
-    ptr: *mut DmHostSession,
-) -> bool {
-    unsafe { ptr.as_mut() }.is_some_and(|s| s.inner.cancel_pending_reconfiguration())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_request_clock_sync(ptr: *mut DmHostSession) -> u8 {
-    let Some(s) = (unsafe { ptr.as_mut() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidState);
-    };
-    cmd_status_to_u8(s.inner.request_clock_sync())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_reconfiguration(
-    ptr: *const DmHostSession,
-    out: *mut DmReconfigurationStatus,
-) -> bool {
-    let (Some(s), Some(o)) = (unsafe { ptr.as_ref() }, unsafe { out.as_mut() }) else {
-        return false;
-    };
-    match s.inner.reconfiguration() {
-        Some(r) => {
-            *o = r.into();
-            true
-        }
-        None => false,
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_clock_estimate(
-    ptr: *const DmHostSession,
-    out: *mut DmClockEstimate,
-) -> bool {
-    let (Some(s), Some(o)) = (unsafe { ptr.as_ref() }, unsafe { out.as_mut() }) else {
-        return false;
-    };
-    match s.inner.clock_estimate() {
-        Some(c) => {
-            *o = (*c).into();
-            true
-        }
-        None => false,
-    }
+dm_opt_out_fn! {
+    dm_host_session_reconfiguration(
+        ptr: *const DmHostSession,
+        out: *mut DmReconfigurationStatus,
+    ) [as_ref] => |s| s.inner.reconfiguration(), |r| r.into();
+    dm_host_session_clock_estimate(
+        ptr: *const DmHostSession,
+        out: *mut DmClockEstimate,
+    ) [as_ref] => |s| s.inner.clock_estimate(), |c| (*c).into();
 }
 
 #[no_mangle]
@@ -1460,60 +1480,6 @@ pub unsafe extern "C" fn dm_host_session_send_audio_frame(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn dm_host_session_take_uplink_audio_frames(
-    ptr: *mut DmHostSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmReceivedAudioFrame)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_mut() }, cb) else {
-        return;
-    };
-    for item in s.inner.take_uplink_audio_frames() {
-        let view = DmReceivedAudioFrame {
-            header: item.header,
-            frame: DmAudioFrame {
-                codec: item.frame.codec as u8,
-                channels: item.frame.channels,
-                flags: item.frame.flags,
-                sample_rate_hz: item.frame.sample_rate_hz,
-                data: DmSlice::from_bytes(&item.frame.data),
-            },
-        };
-        unsafe { cb(ctx, &view) };
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_take_input_events(
-    ptr: *mut DmHostSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmInputEvent)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_mut() }, cb) else {
-        return;
-    };
-    for ev in s.inner.take_input_events() {
-        let view = DmInputEvent::from(ev);
-        unsafe { cb(ctx, &view) };
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_take_pen_input_events(
-    ptr: *mut DmHostSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmPenInputEvent)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_mut() }, cb) else {
-        return;
-    };
-    for ev in s.inner.take_pen_input_events() {
-        let view = DmPenInputEvent::from(ev);
-        unsafe { cb(ctx, &view) };
-    }
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn dm_host_session_take_text_input_messages(
     ptr: *mut DmHostSession,
     ctx: *mut c_void,
@@ -1527,59 +1493,17 @@ pub unsafe extern "C" fn dm_host_session_take_text_input_messages(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_take_ordered_input_and_text(
-    ptr: *mut DmHostSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmOrderedHostInputItem)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_mut() }, cb) else {
-        return;
-    };
-    for item in s.inner.take_ordered_input_and_text() {
-        let view = DmOrderedHostInputItem {
-            seq: item.seq,
-            is_text: item.is_text,
-            input: DmInputEvent::from(item.input),
-            text: DmSlice::from_str(&item.text.text),
-        };
-        unsafe { cb(ctx, &view) };
+dm_handle_const! {
+    dm_host_session_text_input_messages_dropped(ptr: DmHostSession) -> u64 = 0 => |s| {
+        s.inner.text_input_messages_dropped()
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_text_input_messages_dropped(
-    ptr: *const DmHostSession,
-) -> u64 {
-    unsafe { ptr.as_ref() }.map_or(0, |s| s.inner.text_input_messages_dropped())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_send_tablet_target_info(
-    ptr: *mut DmHostSession,
-    info: *const DmTabletTargetInfoMessage,
-) -> u8 {
-    let (Some(s), Some(i)) = (unsafe { ptr.as_mut() }, unsafe { info.as_ref() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    cmd_status_to_u8(s.inner.send_tablet_target_info(&(*i).into()))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_tablet_target_info(
-    ptr: *const DmHostSession,
-    out: *mut DmTabletTargetInfoMessage,
-) -> bool {
-    let (Some(s), Some(o)) = (unsafe { ptr.as_ref() }, unsafe { out.as_mut() }) else {
-        return false;
-    };
-    match s.inner.tablet_target_info() {
-        Some(i) => {
-            *o = (*i).into();
-            true
-        }
-        None => false,
-    }
+dm_opt_out_fn! {
+    dm_host_session_tablet_target_info(
+        ptr: *const DmHostSession,
+        out: *mut DmTabletTargetInfoMessage,
+    ) [as_ref] => |s| s.inner.tablet_target_info(), |i| (*i).into();
 }
 
 #[no_mangle]
@@ -1597,36 +1521,14 @@ pub unsafe extern "C" fn dm_host_session_send_touch_bar_message(
     cmd_status_to_u8(s.inner.send_touch_bar_message(op, bytes))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_take_touch_bar_messages(
-    ptr: *mut DmHostSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmReceivedTouchBarMessage)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_mut() }, cb) else {
-        return;
-    };
-    for m in s.inner.take_touch_bar_messages() {
-        let view = DmReceivedTouchBarMessage {
-            opcode: m.opcode as u8,
-            body: DmSlice::from_bytes(&m.body),
-        };
-        unsafe { cb(ctx, &view) };
+dm_handle_const! {
+    dm_host_session_peer_supports_clipboard_sync(ptr: DmHostSession) -> bool = false => |s| {
+        s.inner.peer_supports_clipboard_sync()
     }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_peer_supports_clipboard_sync(
-    ptr: *const DmHostSession,
-) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.peer_supports_clipboard_sync())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_clipboard_sync_negotiated(
-    ptr: *const DmHostSession,
-) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.clipboard_sync_negotiated())
+    dm_host_session_clipboard_sync_negotiated(ptr: DmHostSession) -> bool = false => |s| {
+        s.inner.clipboard_sync_negotiated()
+    }
 }
 
 #[no_mangle]
@@ -1647,282 +1549,47 @@ pub unsafe extern "C" fn dm_host_session_send_clipboard_text(
     clipboard_send_status_to_u8(s.inner.send_clipboard_text(text))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_take_clipboard_texts(
-    ptr: *mut DmHostSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmReceivedClipboardText)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_mut() }, cb) else {
-        return;
-    };
-    for t in s.inner.take_clipboard_texts() {
-        let view = DmReceivedClipboardText {
-            transfer_id: t.transfer_id,
-            content_hash32: t.content_hash32,
-            text: DmSlice::from_str(&t.text),
-        };
-        unsafe { cb(ctx, &view) };
+dm_handle_const! {
+    dm_host_session_color_profile_revision(ptr: DmHostSession) -> u64 = 0 => |s| {
+        s.inner.color_profile_revision()
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_send_color_profile(
-    ptr: *mut DmHostSession,
-    msg: *const DmColorProfileMessage,
-) -> u8 {
-    let (Some(s), Some(m)) = (unsafe { ptr.as_mut() }, unsafe { msg.as_ref() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    let Ok(proto) = m.to_proto() else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    cmd_status_to_u8(s.inner.send_color_profile(&proto))
+dm_opt_out_fn! {
+    dm_host_session_lan_video_config(
+        ptr: *const DmHostSession,
+        out: *mut DmLanVideoConfigMessage,
+    ) [as_ref] => |s| s.inner.lan_video_config(), |c| (*c).into();
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_take_color_profile_messages(
-    ptr: *mut DmHostSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmColorProfileMessage)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_mut() }, cb) else {
-        return;
-    };
-    for m in s.inner.take_color_profile_messages() {
-        let view = DmColorProfileMessage::from(m);
-        unsafe { cb(ctx, &view) };
+dm_handle_const! {
+    dm_host_session_lan_video_config_revision(ptr: DmHostSession) -> u64 = 0 => |s| {
+        s.inner.lan_video_config_revision()
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_color_profile(
-    ptr: *const DmHostSession,
-) -> DmColorProfileMessage {
-    unsafe { ptr.as_ref() }.map_or_else(DmColorProfileMessage::default, |s| {
-        s.inner.color_profile().into()
-    })
+dm_opt_out_fn! {
+    dm_host_session_last_lan_transport_feedback(
+        ptr: *const DmHostSession,
+        out: *mut DmLanTransportFeedbackMessage,
+    ) [as_ref] => |s| s.inner.last_lan_transport_feedback(), |f| (*f).into();
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_color_profile_revision(ptr: *const DmHostSession) -> u64 {
-    unsafe { ptr.as_ref() }.map_or(0, |s| s.inner.color_profile_revision())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_send_mic_control(
-    ptr: *mut DmHostSession,
-    msg: *const DmMicControlMessage,
-) -> u8 {
-    let (Some(s), Some(m)) = (unsafe { ptr.as_mut() }, unsafe { msg.as_ref() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    let Ok(proto) = m.to_proto() else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    cmd_status_to_u8(s.inner.send_mic_control(&proto))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_take_mic_control_messages(
-    ptr: *mut DmHostSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmMicControlMessage)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_mut() }, cb) else {
-        return;
-    };
-    for m in s.inner.take_mic_control_messages() {
-        let view = DmMicControlMessage::from(m);
-        unsafe { cb(ctx, &view) };
+dm_handle_const! {
+    dm_host_session_peer_supports_readiness_feedback(ptr: DmHostSession) -> bool = false => |s| {
+        s.inner.peer_supports_readiness_feedback()
     }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_send_lan_video_config(
-    ptr: *mut DmHostSession,
-    msg: *const DmLanVideoConfigMessage,
-) -> u8 {
-    let (Some(s), Some(m)) = (unsafe { ptr.as_mut() }, unsafe { msg.as_ref() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    let Ok(proto) = m.to_proto() else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    cmd_status_to_u8(s.inner.send_lan_video_config(&proto))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_take_lan_video_config_messages(
-    ptr: *mut DmHostSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmLanVideoConfigMessage)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_mut() }, cb) else {
-        return;
-    };
-    for m in s.inner.take_lan_video_config_messages() {
-        let view = DmLanVideoConfigMessage::from(m);
-        unsafe { cb(ctx, &view) };
+    dm_host_session_readiness_feedback_negotiated(ptr: DmHostSession) -> bool = false => |s| {
+        s.inner.readiness_feedback_negotiated()
     }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_lan_video_config(
-    ptr: *const DmHostSession,
-    out: *mut DmLanVideoConfigMessage,
-) -> bool {
-    let (Some(s), Some(o)) = (unsafe { ptr.as_ref() }, unsafe { out.as_mut() }) else {
-        return false;
-    };
-    match s.inner.lan_video_config() {
-        Some(c) => {
-            *o = (*c).into();
-            true
-        }
-        None => false,
+    dm_host_session_peer_supports_input_share(ptr: DmHostSession) -> bool = false => |s| {
+        s.inner.peer_supports_input_share()
     }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_lan_video_config_revision(
-    ptr: *const DmHostSession,
-) -> u64 {
-    unsafe { ptr.as_ref() }.map_or(0, |s| s.inner.lan_video_config_revision())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_send_lan_transport_feedback(
-    ptr: *mut DmHostSession,
-    msg: *const DmLanTransportFeedbackMessage,
-) -> u8 {
-    let (Some(s), Some(m)) = (unsafe { ptr.as_mut() }, unsafe { msg.as_ref() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    cmd_status_to_u8(s.inner.send_lan_transport_feedback(&(*m).into()))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_take_lan_transport_feedback_messages(
-    ptr: *mut DmHostSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmLanTransportFeedbackMessage)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_mut() }, cb) else {
-        return;
-    };
-    for m in s.inner.take_lan_transport_feedback_messages() {
-        let view = DmLanTransportFeedbackMessage::from(m);
-        unsafe { cb(ctx, &view) };
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_last_lan_transport_feedback(
-    ptr: *const DmHostSession,
-    out: *mut DmLanTransportFeedbackMessage,
-) -> bool {
-    let (Some(s), Some(o)) = (unsafe { ptr.as_ref() }, unsafe { out.as_mut() }) else {
-        return false;
-    };
-    match s.inner.last_lan_transport_feedback() {
-        Some(f) => {
-            *o = (*f).into();
-            true
-        }
-        None => false,
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_peer_supports_readiness_feedback(
-    ptr: *const DmHostSession,
-) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.peer_supports_readiness_feedback())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_readiness_feedback_negotiated(
-    ptr: *const DmHostSession,
-) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.readiness_feedback_negotiated())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_peer_supports_input_share(
-    ptr: *const DmHostSession,
-) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.peer_supports_input_share())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_input_share_negotiated(ptr: *const DmHostSession) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.input_share_negotiated())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_send_session_readiness(
-    ptr: *mut DmHostSession,
-    msg: *const DmSessionReadinessMessage,
-) -> u8 {
-    let (Some(s), Some(m)) = (unsafe { ptr.as_mut() }, unsafe { msg.as_ref() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    let Ok(proto) = m.to_proto() else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    cmd_status_to_u8(s.inner.send_session_readiness(&proto))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_take_session_readiness_messages(
-    ptr: *mut DmHostSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmSessionReadinessMessage)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_mut() }, cb) else {
-        return;
-    };
-    for m in s.inner.take_session_readiness_messages() {
-        let view = DmSessionReadinessMessage::from(m);
-        unsafe { cb(ctx, &view) };
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_send_input_share_control(
-    ptr: *mut DmHostSession,
-    msg: *const DmInputShareControlMessage,
-) -> u8 {
-    let (Some(s), Some(m)) = (unsafe { ptr.as_mut() }, unsafe { msg.as_ref() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    let Ok(proto) = (unsafe { m.to_proto() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    cmd_status_to_u8(s.inner.send_input_share_control(&proto))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_host_session_take_input_share_control_messages(
-    ptr: *mut DmHostSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmInputShareControlMessage)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_mut() }, cb) else {
-        return;
-    };
-    for m in s.inner.take_input_share_control_messages() {
-        let view = DmInputShareControlMessage {
-            version: m.version,
-            action: m.action as u8,
-            flags: m.flags,
-            auth_generation: m.auth_generation,
-            lease_ttl_ms: m.lease_ttl_ms,
-            reason_code: m.reason_code,
-            host_identity_hash: DmSlice::from_str(&m.host_identity_hash),
-        };
-        unsafe { cb(ctx, &view) };
+    dm_host_session_input_share_negotiated(ptr: DmHostSession) -> bool = false => |s| {
+        s.inner.input_share_negotiated()
     }
 }
 
@@ -1973,193 +1640,75 @@ pub unsafe extern "C" fn dm_device_session_new(
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_free(ptr: *mut DmDeviceSession) {
-    if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
-    }
+dm_free_fn! {
+    dm_device_session_free(DmDeviceSession),
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_start(ptr: *mut DmDeviceSession) {
-    if let Some(s) = unsafe { ptr.as_mut() } {
-        s.inner.start();
-    }
+dm_handle_mut! {
+    dm_device_session_start(ptr: DmDeviceSession) -> () = () => |s| { s.inner.start(); }
+
+    dm_device_session_pump(ptr: DmDeviceSession) -> () = () => |s| { s.inner.pump(); }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_pump(ptr: *mut DmDeviceSession) {
-    if let Some(s) = unsafe { ptr.as_mut() } {
-        s.inner.pump();
-    }
+dm_handle_const! {
+    dm_device_session_state(ptr: DmDeviceSession) -> u8 = 0 => |s| { session_state_to_u8(s.inner.state()) }
+
+    dm_device_session_is_terminal(ptr: DmDeviceSession) -> bool = false => |s| { s.inner.is_terminal() }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_state(ptr: *const DmDeviceSession) -> u8 {
-    unsafe { ptr.as_ref() }.map_or(0, |s| session_state_to_u8(s.inner.state()))
+dm_opt_out_fn! {
+    dm_device_session_failure(
+        ptr: *const DmDeviceSession,
+        out_failure: *mut u8,
+    ) [as_ref] => |s| s.inner.failure(), |f| f as u8;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_is_terminal(ptr: *const DmDeviceSession) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.is_terminal())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_failure(
-    ptr: *const DmDeviceSession,
-    out_failure: *mut u8,
-) -> bool {
-    let (Some(s), Some(out)) = (unsafe { ptr.as_ref() }, unsafe { out_failure.as_mut() }) else {
-        return false;
-    };
-    match s.inner.failure() {
-        Some(f) => {
-            *out = f as u8;
-            true
-        }
-        None => false,
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_failure_detail(ptr: *const DmDeviceSession) -> DmSlice {
-    unsafe { ptr.as_ref() }.map_or(DmSlice::EMPTY, |s| {
+dm_handle_const! {
+    dm_device_session_failure_detail(ptr: DmDeviceSession) -> DmSlice = DmSlice::EMPTY => |s| {
         DmSlice::from_str(s.inner.failure_detail())
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_session_nonce(ptr: *const DmDeviceSession) -> u32 {
-    unsafe { ptr.as_ref() }.map_or(0, |s| s.inner.session_nonce())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_video_stream_id(ptr: *const DmDeviceSession) -> u32 {
-    unsafe { ptr.as_ref() }.map_or(0, |s| s.inner.video_stream_id())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_negotiated_stream(
-    ptr: *const DmDeviceSession,
-    out: *mut DmNegotiatedStream,
-) -> bool {
-    let (Some(s), Some(o)) = (unsafe { ptr.as_ref() }, unsafe { out.as_mut() }) else {
-        return false;
-    };
-    match s.inner.negotiated_stream() {
-        Some(n) => {
-            *o = n.into();
-            true
-        }
-        None => false,
     }
+
+    dm_device_session_session_nonce(ptr: DmDeviceSession) -> u32 = 0 => |s| { s.inner.session_nonce() }
+
+    dm_device_session_video_stream_id(ptr: DmDeviceSession) -> u32 = 0 => |s| { s.inner.video_stream_id() }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_reconfiguration(
-    ptr: *const DmDeviceSession,
-    out: *mut DmReconfigurationStatus,
-) -> bool {
-    let (Some(s), Some(o)) = (unsafe { ptr.as_ref() }, unsafe { out.as_mut() }) else {
-        return false;
-    };
-    match s.inner.reconfiguration() {
-        Some(r) => {
-            *o = r.into();
-            true
-        }
-        None => false,
-    }
+dm_opt_out_fn! {
+    dm_device_session_negotiated_stream(
+        ptr: *const DmDeviceSession,
+        out: *mut DmNegotiatedStream,
+    ) [as_ref] => |s| s.inner.negotiated_stream(), |n| n.into();
+    dm_device_session_reconfiguration(
+        ptr: *const DmDeviceSession,
+        out: *mut DmReconfigurationStatus,
+    ) [as_ref] => |s| s.inner.reconfiguration(), |r| r.into();
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_attach_surface(ptr: *mut DmDeviceSession) -> u64 {
-    unsafe { ptr.as_mut() }.map_or(0, |s| s.inner.attach_surface())
-}
+dm_handle_mut! {
+    dm_device_session_attach_surface(ptr: DmDeviceSession) -> u64 = 0 => |s| { s.inner.attach_surface() }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_invalidate_surface(ptr: *mut DmDeviceSession) {
-    if let Some(s) = unsafe { ptr.as_mut() } {
+    dm_device_session_invalidate_surface(ptr: DmDeviceSession) -> () = () => |s| {
         s.inner.invalidate_surface();
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_surface_available(ptr: *const DmDeviceSession) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.surface_available())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_request_reconnect(ptr: *mut DmDeviceSession) {
-    if let Some(s) = unsafe { ptr.as_mut() } {
-        s.inner.request_reconnect();
+dm_handle_const! {
+    dm_device_session_surface_available(ptr: DmDeviceSession) -> bool = false => |s| {
+        s.inner.surface_available()
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_request_stop(ptr: *mut DmDeviceSession) {
-    if let Some(s) = unsafe { ptr.as_mut() } {
-        s.inner.request_stop();
-    }
-}
+dm_handle_mut! {
+    dm_device_session_request_reconnect(ptr: DmDeviceSession) -> () =
+        () => |s| {
+            s.inner.request_reconnect();
+        }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_complete_stop(ptr: *mut DmDeviceSession) {
-    if let Some(s) = unsafe { ptr.as_mut() } {
-        s.inner.complete_stop();
-    }
-}
+    dm_device_session_request_stop(ptr: DmDeviceSession) -> () = () => |s| { s.inner.request_stop(); }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_stop(ptr: *mut DmDeviceSession) {
-    if let Some(s) = unsafe { ptr.as_mut() } {
-        s.inner.stop();
-    }
-}
+    dm_device_session_complete_stop(ptr: DmDeviceSession) -> () = () => |s| { s.inner.complete_stop(); }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_take_video_frames(
-    ptr: *mut DmDeviceSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmReceivedVideoFrame)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_mut() }, cb) else {
-        return;
-    };
-    for f in s.inner.take_video_frames() {
-        let view = DmReceivedVideoFrame {
-            header: f.header,
-            payload: DmSlice::from_bytes(&f.payload),
-            surface_generation: f.surface_generation,
-            has_recovery_id: f.recovery_id.is_some(),
-            recovery_id: f.recovery_id.unwrap_or(0),
-        };
-        unsafe { cb(ctx, &view) };
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_take_audio_frames(
-    ptr: *mut DmDeviceSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmReceivedAudioFrame)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_mut() }, cb) else {
-        return;
-    };
-    for item in s.inner.take_audio_frames() {
-        let view = DmReceivedAudioFrame {
-            header: item.header,
-            frame: DmAudioFrame {
-                codec: item.frame.codec as u8,
-                channels: item.frame.channels,
-                flags: item.frame.flags,
-                sample_rate_hz: item.frame.sample_rate_hz,
-                data: DmSlice::from_bytes(&item.frame.data),
-            },
-        };
-        unsafe { cb(ctx, &view) };
-    }
+    dm_device_session_stop(ptr: DmDeviceSession) -> () = () => |s| { s.inner.stop(); }
 }
 
 #[no_mangle]
@@ -2181,46 +1730,16 @@ pub unsafe extern "C" fn dm_device_session_send_uplink_audio_frame(
     audio_send_status_to_u8(s.inner.send_uplink_audio_frame(&proto, timestamp_us))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_pending_uplink_audio_packets(
-    ptr: *const DmDeviceSession,
-) -> usize {
-    unsafe { ptr.as_ref() }.map_or(0, |s| s.inner.pending_uplink_audio_packets())
+dm_handle_const! {
+    dm_device_session_pending_uplink_audio_packets(ptr: DmDeviceSession) -> usize = 0 => |s| {
+        s.inner.pending_uplink_audio_packets()
+    }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_send_input(
-    ptr: *mut DmDeviceSession,
-    event: *const DmInputEvent,
-) -> u8 {
-    let (Some(s), Some(e)) = (unsafe { ptr.as_mut() }, unsafe { event.as_ref() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    let Ok(proto) = e.to_proto() else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    cmd_status_to_u8(s.inner.send_input(&proto))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_send_pen_input(
-    ptr: *mut DmDeviceSession,
-    event: *const DmPenInputEvent,
-) -> u8 {
-    let (Some(s), Some(e)) = (unsafe { ptr.as_mut() }, unsafe { event.as_ref() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    let Ok(proto) = e.to_proto() else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    cmd_status_to_u8(s.inner.send_pen_input(&proto))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_peer_supports_text_input(
-    ptr: *const DmDeviceSession,
-) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.peer_supports_text_input())
+dm_handle_const! {
+    dm_device_session_peer_supports_text_input(ptr: DmDeviceSession) -> bool = false => |s| {
+        s.inner.peer_supports_text_input()
+    }
 }
 
 #[no_mangle]
@@ -2257,72 +1776,31 @@ pub unsafe extern "C" fn dm_device_session_request_work_mode(
     cmd_status_to_u8(s.inner.request_work_mode(m))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_last_work_mode_rejected(
-    ptr: *const DmDeviceSession,
-) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.last_work_mode_rejected())
-}
+dm_handle_const! {
+    dm_device_session_last_work_mode_rejected(ptr: DmDeviceSession) -> bool = false => |s| {
+        s.inner.last_work_mode_rejected()
+    }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_work_mode_rejection_count(
-    ptr: *const DmDeviceSession,
-) -> u64 {
-    unsafe { ptr.as_ref() }.map_or(0, |s| s.inner.work_mode_rejection_count())
-}
+    dm_device_session_work_mode_rejection_count(ptr: DmDeviceSession) -> u64 = 0 => |s| {
+        s.inner.work_mode_rejection_count()
+    }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_work_mode_ack_revision(
-    ptr: *const DmDeviceSession,
-) -> u64 {
-    unsafe { ptr.as_ref() }.map_or(0, |s| s.inner.work_mode_ack_revision())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_request_stream_quality(
-    ptr: *mut DmDeviceSession,
-    msg: *const DmStreamQualityMessage,
-) -> u8 {
-    let (Some(s), Some(m)) = (unsafe { ptr.as_mut() }, unsafe { msg.as_ref() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    let Ok(proto) = m.to_proto() else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    cmd_status_to_u8(s.inner.request_stream_quality(&proto))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_stream_quality(
-    ptr: *const DmDeviceSession,
-) -> DmStreamQualityMessage {
-    unsafe { ptr.as_ref() }.map_or_else(DmStreamQualityMessage::default, |s| {
-        s.inner.stream_quality().into()
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_tablet_target_info(
-    ptr: *const DmDeviceSession,
-    out: *mut DmTabletTargetInfoMessage,
-) -> bool {
-    let (Some(s), Some(o)) = (unsafe { ptr.as_ref() }, unsafe { out.as_mut() }) else {
-        return false;
-    };
-    match s.inner.tablet_target_info() {
-        Some(i) => {
-            *o = (*i).into();
-            true
-        }
-        None => false,
+    dm_device_session_work_mode_ack_revision(ptr: DmDeviceSession) -> u64 = 0 => |s| {
+        s.inner.work_mode_ack_revision()
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_tablet_target_info_revision(
-    ptr: *const DmDeviceSession,
-) -> u64 {
-    unsafe { ptr.as_ref() }.map_or(0, |s| s.inner.tablet_target_info_revision())
+dm_opt_out_fn! {
+    dm_device_session_tablet_target_info(
+        ptr: *const DmDeviceSession,
+        out: *mut DmTabletTargetInfoMessage,
+    ) [as_ref] => |s| s.inner.tablet_target_info(), |i| (*i).into();
+}
+
+dm_handle_const! {
+    dm_device_session_tablet_target_info_revision(ptr: DmDeviceSession) -> u64 = 0 => |s| {
+        s.inner.tablet_target_info_revision()
+    }
 }
 
 #[no_mangle]
@@ -2340,36 +1818,14 @@ pub unsafe extern "C" fn dm_device_session_send_touch_bar_message(
     cmd_status_to_u8(s.inner.send_touch_bar_message(op, bytes))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_take_touch_bar_messages(
-    ptr: *mut DmDeviceSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmReceivedTouchBarMessage)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_mut() }, cb) else {
-        return;
-    };
-    for m in s.inner.take_touch_bar_messages() {
-        let view = DmReceivedTouchBarMessage {
-            opcode: m.opcode as u8,
-            body: DmSlice::from_bytes(&m.body),
-        };
-        unsafe { cb(ctx, &view) };
+dm_handle_const! {
+    dm_device_session_peer_supports_clipboard_sync(ptr: DmDeviceSession) -> bool = false => |s| {
+        s.inner.peer_supports_clipboard_sync()
     }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_peer_supports_clipboard_sync(
-    ptr: *const DmDeviceSession,
-) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.peer_supports_clipboard_sync())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_clipboard_sync_negotiated(
-    ptr: *const DmDeviceSession,
-) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.clipboard_sync_negotiated())
+    dm_device_session_clipboard_sync_negotiated(ptr: DmDeviceSession) -> bool = false => |s| {
+        s.inner.clipboard_sync_negotiated()
+    }
 }
 
 #[no_mangle]
@@ -2390,365 +1846,78 @@ pub unsafe extern "C" fn dm_device_session_send_clipboard_text(
     clipboard_send_status_to_u8(s.inner.send_clipboard_text(text))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_take_clipboard_texts(
-    ptr: *mut DmDeviceSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmReceivedClipboardText)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_mut() }, cb) else {
-        return;
-    };
-    for t in s.inner.take_clipboard_texts() {
-        let view = DmReceivedClipboardText {
-            transfer_id: t.transfer_id,
-            content_hash32: t.content_hash32,
-            text: DmSlice::from_str(&t.text),
-        };
-        unsafe { cb(ctx, &view) };
+dm_handle_const! {
+    dm_device_session_color_profile_revision(ptr: DmDeviceSession) -> u64 = 0 => |s| {
+        s.inner.color_profile_revision()
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_send_color_profile(
-    ptr: *mut DmDeviceSession,
-    msg: *const DmColorProfileMessage,
-) -> u8 {
-    let (Some(s), Some(m)) = (unsafe { ptr.as_mut() }, unsafe { msg.as_ref() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    let Ok(proto) = m.to_proto() else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    cmd_status_to_u8(s.inner.send_color_profile(&proto))
+dm_opt_out_fn! {
+    dm_device_session_lan_video_config(
+        ptr: *const DmDeviceSession,
+        out: *mut DmLanVideoConfigMessage,
+    ) [as_ref] => |s| s.inner.lan_video_config(), |c| (*c).into();
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_take_color_profile_messages(
-    ptr: *mut DmDeviceSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmColorProfileMessage)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_mut() }, cb) else {
-        return;
-    };
-    for m in s.inner.take_color_profile_messages() {
-        let view = DmColorProfileMessage::from(m);
-        unsafe { cb(ctx, &view) };
+dm_handle_const! {
+    dm_device_session_lan_video_config_revision(ptr: DmDeviceSession) -> u64 = 0 => |s| {
+        s.inner.lan_video_config_revision()
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_color_profile(
-    ptr: *const DmDeviceSession,
-) -> DmColorProfileMessage {
-    unsafe { ptr.as_ref() }.map_or_else(DmColorProfileMessage::default, |s| {
-        s.inner.color_profile().into()
-    })
+dm_opt_out_fn! {
+    dm_device_session_last_lan_transport_feedback(
+        ptr: *const DmDeviceSession,
+        out: *mut DmLanTransportFeedbackMessage,
+    ) [as_ref] => |s| s.inner.last_lan_transport_feedback(), |f| (*f).into();
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_color_profile_revision(
-    ptr: *const DmDeviceSession,
-) -> u64 {
-    unsafe { ptr.as_ref() }.map_or(0, |s| s.inner.color_profile_revision())
-}
+dm_handle_const! {
+    dm_device_session_peer_supports_readiness_feedback(
+        ptr: DmDeviceSession,
+    ) -> bool = false => |s| { s.inner.peer_supports_readiness_feedback() }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_send_mic_control(
-    ptr: *mut DmDeviceSession,
-    msg: *const DmMicControlMessage,
-) -> u8 {
-    let (Some(s), Some(m)) = (unsafe { ptr.as_mut() }, unsafe { msg.as_ref() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    let Ok(proto) = m.to_proto() else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    cmd_status_to_u8(s.inner.send_mic_control(&proto))
-}
+    dm_device_session_readiness_feedback_negotiated(ptr: DmDeviceSession) -> bool = false => |s| {
+        s.inner.readiness_feedback_negotiated()
+    }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_take_mic_control_messages(
-    ptr: *mut DmDeviceSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmMicControlMessage)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_mut() }, cb) else {
-        return;
-    };
-    for m in s.inner.take_mic_control_messages() {
-        let view = DmMicControlMessage::from(m);
-        unsafe { cb(ctx, &view) };
+    dm_device_session_peer_supports_input_share(ptr: DmDeviceSession) -> bool = false => |s| {
+        s.inner.peer_supports_input_share()
+    }
+
+    dm_device_session_input_share_negotiated(ptr: DmDeviceSession) -> bool = false => |s| {
+        s.inner.input_share_negotiated()
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_send_lan_video_config(
-    ptr: *mut DmDeviceSession,
-    msg: *const DmLanVideoConfigMessage,
-) -> u8 {
-    let (Some(s), Some(m)) = (unsafe { ptr.as_mut() }, unsafe { msg.as_ref() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    let Ok(proto) = m.to_proto() else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    cmd_status_to_u8(s.inner.send_lan_video_config(&proto))
+dm_handle_const! {
+    dm_device_session_work_mode(
+        ptr: DmDeviceSession,
+    ) -> u8 = WorkMode::ExtendedDisplay as u8 => |s| { s.inner.work_mode() as u8 }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_take_lan_video_config_messages(
-    ptr: *mut DmDeviceSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmLanVideoConfigMessage)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_mut() }, cb) else {
-        return;
-    };
-    for m in s.inner.take_lan_video_config_messages() {
-        let view = DmLanVideoConfigMessage::from(m);
-        unsafe { cb(ctx, &view) };
-    }
+dm_handle_mut! {
+    dm_device_session_acknowledge_external_recovery_idr(
+        ptr: DmDeviceSession,
+    ) -> bool = false => |s| { s.inner.acknowledge_external_recovery_idr() }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_lan_video_config(
-    ptr: *const DmDeviceSession,
-    out: *mut DmLanVideoConfigMessage,
-) -> bool {
-    let (Some(s), Some(o)) = (unsafe { ptr.as_ref() }, unsafe { out.as_mut() }) else {
-        return false;
-    };
-    match s.inner.lan_video_config() {
-        Some(c) => {
-            *o = (*c).into();
-            true
-        }
-        None => false,
-    }
+dm_opt_out_fn! {
+    dm_device_session_clock_estimate(
+        ptr: *const DmDeviceSession,
+        out: *mut DmClockEstimate,
+    ) [as_ref] => |s| s.inner.clock_estimate(), |c| (*c).into();
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_lan_video_config_revision(
-    ptr: *const DmDeviceSession,
-) -> u64 {
-    unsafe { ptr.as_ref() }.map_or(0, |s| s.inner.lan_video_config_revision())
+dm_handle_const! {
+    dm_device_session_recovery_gated(ptr: DmDeviceSession) -> bool = false => |s| { s.inner.recovery_gated() }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_send_lan_transport_feedback(
-    ptr: *mut DmDeviceSession,
-    msg: *const DmLanTransportFeedbackMessage,
-) -> u8 {
-    let (Some(s), Some(m)) = (unsafe { ptr.as_mut() }, unsafe { msg.as_ref() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    cmd_status_to_u8(s.inner.send_lan_transport_feedback(&(*m).into()))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_take_lan_transport_feedback_messages(
-    ptr: *mut DmDeviceSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmLanTransportFeedbackMessage)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_mut() }, cb) else {
-        return;
-    };
-    for m in s.inner.take_lan_transport_feedback_messages() {
-        let view = DmLanTransportFeedbackMessage::from(m);
-        unsafe { cb(ctx, &view) };
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_last_lan_transport_feedback(
-    ptr: *const DmDeviceSession,
-    out: *mut DmLanTransportFeedbackMessage,
-) -> bool {
-    let (Some(s), Some(o)) = (unsafe { ptr.as_ref() }, unsafe { out.as_mut() }) else {
-        return false;
-    };
-    match s.inner.last_lan_transport_feedback() {
-        Some(f) => {
-            *o = (*f).into();
-            true
-        }
-        None => false,
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_peer_supports_readiness_feedback(
-    ptr: *const DmDeviceSession,
-) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.peer_supports_readiness_feedback())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_readiness_feedback_negotiated(
-    ptr: *const DmDeviceSession,
-) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.readiness_feedback_negotiated())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_peer_supports_input_share(
-    ptr: *const DmDeviceSession,
-) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.peer_supports_input_share())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_input_share_negotiated(
-    ptr: *const DmDeviceSession,
-) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.input_share_negotiated())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_send_session_readiness(
-    ptr: *mut DmDeviceSession,
-    msg: *const DmSessionReadinessMessage,
-) -> u8 {
-    let (Some(s), Some(m)) = (unsafe { ptr.as_mut() }, unsafe { msg.as_ref() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    let Ok(proto) = m.to_proto() else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    cmd_status_to_u8(s.inner.send_session_readiness(&proto))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_take_session_readiness_messages(
-    ptr: *mut DmDeviceSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmSessionReadinessMessage)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_mut() }, cb) else {
-        return;
-    };
-    for m in s.inner.take_session_readiness_messages() {
-        let view = DmSessionReadinessMessage::from(m);
-        unsafe { cb(ctx, &view) };
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_send_input_share_control(
-    ptr: *mut DmDeviceSession,
-    msg: *const DmInputShareControlMessage,
-) -> u8 {
-    let (Some(s), Some(m)) = (unsafe { ptr.as_mut() }, unsafe { msg.as_ref() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    let Ok(proto) = (unsafe { m.to_proto() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidArgument);
-    };
-    cmd_status_to_u8(s.inner.send_input_share_control(&proto))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_take_input_share_control_messages(
-    ptr: *mut DmDeviceSession,
-    ctx: *mut c_void,
-    cb: Option<unsafe extern "C" fn(*mut c_void, *const DmInputShareControlMessage)>,
-) {
-    let (Some(s), Some(cb)) = (unsafe { ptr.as_mut() }, cb) else {
-        return;
-    };
-    for m in s.inner.take_input_share_control_messages() {
-        let view = DmInputShareControlMessage {
-            version: m.version,
-            action: m.action as u8,
-            flags: m.flags,
-            auth_generation: m.auth_generation,
-            lease_ttl_ms: m.lease_ttl_ms,
-            reason_code: m.reason_code,
-            host_identity_hash: DmSlice::from_str(&m.host_identity_hash),
-        };
-        unsafe { cb(ctx, &view) };
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_work_mode(ptr: *const DmDeviceSession) -> u8 {
-    unsafe { ptr.as_ref() }.map_or(WorkMode::ExtendedDisplay as u8, |s| {
-        s.inner.work_mode() as u8
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_host_capabilities(
-    ptr: *const DmDeviceSession,
-) -> DmHostCapabilities {
-    unsafe { ptr.as_ref() }.map_or_else(DmHostCapabilities::default, |s| {
-        s.inner.host_capabilities().into()
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_request_idr(ptr: *mut DmDeviceSession) -> u8 {
-    let Some(s) = (unsafe { ptr.as_mut() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidState);
-    };
-    cmd_status_to_u8(s.inner.request_idr())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_acknowledge_external_recovery_idr(
-    ptr: *mut DmDeviceSession,
-) -> bool {
-    unsafe { ptr.as_mut() }.is_some_and(|s| s.inner.acknowledge_external_recovery_idr())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_request_clock_sync(ptr: *mut DmDeviceSession) -> u8 {
-    let Some(s) = (unsafe { ptr.as_mut() }) else {
-        return cmd_status_to_u8(SessionCommandStatus::InvalidState);
-    };
-    cmd_status_to_u8(s.inner.request_clock_sync())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_clock_estimate(
-    ptr: *const DmDeviceSession,
-    out: *mut DmClockEstimate,
-) -> bool {
-    let (Some(s), Some(o)) = (unsafe { ptr.as_ref() }, unsafe { out.as_mut() }) else {
-        return false;
-    };
-    match s.inner.clock_estimate() {
-        Some(c) => {
-            *o = (*c).into();
-            true
-        }
-        None => false,
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_recovery_gated(ptr: *const DmDeviceSession) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|s| s.inner.recovery_gated())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_device_session_recovery_id(
-    ptr: *const DmDeviceSession,
-    out_id: *mut u32,
-) -> bool {
-    let (Some(s), Some(o)) = (unsafe { ptr.as_ref() }, unsafe { out_id.as_mut() }) else {
-        return false;
-    };
-    match s.inner.recovery_id() {
-        Some(id) => {
-            *o = id;
-            true
-        }
-        None => false,
-    }
+dm_opt_out_fn! {
+    dm_device_session_recovery_id(
+        ptr: *const DmDeviceSession,
+        out_id: *mut u32,
+    ) [as_ref] => |s| s.inner.recovery_id(), |id| id;
 }
 
 #[no_mangle]
@@ -2763,13 +1932,7 @@ pub unsafe extern "C" fn dm_device_session_last_good_frame(
     match s.inner.last_good_frame() {
         Some(f) => {
             if let Some(cb) = cb {
-                let view = DmReceivedVideoFrame {
-                    header: f.header,
-                    payload: DmSlice::from_bytes(&f.payload),
-                    surface_generation: f.surface_generation,
-                    has_recovery_id: f.recovery_id.is_some(),
-                    recovery_id: f.recovery_id.unwrap_or(0),
-                };
+                let view = DmReceivedVideoFrame::from(f);
                 unsafe { cb(ctx, &view) };
             }
             true

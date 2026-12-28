@@ -1,6 +1,7 @@
 #include "deskmate/windows/host_state.hpp"
 #include "deskmate/windows/capture_encoder.hpp"
 #include "deskmate/windows/studio_ui_model.hpp"
+#include "host_util.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -82,15 +83,7 @@ std::string display_position_short_label(DisplayPosition pos) {
 namespace {
 
 std::string trim_ws(std::string value) {
-  const auto is_ws = [](unsigned char ch) { return std::isspace(ch) != 0; };
-  value.erase(value.begin(),
-              std::find_if(value.begin(), value.end(),
-                           [&](unsigned char ch) { return !is_ws(ch); }));
-  value.erase(std::find_if(value.rbegin(), value.rend(),
-                           [&](unsigned char ch) { return !is_ws(ch); })
-                  .base(),
-              value.end());
-  return value;
+  return std::string(host_util::trim_sv(value));
 }
 
 }  // namespace

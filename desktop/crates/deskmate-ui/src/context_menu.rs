@@ -1,4 +1,5 @@
 use crate::main_window::BackendCommandCallback;
+use crate::row_kit::{pill_track, txt_plain_style, txt_style};
 use deskmate_app::snapshot::SnapshotPhysicalDisplay;
 use deskmate_app::{
     is_video_work_mode, work_mode_descriptor, AppState, CapabilityState, DeviceCard,
@@ -8,23 +9,6 @@ use deskmate_app::{
 use deskmate_ui_kit::{glyph, mono_font_family, platform_glyph, Palette, Radii};
 use gpui::{div, prelude::*, px, App, Entity, FontWeight, MouseButton, SharedString, Window};
 use std::rc::Rc;
-
-fn pos_key(pos: DisplayPosition) -> &'static str {
-    match pos {
-        DisplayPosition::Right => "right",
-        DisplayPosition::Left => "left",
-        DisplayPosition::Top => "top",
-        DisplayPosition::Bottom => "bottom",
-    }
-}
-
-fn scale_key(preset: DisplayScalePreset) -> &'static str {
-    match preset {
-        DisplayScalePreset::LargerText => "largerText",
-        DisplayScalePreset::Default => "standard",
-        DisplayScalePreset::MoreSpace => "moreSpace",
-    }
-}
 
 fn display_source_title(device: &DeviceCard) -> Option<&'static str> {
     device.link_id?;
@@ -153,10 +137,7 @@ pub fn render_device_context_menu(
     let close_all = {
         let st = state_entity.clone();
         move |cx: &mut App| {
-            st.update(cx, |s, cx| {
-                s.context_menu_device_id = None;
-                cx.notify();
-            });
+            close_menu_update(&st, cx, |_| {});
         }
     };
 
@@ -198,12 +179,7 @@ pub fn render_device_context_menu(
                     p.pop,
                 ))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text)
+                    txt_style(12.5, FontWeight::SEMIBOLD, p.text).flex_1().min_w_0()
                         .truncate()
                         .child(device.name.clone()),
                 )
@@ -311,7 +287,7 @@ pub fn render_device_context_menu(
                                                     &format!(r#"{{"link_id":{lid},"mode":{m}}}"#),
                                                 );
                                             }
-                                            st.update(cx, |s, cx| {
+                                            close_menu_update(&st, cx, |s| {
                                                 s.begin_mode_switch(&id, m);
                                                 if s.is_mock_demo_mode() {
                                                     if let Some(d) =
@@ -323,8 +299,6 @@ pub fn render_device_context_menu(
                                                         d.in_flight_status = None;
                                                     }
                                                 }
-                                                s.context_menu_device_id = None;
-                                                cx.notify();
                                             });
                                         })
                                 })
@@ -351,21 +325,14 @@ pub fn render_device_context_menu(
                                         )
                                         .when_some(disabled_reason, |col, reason| {
                                             col.child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(px(10.0))
-                                                    .text_color(p.text3)
+                                                txt_plain_style(10.0, p.text3).min_w_0().truncate()
                                                     .child(reason),
                                             )
                                         }),
                                 )
                                 .when(is_pending, |r| {
                                     r.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(10.0))
-                                            .text_color(p.accent_deep)
+                                        txt_plain_style(10.0, p.accent_deep).flex_shrink_0()
                                             .child("切换中…"),
                                     )
                                 })
@@ -391,13 +358,11 @@ pub fn render_device_context_menu(
                             "input_share.stop",
                             &format!(r#"{{"device_id":"{id_stop}"}}"#),
                         );
-                        st_stop.update(cx, |s, cx| {
+                        close_menu_update(&st_stop, cx, |s| {
                             let _ = s
                                 .input_focus
                                 .reclaim_local_emergency(FocusReleaseReason::EmergencyReclaim);
                             s.toast_message = Some("已停止远程键鼠控制，本机输入已取回".to_string());
-                            s.context_menu_device_id = None;
-                            cx.notify();
                         });
                     },
                 ))
@@ -423,7 +388,7 @@ pub fn render_device_context_menu(
                                             "session.set_position",
                                             &format!(
                                                 r#"{{"link_id":{lid},"position":"{}"}}"#,
-                                                pos_key(pos)
+                                                pos.host_id()
                                             ),
                                         );
                                     } else {
@@ -431,11 +396,11 @@ pub fn render_device_context_menu(
                                             "device.set_preferred_position",
                                             &format!(
                                                 r#"{{"device_id":"{id}","position":"{}"}}"#,
-                                                pos_key(pos)
+                                                pos.host_id()
                                             ),
                                         );
                                     }
-                                    st.update(cx, |s, cx| {
+                                    close_menu_update(&st, cx, |s| {
                                         if s.is_mock_demo_mode() {
                                             if let Some(d) =
                                                 s.devices.iter_mut().find(|d| d.id == id)
@@ -448,8 +413,6 @@ pub fn render_device_context_menu(
                                                 pos.short_label()
                                             ));
                                         }
-                                        s.context_menu_device_id = None;
-                                        cx.notify();
                                     });
                                 },
                             )
@@ -513,7 +476,7 @@ pub fn render_device_context_menu(
                                             ),
                                         );
                                     }
-                                    st.update(cx, |s, cx| {
+                                    close_menu_update(&st, cx, |s| {
                                         if s.is_mock_demo_mode() {
                                             if let Some(d) =
                                                 s.devices.iter_mut().find(|d| d.id == id)
@@ -527,8 +490,6 @@ pub fn render_device_context_menu(
                                         s.toast_message = Some(format!(
                                             "正在切换为「{canonical_label}」：{impact_summary}"
                                         ));
-                                        s.context_menu_device_id = None;
-                                        cx.notify();
                                     });
                                 },
                             )
@@ -539,47 +500,37 @@ pub fn render_device_context_menu(
             .child(seg_section(
                 p,
                 "音频输出",
-                vec![
-                    seg_pill(p, "ctx-audio-local", "本机", !cur_audio, {
-                        let st = st_audio.clone();
-                        let id = id_audio.clone();
-                        let c = Rc::clone(&cmd_audio);
-                        move |_, cx| {
-                            c(
-                                "audio.set_device_enabled",
-                                &format!(r#"{{"device_id":"{id}","enabled":false}}"#),
-                            );
-                            st.update(cx, |s, cx| {
-                                if s.is_mock_demo_mode() {
-                                    if let Some(d) = s.devices.iter_mut().find(|d| d.id == id) {
-                                        d.audio_enabled = false;
-                                    }
-                                } else {
-                                    s.toast_message = Some("正在切换音频至本机...".to_string());
-                                }
-                                s.context_menu_device_id = None;
-                                cx.notify();
-                            });
-                        }
-                    }),
-                    seg_pill(p, "ctx-audio-remote", "副屏", cur_audio, move |_, cx| {
-                        cmd_audio(
+                [
+                    (false, "ctx-audio-local", "本机"),
+                    (true, "ctx-audio-remote", "副屏"),
+                ]
+                .into_iter()
+                .map(|(target, pill_id, label)| {
+                    let st = st_audio.clone();
+                    let id = id_audio.clone();
+                    let c = Rc::clone(&cmd_audio);
+                    seg_pill(p, pill_id, label, cur_audio == target, move |_, cx| {
+                        c(
                             "audio.set_device_enabled",
-                            &format!(r#"{{"device_id":"{id_audio}","enabled":true}}"#),
+                            &format!(r#"{{"device_id":"{id}","enabled":{target}}}"#),
                         );
-                        st_audio.update(cx, |s, cx| {
+                        close_menu_update(&st, cx, |s| {
                             if s.is_mock_demo_mode() {
-                                if let Some(d) = s.devices.iter_mut().find(|d| d.id == id_audio) {
-                                    d.audio_enabled = true;
+                                if let Some(d) = s.devices.iter_mut().find(|d| d.id == id) {
+                                    d.audio_enabled = target;
                                 }
                             } else {
-                                s.toast_message = Some("正在切换音频至副屏...".to_string());
+                                let msg = if target {
+                                    "正在切换音频至副屏..."
+                                } else {
+                                    "正在切换音频至本机..."
+                                };
+                                s.toast_message = Some(msg.to_string());
                             }
-                            s.context_menu_device_id = None;
-                            cx.notify();
                         });
-                    }),
-                ],
+                    })
+                })
+                .collect(),
             ))
             // T35: Per-device scheduling priority tier
             .child({
@@ -590,13 +541,8 @@ pub fn render_device_context_menu(
                 seg_section(
                     p,
                     "调度优先级",
-                    [
-                        (DevicePriorityTier::Auto, "自动"),
-                        (DevicePriorityTier::Prioritized, "优先"),
-                        (DevicePriorityTier::Background, "后台"),
-                    ]
-                    .into_iter()
-                    .map(|(tier, label)| {
+                    DevicePriorityTier::ALL.into_iter().map(|tier| {
+                        let label = tier.short_label();
                         let st = st_prio.clone();
                         let id = id_prio.clone();
                         let c = Rc::clone(&cmd_prio);
@@ -616,12 +562,10 @@ pub fn render_device_context_menu(
                                         r#"{{"device_id":"{id}","link_id":{lid_json},"priority":"{wire}"}}"#
                                     ),
                                 );
-                                st.update(cx, |s, cx| {
+                                close_menu_update(&st, cx, |s| {
                                     s.set_device_priority_tier(&id, tier);
                                     s.toast_message =
                                         Some(format!("已将设备调度优先级设为「{label}」"));
-                                    s.context_menu_device_id = None;
-                                    cx.notify();
                                 });
                             },
                         )
@@ -676,7 +620,7 @@ pub fn render_device_context_menu(
                                 r#"{{"device_id":"{id}","link_id":{lid_s},"preset":{preset_json}}}"#
                             ),
                         );
-                        st.update(cx, |s, cx| {
+                        close_menu_update(&st, cx, |s| {
                             s.set_device_performance_preset(&id, opt);
                             s.toast_message = Some(match opt {
                                 None => "已恢复跟随全局性能预设".to_string(),
@@ -684,8 +628,6 @@ pub fn render_device_context_menu(
                                     format!("已为该设备单独设为「{}」", pr.label())
                                 }
                             });
-                            s.context_menu_device_id = None;
-                            cx.notify();
                         });
                     })
                 };
@@ -702,37 +644,20 @@ pub fn render_device_context_menu(
                             .items_center()
                             .justify_between()
                             .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text3)
+                                txt_style(10.5, FontWeight::MEDIUM, p.text3)
                                     .child("性能偏好（单设备）"),
                             )
                             .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .text_color(if is_override { p.accent_deep } else { p.text3 })
+                                txt_plain_style(9.5, if is_override { p.accent_deep } else { p.text3 })
                                     .child(resolved.source.label()),
                             ),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .p(px(2.0))
-                            .rounded(px(8.0))
-                            .bg(p.well)
+                        pill_track(p)
                             .children(row1.into_iter().map(|(opt, lbl)| make_pill(opt, lbl))),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .p(px(2.0))
-                            .rounded(px(8.0))
-                            .bg(p.well)
+                        pill_track(p)
                             .children(row2.into_iter().map(|(opt, lbl)| make_pill(opt, lbl))),
                     )
             })
@@ -757,11 +682,11 @@ pub fn render_device_context_menu(
                                             "session.set_scale_preset",
                                             &format!(
                                                 r#"{{"link_id":{lid},"preset":"{}"}}"#,
-                                                scale_key(preset)
+                                                preset.wire_id()
                                             ),
                                         );
                                     }
-                                    st.update(cx, |s, cx| {
+                                    close_menu_update(&st, cx, |s| {
                                         if s.is_mock_demo_mode() {
                                             if let Some(d) =
                                                 s.devices.iter_mut().find(|d| d.id == id)
@@ -773,8 +698,6 @@ pub fn render_device_context_menu(
                                             "正在切换画面缩放为「{}」",
                                             preset.short_label()
                                         ));
-                                        s.context_menu_device_id = None;
-                                        cx.notify();
                                     });
                                 },
                             )
@@ -819,10 +742,8 @@ pub fn render_device_context_menu(
                 p.accent_deep,
                 move |_, cx| {
                     c("device.reconnect", &format!(r#"{{"device_id":"{id}"}}"#));
-                    st.update(cx, |s, cx| {
+                    close_menu_update(&st, cx, |s| {
                         let _ = s.begin_connect_attempt(&id);
-                        s.context_menu_device_id = None;
-                        cx.notify();
                     });
                 },
             ))
@@ -839,11 +760,9 @@ pub fn render_device_context_menu(
                 let id = dev_id.clone();
                 let name = device.name.clone();
                 move |_, cx| {
-                    st.update(cx, |s, cx| {
+                    close_menu_update(&st, cx, |s| {
                         s.renaming_device_id = Some(id.clone());
                         s.rename_draft = name.clone();
-                        s.context_menu_device_id = None;
-                        cx.notify();
                     });
                 }
             },
@@ -859,10 +778,8 @@ pub fn render_device_context_menu(
                 let id = dev_id.clone();
                 move |_, cx| {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(id.clone()));
-                    st.update(cx, |s, cx| {
+                    close_menu_update(&st, cx, |s| {
                         s.toast_message = Some("已复制设备 ID".to_string());
-                        s.context_menu_device_id = None;
-                        cx.notify();
                     });
                 }
             },
@@ -886,10 +803,7 @@ pub fn render_device_context_menu(
                         "device.set_manual_only",
                         &serde_json::json!({"device_id": id, "manual_only": next}).to_string(),
                     );
-                    st.update(cx, |s, cx| {
-                        s.context_menu_device_id = None;
-                        cx.notify();
-                    });
+                    close_menu_update(&st, cx, |_| {});
                 }
             },
         ))
@@ -912,7 +826,7 @@ pub fn render_device_context_menu(
                         "device.set_allowed",
                         &format!(r#"{{"device_id":"{id}","allowed":{next}}}"#),
                     );
-                    st.update(cx, |s, cx| {
+                    close_menu_update(&st, cx, |s| {
                         if s.is_mock_demo_mode() {
                             if let Some(d) = s.devices.iter_mut().find(|d| d.id == id) {
                                 d.allowed = next;
@@ -924,8 +838,6 @@ pub fn render_device_context_menu(
                                 "正在屏蔽设备...".to_string()
                             });
                         }
-                        s.context_menu_device_id = None;
-                        cx.notify();
                     });
                 }
             },
@@ -939,10 +851,8 @@ pub fn render_device_context_menu(
                     if let Some(lid) = link_id {
                         cmd_disc("session.disconnect_link", &format!(r#"{{"link_id":{lid}}}"#));
                     }
-                    st.update(cx, |s, cx| {
+                    close_menu_update(&st, cx, |s| {
                         let _ = s.begin_disconnect_attempt(&id);
-                        s.context_menu_device_id = None;
-                        cx.notify();
                     });
                 }
             })
@@ -953,15 +863,25 @@ pub fn render_device_context_menu(
                 let id = dev_id;
                 move |_, cx| {
                     cmd_rm("device.remove", &format!(r#"{{"device_id":"{id}"}}"#));
-                    st.update(cx, |s, cx| {
+                    close_menu_update(&st, cx, |s| {
                         s.remove_device(&id);
-                        s.context_menu_device_id = None;
-                        cx.notify();
                     });
                 }
             })
             .into_any_element()
         })
+}
+
+fn close_menu_update(
+    st: &Entity<AppState>,
+    cx: &mut App,
+    f: impl FnOnce(&mut AppState),
+) {
+    st.update(cx, |s, cx| {
+        f(s);
+        s.context_menu_device_id = None;
+        cx.notify();
+    });
 }
 
 fn seg_section(
@@ -976,20 +896,11 @@ fn seg_section(
         .flex_col()
         .gap(px(4.0))
         .child(
-            div()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text3)
+            txt_style(10.5, FontWeight::MEDIUM, p.text3)
                 .child(title),
         )
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(2.0))
-                .p(px(2.0))
-                .rounded(px(8.0))
-                .bg(p.well)
+            pill_track(p)
                 .children(pills),
         )
 }
@@ -1086,10 +997,7 @@ fn display_source_section(
                         if active { p.accent_deep } else { p.text2 },
                         move |_, cx| {
                             command("session.set_mirror_source", &args);
-                            state.update(cx, |s, cx| {
-                                s.context_menu_device_id = None;
-                                cx.notify();
-                            });
+                            close_menu_update(&state, cx, |_| {});
                         },
                     )
                 }),

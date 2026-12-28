@@ -206,9 +206,7 @@ extension AppController {
         guard let channel = channels[linkID], bridgeHandle?.isValid == true else { return }
         if channel.micEnabled {
             _ = withBridge { dm_bridge_send_mic_control_for_link($0, linkID, 2, 0, 48000, 1) } // Stop
-            channel.micEnabled = false
-            channel.micMuted = false
-            channel.micRmsLevel = 0.0
+            clearMicUiState(channel)
             syncDefaultInputForVirtualMic()
             syncWindow()
             return
@@ -222,9 +220,7 @@ extension AppController {
         // and zeroes the HAL shared ring before activating linkID.
         for other in channels.values where other.linkID != linkID {
             if other.micEnabled || other.micMuted || other.micRmsLevel > 0.0 {
-                other.micEnabled = false
-                other.micMuted = false
-                other.micRmsLevel = 0.0
+                clearMicUiState(other)
             }
         }
         let status = withBridge { dm_bridge_send_mic_control_for_link($0, linkID, 1, 0, 48000, 1) } ?? -1 // Start
@@ -234,9 +230,7 @@ extension AppController {
             channel.micPermissionDenied = false
             showClipboardToast("已开启「桌伴副屏麦克风 (DeskMate Mic)」", isWarning: false)
         } else if status == -2 {
-            channel.micEnabled = false
-            channel.micMuted = false
-            channel.micRmsLevel = 0.0
+            clearMicUiState(channel)
             let detail = withBridge { self.takeBridgeMicError($0) } ?? ""
             let msg = detail.isEmpty
                 ? "虚拟麦克风共享内存权限或初始化异常，请重新安装或修复虚拟麦克风插件"
@@ -244,9 +238,7 @@ extension AppController {
             virtualMicStatusMessage = msg
             showClipboardToast(msg, isWarning: true)
         } else {
-            channel.micEnabled = false
-            channel.micMuted = false
-            channel.micRmsLevel = 0.0
+            clearMicUiState(channel)
             showClipboardToast("当前设备暂不支持纯 USB 麦克风上行", isWarning: true)
         }
         syncDefaultInputForVirtualMic()
@@ -298,9 +290,7 @@ extension AppController {
                 self.showClipboardToast("虚拟麦克风插件已安装", isWarning: false)
                 if let linkID = autoEnableLinkID, let channel = self.channels[linkID] {
                     for other in self.channels.values where other.linkID != linkID {
-                        other.micEnabled = false
-                        other.micMuted = false
-                        other.micRmsLevel = 0.0
+                        clearMicUiState(other)
                     }
                     let startStatus = self.withBridge { dm_bridge_send_mic_control_for_link($0, linkID, 1, 0, 48000, 1) } ?? -1
                     if startStatus == 0 {
@@ -308,9 +298,7 @@ extension AppController {
                         channel.micMuted = false
                         channel.micPermissionDenied = false
                     } else {
-                        channel.micEnabled = false
-                        channel.micMuted = false
-                        channel.micRmsLevel = 0.0
+                        clearMicUiState(channel)
                         if startStatus == -2 {
                             let detail = self.withBridge { self.takeBridgeMicError($0) } ?? ""
                             let msg = detail.isEmpty
@@ -336,9 +324,7 @@ extension AppController {
         _ = withBridge { bridge in
             for channel in channels.values where channel.micEnabled {
                 _ = dm_bridge_send_mic_control_for_link(bridge, channel.linkID, 2, 0, 48000, 1)
-                channel.micEnabled = false
-                channel.micMuted = false
-                channel.micRmsLevel = 0.0
+                clearMicUiState(channel)
             }
             dm_bridge_close_virtual_mic(bridge)
         }
@@ -685,10 +671,8 @@ extension AppController {
 
         let allChannels = allActiveChannelsSorted()
         for channel in allChannels {
-            channel.destroyDisplayTask?.cancel()
-            channel.destroyDisplayTask = nil
-            channel.captureRecoveryTask?.cancel()
-            channel.captureRecoveryTask = nil
+            channel.cancelDestroyDisplayTask()
+            channel.cancelCaptureRecoveryTask()
             channel.captureRetryCount = 0
             channel.liveFps = 0
         }
@@ -701,10 +685,8 @@ extension AppController {
             var transitioned: [DeviceChannel] = []
             for channel in allChannels {
                 await channel.waitForCaptureStartToFinish()
-                channel.destroyDisplayTask?.cancel()
-                channel.destroyDisplayTask = nil
-                channel.captureRecoveryTask?.cancel()
-                channel.captureRecoveryTask = nil
+                channel.cancelDestroyDisplayTask()
+                channel.cancelCaptureRecoveryTask()
                 channel.captureStarting = true
                 transitioned.append(channel)
             }
@@ -815,8 +797,7 @@ extension AppController {
         audioRetryAfterUptime = 0
         for channel in channels.values {
             channel.captureError = nil
-            channel.captureRecoveryTask?.cancel()
-            channel.captureRecoveryTask = nil
+            channel.cancelCaptureRecoveryTask()
             channel.captureRetryCount = 0
         }
         if !serviceRunning {
@@ -824,12 +805,8 @@ extension AppController {
             return
         }
         let calledBridge = withBridge { bridge in
-            if let deviceID, !deviceID.isEmpty {
-                deviceID.withCString { cStr in
-                    dm_bridge_reconnect_device(bridge, cStr)
-                }
-            } else {
-                dm_bridge_reconnect_device(bridge, nil)
+            withOptionalCString(deviceID) { cStr in
+                dm_bridge_reconnect_device(bridge, cStr)
             }
         } != nil
         if !calledBridge && (!options.dryRun || dryRunChannel == nil) {
@@ -933,8 +910,7 @@ extension AppController {
         capStats: CaptureStatsSnapshot?,
         nowUptime: TimeInterval
     ) {
-        let isLan = snap?.isLan ?? false
-        let streamKey = "\(channel.linkID):\(snap?.sessionGeneration ?? 0):\(snap?.lanDiagVideoStreamId ?? 0):\(snap?.lanDiagKeyEpoch ?? 0):\(isLan ? "lan" : "usb")"
+        let streamKey = perfStreamKey(for: channel.linkID, snap: snap)
         let receivedFrames = capStats?.receivedFrames ?? 0
         let encodedFrames = capStats?.encodedFrames ?? 0
         let idleFrames = capStats?.idlePacedFrames ?? 0
@@ -1115,12 +1091,8 @@ extension AppController {
     func connectPendingDevice(_ deviceID: String) {
         guard serviceRunning else { return }
         _ = withBridge { bridge in
-            if deviceID.isEmpty {
-                dm_bridge_connect_pending_device(bridge, nil)
-            } else {
-                deviceID.withCString { cStr in
-                    dm_bridge_connect_pending_device(bridge, cStr)
-                }
+            withOptionalCString(deviceID) { cStr in
+                dm_bridge_connect_pending_device(bridge, cStr)
             }
         }
         syncWindow()
@@ -1129,20 +1101,8 @@ extension AppController {
     func syncAutoConnectPolicyToBridge() {
         _ = withBridge { bridge in
             dm_bridge_set_auto_connect_on_plug(bridge, autoConnectOnPlug ? 1 : 0)
-            let manualIDs = pairedStore.manualConnectDeviceIDs()
-            if manualIDs.isEmpty {
-                dm_bridge_set_manual_connect_devices(bridge, nil, 0)
-                return
-            }
-            let cStrings: [UnsafeMutablePointer<CChar>?] = manualIDs.map { strdup($0) }
-            defer {
-                for ptr in cStrings {
-                    free(ptr)
-                }
-            }
-            let constPointers: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
-            constPointers.withUnsafeBufferPointer { buffer in
-                dm_bridge_set_manual_connect_devices(bridge, buffer.baseAddress, Int32(buffer.count))
+            withCStringArray(pairedStore.manualConnectDeviceIDs()) { ids, count in
+                dm_bridge_set_manual_connect_devices(bridge, ids, count)
             }
         }
     }
@@ -1197,10 +1157,8 @@ extension AppController {
                 channel.liveFps = 0
                 channel.liveBitrateMbps = 0.0
                 channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
-                channel.destroyDisplayTask?.cancel()
-                channel.destroyDisplayTask = nil
-                channel.captureRecoveryTask?.cancel()
-                channel.captureRecoveryTask = nil
+                channel.cancelDestroyDisplayTask()
+                channel.cancelCaptureRecoveryTask()
                 if let stopTask = channel.captureStopTask {
                     stopTasks.append(stopTask)
                 }
@@ -1276,20 +1234,8 @@ extension AppController {
 
     func syncBlockedDevicesToBridge() {
         _ = withBridge { bridge in
-            let blocked = pairedStore.blockedDeviceIDs()
-            if blocked.isEmpty {
-                dm_bridge_set_blocked_devices(bridge, nil, 0)
-                return
-            }
-            let cStrings: [UnsafeMutablePointer<CChar>?] = blocked.map { strdup($0) }
-            defer {
-                for ptr in cStrings {
-                    free(ptr)
-                }
-            }
-            let constPointers: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
-            constPointers.withUnsafeBufferPointer { buffer in
-                dm_bridge_set_blocked_devices(bridge, buffer.baseAddress, Int32(buffer.count))
+            withCStringArray(pairedStore.blockedDeviceIDs()) { ids, count in
+                dm_bridge_set_blocked_devices(bridge, ids, count)
             }
         }
     }
@@ -1301,27 +1247,11 @@ extension AppController {
                 guard !item.id.isEmpty, !name.isEmpty else { return nil }
                 return (item.id, name)
             }
-            if entries.isEmpty {
-                dm_bridge_set_device_aliases(bridge, nil, nil, 0)
-                return
-            }
-            let idCStrings: [UnsafeMutablePointer<CChar>?] = entries.map { strdup($0.0) }
-            let nameCStrings: [UnsafeMutablePointer<CChar>?] = entries.map { strdup($0.1) }
-            defer {
-                for ptr in idCStrings { free(ptr) }
-                for ptr in nameCStrings { free(ptr) }
-            }
-            let idPtrs: [UnsafePointer<CChar>?] = idCStrings.map { UnsafePointer($0) }
-            let namePtrs: [UnsafePointer<CChar>?] = nameCStrings.map { UnsafePointer($0) }
-            idPtrs.withUnsafeBufferPointer { idBuf in
-                namePtrs.withUnsafeBufferPointer { nameBuf in
-                    dm_bridge_set_device_aliases(
-                        bridge,
-                        idBuf.baseAddress,
-                        nameBuf.baseAddress,
-                        Int32(entries.count)
-                    )
-                }
+            withCStringArrays(
+                entries.map(\.0),
+                entries.map(\.1)
+            ) { ids, names, count in
+                dm_bridge_set_device_aliases(bridge, ids, names, count)
             }
         }
     }
@@ -1535,14 +1465,7 @@ extension AppController {
         syncWindow()
         usbNetHelperClient.setConfig(enabled: enabled) { [weak self] result in
             guard let self else { return }
-            switch result {
-            case .success(let state):
-                self.applyUsbNetState(state)
-            case .failure(let error):
-                self.usbNetState.lastError = error.localizedDescription
-                self.showClipboardToast(error.localizedDescription, isWarning: true)
-                self.syncWindow()
-            }
+            self.handleUsbNetConfigResult(result)
         }
     }
 
@@ -1554,15 +1477,24 @@ extension AppController {
         }
         usbNetHelperClient.setConfig(routingMode: mode) { [weak self] result in
             guard let self else { return }
-            switch result {
-            case .success(let state):
-                self.applyUsbNetState(state)
-                self.showClipboardToast("已切换为「\(mode.label)」模式", isWarning: false)
-            case .failure(let error):
-                self.usbNetState.lastError = error.localizedDescription
-                self.showClipboardToast(error.localizedDescription, isWarning: true)
-                self.syncWindow()
+            self.handleUsbNetConfigResult(result, onSuccessMessage: "已切换为「\(mode.label)」模式")
+        }
+    }
+
+    private func handleUsbNetConfigResult(
+        _ result: Result<UsbNetHelperState, Error>,
+        onSuccessMessage: String? = nil
+    ) {
+        switch result {
+        case .success(let state):
+            applyUsbNetState(state)
+            if let onSuccessMessage {
+                showClipboardToast(onSuccessMessage, isWarning: false)
             }
+        case .failure(let error):
+            usbNetState.lastError = error.localizedDescription
+            showClipboardToast(error.localizedDescription, isWarning: true)
+            syncWindow()
         }
     }
 
@@ -1570,15 +1502,60 @@ extension AppController {
         guard usbNetState.installed else { return }
         usbNetHelperClient.reconnect { [weak self] result in
             guard let self else { return }
-            switch result {
-            case .success(let state):
-                self.applyUsbNetState(state)
-                self.showClipboardToast("已触发 RNDIS 重新桥接", isWarning: false)
-            case .failure(let error):
-                self.usbNetState.lastError = error.localizedDescription
-                self.showClipboardToast(error.localizedDescription, isWarning: true)
-                self.syncWindow()
+            self.handleUsbNetConfigResult(result, onSuccessMessage: "已触发 RNDIS 重新桥接")
+        }
+    }
+
+    private func clearMicUiState(_ channel: DeviceChannel) {
+        channel.micEnabled = false
+        channel.micMuted = false
+        channel.micRmsLevel = 0.0
+    }
+
+    private func withOptionalCString<T>(
+        _ value: String?,
+        _ body: (UnsafePointer<CChar>?) -> T
+    ) -> T {
+        guard let value, !value.isEmpty else { return body(nil) }
+        return value.withCString { body($0) }
+    }
+
+    private func withCStringArrays<T>(
+        _ first: [String],
+        _ second: [String],
+        _ body: (UnsafePointer<UnsafePointer<CChar>?>?, UnsafePointer<UnsafePointer<CChar>?>?, Int32) -> T
+    ) -> T {
+        precondition(first.count == second.count)
+        if first.isEmpty {
+            return body(nil, nil, 0)
+        }
+        let cFirst: [UnsafeMutablePointer<CChar>?] = first.map { strdup($0) }
+        let cSecond: [UnsafeMutablePointer<CChar>?] = second.map { strdup($0) }
+        defer {
+            for ptr in cFirst { free(ptr) }
+            for ptr in cSecond { free(ptr) }
+        }
+        let pFirst: [UnsafePointer<CChar>?] = cFirst.map { UnsafePointer($0) }
+        let pSecond: [UnsafePointer<CChar>?] = cSecond.map { UnsafePointer($0) }
+        return pFirst.withUnsafeBufferPointer { b1 in
+            pSecond.withUnsafeBufferPointer { b2 in
+                body(b1.baseAddress, b2.baseAddress, Int32(b1.count))
             }
+        }
+    }
+
+    private func withCStringArray<T>(
+        _ strings: [String],
+        _ body: (UnsafePointer<UnsafePointer<CChar>?>?, Int32) -> T
+    ) -> T {
+        guard !strings.isEmpty else { return body(nil, 0) }
+        let cStrings: [UnsafeMutablePointer<CChar>?] = strings.map { strdup($0) }
+        defer {
+            for ptr in cStrings { free(ptr) }
+        }
+        let ptrs: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
+        return ptrs.withUnsafeBufferPointer { buffer in
+            body(buffer.baseAddress, Int32(buffer.count))
         }
     }
 }

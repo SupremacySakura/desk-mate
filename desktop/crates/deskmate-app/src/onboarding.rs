@@ -147,101 +147,54 @@ pub fn pairing_qr_model(state: &AppState) -> QrCodeCardModel {
     let instruction_label = "用桌伴扫码连接这台电脑".to_string();
     let clean_pin: String = state.lan_pin.chars().filter(|c| !c.is_whitespace()).collect();
     let ip = state.lan_local_ip.trim();
+    let unavailable = |reason: &str, can_refresh: bool, remaining_seconds: Option<u32>| {
+        let has_addr = remaining_seconds.is_some();
+        QrCodeCardModel {
+            kind: QrKind::Pairing,
+            title: title.clone(),
+            instruction_label: instruction_label.clone(),
+            platform: None,
+            availability: QrAvailability::Unavailable {
+                reason: reason.to_string(),
+                can_refresh,
+            },
+            remaining_seconds,
+            display_address: if has_addr {
+                Some(format!("{ip}:{}", state.lan_tcp_port))
+            } else {
+                None
+            },
+        }
+    };
 
     if !state.lan_enabled {
-        return QrCodeCardModel {
-            kind: QrKind::Pairing,
-            title,
-            instruction_label,
-            platform: None,
-            availability: QrAvailability::Unavailable {
-                reason: "请先开启局域网无线连接".to_string(),
-                can_refresh: false,
-            },
-            remaining_seconds: None,
-            display_address: None,
-        };
+        return unavailable("请先开启局域网无线连接", false, None);
     }
-
     if !state.lan_running {
-        return QrCodeCardModel {
-            kind: QrKind::Pairing,
-            title,
-            instruction_label,
-            platform: None,
-            availability: QrAvailability::Unavailable {
-                reason: "无线配对服务尚未启动".to_string(),
-                can_refresh: true,
-            },
-            remaining_seconds: None,
-            display_address: None,
-        };
+        return unavailable("无线配对服务尚未启动", true, None);
     }
-
     if ip.is_empty() || is_unspecified_ip(ip) {
-        return QrCodeCardModel {
-            kind: QrKind::Pairing,
-            title,
-            instruction_label,
-            platform: None,
-            availability: QrAvailability::Unavailable {
-                reason: "暂无可用的局域网地址，请检查网络或改用数据线".to_string(),
-                can_refresh: true,
-            },
-            remaining_seconds: None,
-            display_address: None,
-        };
+        return unavailable("暂无可用的局域网地址，请检查网络或改用数据线", true, None);
     }
-
     if clean_pin.is_empty() {
-        return QrCodeCardModel {
-            kind: QrKind::Pairing,
-            title,
-            instruction_label,
-            platform: None,
-            availability: QrAvailability::Unavailable {
-                reason: "当前暂无有效配对码，请刷新后重试".to_string(),
-                can_refresh: true,
-            },
-            remaining_seconds: Some(0),
-            display_address: Some(format!("{ip}:{}", state.lan_tcp_port)),
-        };
+        return unavailable("当前暂无有效配对码，请刷新后重试", true, Some(0));
     }
-
     if state.lan_qr_remaining_s == 0 {
-        return QrCodeCardModel {
-            kind: QrKind::Pairing,
-            title,
-            instruction_label,
-            platform: None,
-            availability: QrAvailability::Unavailable {
-                reason: "配对码已过期，请刷新后重新扫码".to_string(),
-                can_refresh: true,
-            },
-            remaining_seconds: Some(0),
-            display_address: Some(format!("{ip}:{}", state.lan_tcp_port)),
-        };
+        return unavailable("配对码已过期，请刷新后重新扫码", true, Some(0));
     }
 
     let candidate_uri = state.lan_qr_uri.trim();
-    let payload = if !candidate_uri.is_empty() {
+    let payload = if candidate_uri.is_empty() {
+        format!("deskmate://pair?ip={ip}&port={}&pin={clean_pin}", state.lan_tcp_port)
+    } else {
         if !is_valid_pairing_uri(candidate_uri) {
-            return QrCodeCardModel {
-                kind: QrKind::Pairing,
-                title,
-                instruction_label,
-                platform: None,
-                availability: QrAvailability::Unavailable {
-                    reason: "配对链接地址无效，请刷新配对码".to_string(),
-                    can_refresh: true,
-                },
-                remaining_seconds: Some(state.lan_qr_remaining_s),
-                display_address: Some(format!("{ip}:{}", state.lan_tcp_port)),
-            };
+            return unavailable(
+                "配对链接地址无效，请刷新配对码",
+                true,
+                Some(state.lan_qr_remaining_s),
+            );
         }
         candidate_uri.to_string()
-    } else {
-        format!("deskmate://pair?ip={ip}&port={}&pin={clean_pin}", state.lan_tcp_port)
     };
 
     QrCodeCardModel {
@@ -447,8 +400,7 @@ pub fn reopen_first_extension_hint(state: &mut AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{ClientPlatform, DeviceCard, DeviceLifecycle, DeviceTransport};
-    use crate::settings::DisplayScalePreset;
+    use crate::state::{ClientPlatform, DeviceCard, DeviceLifecycle};
 
     fn node(id: u32, name: &str, x: f64, y: f64, w: f64, h: f64, virtual_dm: bool) -> DisplayNode {
         DisplayNode {
@@ -474,41 +426,14 @@ mod tests {
         DeviceCard {
             id: id.to_string(),
             link_id: (lifecycle == DeviceLifecycle::Online).then_some(1),
-            display_id: None,
-            mirror_source_display_id: None,
             name: id.to_string(),
             platform: ClientPlatform::Android,
-            transport: DeviceTransport::UsbAoa,
-            transport_kind: "usb_aoa".to_string(),
-            available_transports: vec![],
-            video_enabled: true,
-            input_enabled: true,
             lifecycle,
-            resolution: String::new(),
-            work_mode: 1,
-            scale_preset: DisplayScalePreset::Default,
-            hi_dpi_capable: false,
-            signal_bars: 0,
-            latency_ms: 0.0,
-            fps: 0.0,
-            audio_enabled: false,
-            mic_enabled: false,
-            mic_muted: false,
-            allowed: true,
-            manual_connect_only: false,
-            preferred_position: None,
-            last_seen_label: String::new(),
             session_gen: 1,
             surface_gen: 1,
             video_stream_id: 1,
-            in_flight_attempt_id: None,
-            in_flight_status: None,
-            pending_work_mode: None,
-            last_confirmed_work_mode: 1,
             ready: lifecycle == DeviceLifecycle::Online,
-            peer_protocol_caps: 0,
-            peer_is_legacy: false,
-            aoa_hid_verified: false,
+            ..Default::default()
         }
     }
 

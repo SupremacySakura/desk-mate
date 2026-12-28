@@ -130,3 +130,64 @@ export struct SettingsToggleRow {
     .alignItems(VerticalAlign.Center)
   }
 }
+
+@Component
+export struct SettingsPillRow {
+  @Prop title: string = '';
+  @Prop subtitle: string = '';
+  @Prop options: Array<PillOption> = [];
+  @Prop selectedValue: string = '';
+  @Prop compact: boolean = false;
+  @Prop dense: boolean = false;
+  @Prop padTop: number = 13;
+  @Prop padBottom: number = 13;
+  @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
+  @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
+  @StorageProp(ACCENT_PRESET_STORAGE_KEY) private accentPreset: string = 'amber';
+  @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) private customAccentHex: string = '#F5B82E';
+
+  onSelect: (val: string) => void = () => {};
+
+  private theme(): OinkPalette {
+    return resolveOinkPalette(
+      this.appearanceMode,
+      this.systemDark,
+      this.accentPreset,
+      this.customAccentHex
+    );
+  }
+
+  build() {
+    Column({ space: 10 }) {
+      if (this.subtitle.length > 0) {
+        Column({ space: 2 }) {
+          Text(this.title)
+            .fontSize(13.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.theme().text)
+          Text(this.subtitle)
+            .fontSize(11)
+            .fontColor(this.theme().text3)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+      } else {
+        Text(this.title)
+          .fontSize(13.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.theme().text)
+          .width('100%')
+      }
+
+      SettingsPillSegment({
+        options: this.options,
+        selectedValue: this.selectedValue,
+        compact: this.compact,
+        dense: this.dense,
+        onSelect: (v: string) => this.onSelect(v)
+      })
+    }
+    .width('100%')
+    .padding({ top: this.padTop, bottom: this.padBottom })
+  }
+}

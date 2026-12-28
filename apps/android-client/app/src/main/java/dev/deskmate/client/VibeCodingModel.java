@@ -2,7 +2,6 @@ package dev.deskmate.client;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -21,17 +20,6 @@ final class VibeCodingModel {
     static final int MIN_AUTO_SEND_DELAY_MS = 150;
     static final int MAX_AUTO_SEND_DELAY_MS = 1000;
     public static final int MAX_PROMPT_UTF8_BYTES = 4000;
-
-    @FunctionalInterface
-    interface RustJsonInvoker {
-        String invoke(String op, String reqJson);
-    }
-
-    private static volatile RustJsonInvoker rustJsonInvoker;
-
-    static void setRustJsonInvoker(RustJsonInvoker invoker) {
-        rustJsonInvoker = invoker;
-    }
 
     enum PromptValidationResult {
         VALID,
@@ -162,13 +150,8 @@ final class VibeCodingModel {
         }
 
         String displayLabel(boolean isWindows) {
-            final StringBuilder sb = new StringBuilder();
-            if ((modifiers & MOD_CTRL) != 0) sb.append(isWindows ? "Ctrl+" : "⌃");
-            if ((modifiers & MOD_ALT) != 0) sb.append(isWindows ? "Alt+" : "⌥");
-            if ((modifiers & MOD_SHIFT) != 0) sb.append(isWindows ? "Shift+" : "⇧");
-            if ((modifiers & MOD_META) != 0) sb.append(isWindows ? "Win+" : "⌘");
-            sb.append(keyName(hidUsage, isWindows));
-            return sb.toString();
+            return TabletExpressKeys.formatShortcutCombo(
+                modifiers, keyName(hidUsage, isWindows), !isWindows);
         }
     }
 
@@ -461,15 +444,8 @@ final class VibeCodingModel {
 
             final int[] toPressUsages = new int[4];
             final int[] toPressBits = new int[4];
-            int count = 0;
-            for (int i = 0; i < MOD_ORDER_BITS.length; i++) {
-                final int bit = MOD_ORDER_BITS[i];
-                if ((needed & bit) != 0 && (baseHeld & bit) == 0 && bit != primaryModBit) {
-                    toPressUsages[count] = MOD_ORDER_USAGES[i];
-                    toPressBits[count] = bit;
-                    count++;
-                }
-            }
+            final int count = TabletExpressKeys.collectMissingModifiers(
+                needed, baseHeld, primaryModBit, toPressUsages, toPressBits);
 
             int runningMask = baseHeld;
             for (int i = 0; i < count; i++) {
@@ -803,11 +779,11 @@ final class VibeCodingModel {
     }
 
     static PromptValidationResult validatePromptText(String text) {
-        final RustJsonInvoker invoker = rustJsonInvoker;
+        final BridgeJson.RustInvoker invoker = BridgeJson.rustInvoker();
         if (invoker != null) {
             final StringBuilder req = new StringBuilder(64);
             req.append("{\"text\":");
-            appendJsonString(req, text != null ? text : "");
+            BridgeJson.appendJsonString(req, text != null ? text : "");
             req.append('}');
             final String resp = invoker.invoke("vibe_coding.validate_prompt", req.toString());
             final PromptValidationResult rustResult = parseValidatePromptResponse(resp);
@@ -825,19 +801,9 @@ final class VibeCodingModel {
     }
 
     private static PromptValidationResult parseValidatePromptResponse(String resp) {
-        if (resp == null || resp.isEmpty()) {
-            return null;
-        }
         try {
-            final Object rootObj = new JsonParser(resp).parse();
-            if (!(rootObj instanceof Map<?, ?> root)) {
-                return null;
-            }
-            if (!Boolean.TRUE.equals(root.get("ok"))) {
-                return null;
-            }
-            final Object dataObj = root.get("data");
-            if (!(dataObj instanceof Map<?, ?> data)) {
+            final Map<?, ?> data = BridgeJson.parseBridgeData(resp, true, Map.class);
+            if (data == null) {
                 return null;
             }
             final Object resultObj = data.get("result");
@@ -1110,7 +1076,7 @@ final class VibeCodingModel {
         }
         final Object parsed;
         try {
-            parsed = new JsonParser(json).parse();
+            parsed = new BridgeJson(json, true).parse();
         } catch (RuntimeException ignored) {
             return out;
         }
@@ -1118,21 +1084,21 @@ final class VibeCodingModel {
             return out;
         }
         final Map<String, Object> root = (Map<String, Object>) parsed;
-        out.phoneMicEnabled = getBool(root, "phoneMicEnabled", out.phoneMicEnabled);
-        out.activePresetId = getString(root, "activePresetId", out.activePresetId);
-        out.activeProfileId = getString(root, "activeProfileId", out.activeProfileId);
-        out.profileLocked = getBool(root, "profileLocked", out.profileLocked);
-        out.autoSwitchProfile = getBool(root, "autoSwitchProfile", out.autoSwitchProfile);
-        out.autoSendDelayMs = getInt(root, "autoSendDelayMs", out.autoSendDelayMs);
-        out.cancelSendsEsc = getBool(root, "cancelSendsEsc", out.cancelSendsEsc);
+        out.phoneMicEnabled = BridgeJson.optBoolean(root, "phoneMicEnabled", out.phoneMicEnabled);
+        out.activePresetId = BridgeJson.optString(root, "activePresetId", out.activePresetId);
+        out.activeProfileId = BridgeJson.optString(root, "activeProfileId", out.activeProfileId);
+        out.profileLocked = BridgeJson.optBoolean(root, "profileLocked", out.profileLocked);
+        out.autoSwitchProfile = BridgeJson.optBoolean(root, "autoSwitchProfile", out.autoSwitchProfile);
+        out.autoSendDelayMs = BridgeJson.optInt(root, "autoSendDelayMs", out.autoSendDelayMs);
+        out.cancelSendsEsc = BridgeJson.optBoolean(root, "cancelSendsEsc", out.cancelSendsEsc);
 
         final Object customObj = root.get("customHotkey");
         if (customObj instanceof Map) {
             final Map<String, Object> cm = (Map<String, Object>) customObj;
             out.customHotkey = new HotkeyConfig(
-                getInt(cm, "hidUsage", HID_RALT),
-                getInt(cm, "modifiers", 0),
-                DictationTriggerMode.fromName(getString(cm, "triggerMode", "HOLD")));
+                BridgeJson.optInt(cm, "hidUsage", HID_RALT),
+                BridgeJson.optInt(cm, "modifiers", 0),
+                DictationTriggerMode.fromName(BridgeJson.optString(cm, "triggerMode", "HOLD")));
         }
 
         final Object profilesObj = root.get("profiles");
@@ -1143,8 +1109,8 @@ final class VibeCodingModel {
                 for (final Object item : plist) {
                     if (!(item instanceof Map)) continue;
                     final Map<String, Object> pm = (Map<String, Object>) item;
-                    final String id = getString(pm, "id", "");
-                    final String name = getString(pm, "name", id);
+                    final String id = BridgeJson.optString(pm, "id", "");
+                    final String name = BridgeJson.optString(pm, "name", id);
                     if (id.isEmpty()) continue;
                     final List<ActionSlot> slots = new ArrayList<>();
                     final Object slotsObj = pm.get("slots");
@@ -1153,13 +1119,13 @@ final class VibeCodingModel {
                             if (!(so instanceof Map)) continue;
                             final Map<String, Object> sm = (Map<String, Object>) so;
                             slots.add(new ActionSlot(
-                                getString(sm, "label", ""),
-                                ActionType.fromName(getString(sm, "type", "HID_COMBO")),
-                                getInt(sm, "hidUsage", 0),
-                                getInt(sm, "modifiers", 0),
-                                getBool(sm, "adaptPrimaryMod", false),
-                                getString(sm, "promptText", ""),
-                                getBool(sm, "autoEnter", false)));
+                                BridgeJson.optString(sm, "label", ""),
+                                ActionType.fromName(BridgeJson.optString(sm, "type", "HID_COMBO")),
+                                BridgeJson.optInt(sm, "hidUsage", 0),
+                                BridgeJson.optInt(sm, "modifiers", 0),
+                                BridgeJson.optBoolean(sm, "adaptPrimaryMod", false),
+                                BridgeJson.optString(sm, "promptText", ""),
+                                BridgeJson.optBoolean(sm, "autoEnter", false)));
                         }
                     }
                     loaded.add(new ActionProfile(id, name, slots));
@@ -1175,196 +1141,17 @@ final class VibeCodingModel {
     }
 
     private static void appendStr(StringBuilder sb, String key, String value, boolean first) {
-        if (!first) sb.append(',');
-        sb.append('"').append(key).append("\":");
-        appendJsonString(sb, value != null ? value : "");
+        BridgeJson.appendKey(sb, key, first);
+        BridgeJson.appendJsonString(sb, value != null ? value : "");
     }
 
     private static void appendInt(StringBuilder sb, String key, int value, boolean first) {
-        if (!first) sb.append(',');
-        sb.append('"').append(key).append("\":").append(value);
+        BridgeJson.appendKey(sb, key, first);
+        sb.append(value);
     }
 
     private static void appendBool(StringBuilder sb, String key, boolean value, boolean first) {
-        if (!first) sb.append(',');
-        sb.append('"').append(key).append("\":").append(value ? "true" : "false");
-    }
-
-    private static void appendJsonString(StringBuilder sb, String value) {
-        sb.append('"');
-        for (int i = 0; i < value.length(); i++) {
-            final char c = value.charAt(i);
-            switch (c) {
-                case '"': sb.append("\\\""); break;
-                case '\\': sb.append("\\\\"); break;
-                case '\b': sb.append("\\b"); break;
-                case '\f': sb.append("\\f"); break;
-                case '\n': sb.append("\\n"); break;
-                case '\r': sb.append("\\r"); break;
-                case '\t': sb.append("\\t"); break;
-                default:
-                    if (c < 0x20) {
-                        sb.append(String.format(Locale.US, "\\u%04x", (int) c));
-                    } else {
-                        sb.append(c);
-                    }
-                    break;
-            }
-        }
-        sb.append('"');
-    }
-
-    private static String getString(Map<String, Object> m, String key, String fallback) {
-        final Object v = m.get(key);
-        return v instanceof String ? (String) v : fallback;
-    }
-
-    private static boolean getBool(Map<String, Object> m, String key, boolean fallback) {
-        final Object v = m.get(key);
-        return v instanceof Boolean ? (Boolean) v : fallback;
-    }
-
-    private static int getInt(Map<String, Object> m, String key, int fallback) {
-        final Object v = m.get(key);
-        return v instanceof Number ? ((Number) v).intValue() : fallback;
-    }
-
-    private static final class JsonParser {
-        private final String s;
-        private int pos;
-
-        JsonParser(String s) {
-            this.s = s;
-        }
-
-        Object parse() {
-            skipWs();
-            final Object v = parseValue();
-            skipWs();
-            if (pos != s.length()) {
-                throw new IllegalArgumentException("trailing data at " + pos);
-            }
-            return v;
-        }
-
-        private Object parseValue() {
-            skipWs();
-            if (pos >= s.length()) {
-                throw new IllegalArgumentException("unexpected EOF");
-            }
-            final char c = s.charAt(pos);
-            if (c == '{') return parseObject();
-            if (c == '[') return parseArray();
-            if (c == '"') return parseString();
-            if (c == 't' && s.startsWith("true", pos)) { pos += 4; return Boolean.TRUE; }
-            if (c == 'f' && s.startsWith("false", pos)) { pos += 5; return Boolean.FALSE; }
-            if (c == 'n' && s.startsWith("null", pos)) { pos += 4; return null; }
-            if (c == '-' || (c >= '0' && c <= '9')) return parseNumber();
-            throw new IllegalArgumentException("unexpected char '" + c + "' at " + pos);
-        }
-
-        private Map<String, Object> parseObject() {
-            expect('{');
-            final Map<String, Object> map = new LinkedHashMap<>();
-            skipWs();
-            if (peek('}')) { pos++; return map; }
-            while (true) {
-                skipWs();
-                final String key = parseString();
-                skipWs();
-                expect(':');
-                final Object val = parseValue();
-                map.put(key, val);
-                skipWs();
-                if (peek('}')) { pos++; return map; }
-                expect(',');
-            }
-        }
-
-        private List<Object> parseArray() {
-            expect('[');
-            final List<Object> list = new ArrayList<>();
-            skipWs();
-            if (peek(']')) { pos++; return list; }
-            while (true) {
-                list.add(parseValue());
-                skipWs();
-                if (peek(']')) { pos++; return list; }
-                expect(',');
-            }
-        }
-
-        private String parseString() {
-            expect('"');
-            final StringBuilder sb = new StringBuilder();
-            while (pos < s.length()) {
-                final char c = s.charAt(pos++);
-                if (c == '"') return sb.toString();
-                if (c == '\\') {
-                    if (pos >= s.length()) throw new IllegalArgumentException("unterminated escape");
-                    final char e = s.charAt(pos++);
-                    switch (e) {
-                        case '"': sb.append('"'); break;
-                        case '\\': sb.append('\\'); break;
-                        case '/': sb.append('/'); break;
-                        case 'b': sb.append('\b'); break;
-                        case 'f': sb.append('\f'); break;
-                        case 'n': sb.append('\n'); break;
-                        case 'r': sb.append('\r'); break;
-                        case 't': sb.append('\t'); break;
-                        case 'u':
-                            if (pos + 4 > s.length()) throw new IllegalArgumentException("bad unicode escape");
-                            final int code = Integer.parseInt(s.substring(pos, pos + 4), 16);
-                            sb.append((char) code);
-                            pos += 4;
-                            break;
-                        default:
-                            throw new IllegalArgumentException("unknown escape: \\" + e);
-                    }
-                } else {
-                    sb.append(c);
-                }
-            }
-            throw new IllegalArgumentException("unterminated string");
-        }
-
-        private Number parseNumber() {
-            final int start = pos;
-            if (peek('-')) pos++;
-            while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++;
-            boolean isFloat = false;
-            if (peek('.')) {
-                isFloat = true;
-                pos++;
-                while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++;
-            }
-            if (peek('e') || peek('E')) {
-                isFloat = true;
-                pos++;
-                if (peek('+') || peek('-')) pos++;
-                while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++;
-            }
-            final String raw = s.substring(start, pos);
-            return isFloat ? (Number) Double.parseDouble(raw) : (Number) Long.parseLong(raw);
-        }
-
-        private void skipWs() {
-            while (pos < s.length()) {
-                final char c = s.charAt(pos);
-                if (c == ' ' || c == '\t' || c == '\n' || c == '\r') pos++;
-                else break;
-            }
-        }
-
-        private boolean peek(char c) {
-            return pos < s.length() && s.charAt(pos) == c;
-        }
-
-        private void expect(char c) {
-            if (!peek(c)) {
-                throw new IllegalArgumentException("expected '" + c + "' at " + pos);
-            }
-            pos++;
-        }
+        BridgeJson.appendKey(sb, key, first);
+        sb.append(value);
     }
 }

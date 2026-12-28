@@ -88,23 +88,8 @@ final class DisplayInputController {
         if (host.nativeHandle() == 0L || spec == null || spec.hidUsage == 0) return;
         final int[] modUsages = new int[4];
         final int[] modBits = new int[4];
-        int count = 0;
-        if ((spec.modMask & TabletExpressKeys.HID_MOD_CTRL) != 0) {
-            modUsages[count] = TabletExpressKeys.HID_KEY_LCTRL;
-            modBits[count++] = TabletExpressKeys.HID_MOD_CTRL;
-        }
-        if ((spec.modMask & TabletExpressKeys.HID_MOD_ALT) != 0) {
-            modUsages[count] = TabletExpressKeys.HID_KEY_LALT;
-            modBits[count++] = TabletExpressKeys.HID_MOD_ALT;
-        }
-        if ((spec.modMask & TabletExpressKeys.HID_MOD_SHIFT) != 0) {
-            modUsages[count] = TabletExpressKeys.HID_KEY_LSHIFT;
-            modBits[count++] = TabletExpressKeys.HID_MOD_SHIFT;
-        }
-        if ((spec.modMask & TabletExpressKeys.HID_MOD_META) != 0) {
-            modUsages[count] = TabletExpressKeys.HID_KEY_LMETA;
-            modBits[count++] = TabletExpressKeys.HID_MOD_META;
-        }
+        final int count = TabletExpressKeys.collectMissingModifiers(
+            spec.modMask, 0, 0, modUsages, modBits);
         int runningMask = 0;
         for (int i = 0; i < count; i++) {
             runningMask |= modBits[i];

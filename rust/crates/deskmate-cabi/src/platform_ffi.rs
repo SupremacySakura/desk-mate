@@ -44,12 +44,16 @@ use deskmate_transport::update_manifest::{
 };
 use deskmate_transport::utf8_path::{append_fs_suffix, fs_path_to_utf8, utf8_to_fs_path};
 
-use crate::ffi_util::{is_valid_slice_len, DmOwnedBytes, DmSlice};
+use crate::ffi_util::{is_valid_slice_len, slice_ptr, DmOwnedBytes, DmSlice};
 
 const K_MAX_FFI_ENDPOINTS: usize = 1024;
 const K_MAX_FFI_OCCUPYING_PROCESSES: usize = 256;
 use crate::protocol_ffi::{DmDisplayResolution, DmHostCapabilities};
 use crate::session_ffi::{DmSendSchedulerConfig, DmSessionLimits};
+
+use crate::ffi_util::dm_free_fn;
+
+use crate::ffi_util::{dm_from_fields, dm_handle_const, dm_handle_mut};
 
 // ---------------------------------------------------------------------------
 // annex_b
@@ -337,18 +341,12 @@ pub extern "C" fn dm_platform_clipboard_guard_new(
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_platform_clipboard_guard_free(ptr: *mut DmClipboardLoopGuard) {
-    if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
-    }
+dm_free_fn! {
+    dm_platform_clipboard_guard_free(DmClipboardLoopGuard),
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_platform_clipboard_guard_reset(ptr: *const DmClipboardLoopGuard) {
-    if let Some(g) = unsafe { ptr.as_ref() } {
-        g.inner.reset();
-    }
+dm_handle_const! {
+    dm_platform_clipboard_guard_reset(ptr: DmClipboardLoopGuard) -> () = () => |g| { g.inner.reset(); }
 }
 
 #[no_mangle]
@@ -362,15 +360,12 @@ pub unsafe extern "C" fn dm_platform_clipboard_guard_record_remote_write(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_platform_clipboard_guard_record_remote_write_hash(
-    ptr: *const DmClipboardLoopGuard,
-    content_hash32: u32,
-    now_ms: u64,
-) {
-    if let Some(g) = unsafe { ptr.as_ref() } {
-        g.inner.record_remote_write_hash(content_hash32, now_ms);
-    }
+dm_handle_const! {
+    dm_platform_clipboard_guard_record_remote_write_hash(
+        ptr: DmClipboardLoopGuard,
+        content_hash32: u32,
+        now_ms: u64,
+    ) -> () = () => |g| { g.inner.record_remote_write_hash(content_hash32, now_ms); }
 }
 
 #[no_mangle]
@@ -401,18 +396,14 @@ pub unsafe extern "C" fn dm_platform_clipboard_guard_evaluate_local_change(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_platform_clipboard_guard_suppression_window_ms(
-    ptr: *const DmClipboardLoopGuard,
-) -> u64 {
-    unsafe { ptr.as_ref() }.map_or(0, |g| g.inner.suppression_window_ms())
-}
+dm_handle_const! {
+    dm_platform_clipboard_guard_suppression_window_ms(ptr: DmClipboardLoopGuard) -> u64 = 0 => |g| {
+        g.inner.suppression_window_ms()
+    }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_platform_clipboard_guard_last_remote_hash32(
-    ptr: *const DmClipboardLoopGuard,
-) -> u32 {
-    unsafe { ptr.as_ref() }.map_or(0, |g| g.inner.last_remote_hash32())
+    dm_platform_clipboard_guard_last_remote_hash32(ptr: DmClipboardLoopGuard) -> u32 = 0 => |g| {
+        g.inner.last_remote_hash32()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -656,36 +647,29 @@ pub struct DmCounterWindowSnapshot {
     pub rollback_detected: bool,
 }
 
-impl From<CounterWindowSnapshot> for DmCounterWindowSnapshot {
-    fn from(s: CounterWindowSnapshot) -> Self {
-        Self {
-            cumulative: s.cumulative,
-            window_delta: s.window_delta,
-            last_completed_window_delta: s.last_completed_window_delta,
-            epoch: s.epoch,
-            rollback_count: s.rollback_count,
-            window_started_ns: s.window_started_ns,
-            window_elapsed_ns: s.window_elapsed_ns,
-            last_completed_window_elapsed_ns: s.last_completed_window_elapsed_ns,
-            rollback_detected: s.rollback_detected,
-        }
-    }
-}
-
-impl From<DmCounterWindowSnapshot> for CounterWindowSnapshot {
-    fn from(s: DmCounterWindowSnapshot) -> Self {
-        Self {
-            cumulative: s.cumulative,
-            window_delta: s.window_delta,
-            last_completed_window_delta: s.last_completed_window_delta,
-            epoch: s.epoch,
-            rollback_count: s.rollback_count,
-            window_started_ns: s.window_started_ns,
-            window_elapsed_ns: s.window_elapsed_ns,
-            last_completed_window_elapsed_ns: s.last_completed_window_elapsed_ns,
-            rollback_detected: s.rollback_detected,
-        }
-    }
+dm_from_fields! {
+    CounterWindowSnapshot => DmCounterWindowSnapshot |s| {
+        cumulative,
+        window_delta,
+        last_completed_window_delta,
+        epoch,
+        rollback_count,
+        window_started_ns,
+        window_elapsed_ns,
+        last_completed_window_elapsed_ns,
+        rollback_detected,
+    },
+    DmCounterWindowSnapshot => CounterWindowSnapshot |s| {
+        cumulative,
+        window_delta,
+        last_completed_window_delta,
+        epoch,
+        rollback_count,
+        window_started_ns,
+        window_elapsed_ns,
+        last_completed_window_elapsed_ns,
+        rollback_detected,
+    },
 }
 
 #[repr(C)]
@@ -825,11 +809,8 @@ pub extern "C" fn dm_platform_counter_window_new(window_ns: u64) -> *mut DmCount
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_platform_counter_window_free(ptr: *mut DmCounterWindow) {
-    if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
-    }
+dm_free_fn! {
+    dm_platform_counter_window_free(DmCounterWindow),
 }
 
 #[no_mangle]
@@ -853,22 +834,16 @@ pub unsafe extern "C" fn dm_platform_counter_window_sample(
     })
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_platform_counter_window_reset(ptr: *mut DmCounterWindow, now_ns: u64) {
-    if let Some(w) = unsafe { ptr.as_mut() } {
+dm_handle_mut! {
+    dm_platform_counter_window_reset(ptr: DmCounterWindow, now_ns: u64) -> () = () => |w| {
         w.inner.reset(now_ns);
     }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_platform_counter_window_rebase(
-    ptr: *mut DmCounterWindow,
-    cumulative: u64,
-    now_ns: u64,
-) {
-    if let Some(w) = unsafe { ptr.as_mut() } {
-        w.inner.rebase(cumulative, now_ns);
-    }
+    dm_platform_counter_window_rebase(
+        ptr: DmCounterWindow,
+        cumulative: u64,
+        now_ns: u64,
+    ) -> () = () => |w| { w.inner.rebase(cumulative, now_ns); }
 }
 
 pub struct DmRecoveryRequestTracker {
@@ -882,44 +857,32 @@ pub extern "C" fn dm_platform_recovery_tracker_new() -> *mut DmRecoveryRequestTr
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_platform_recovery_tracker_free(ptr: *mut DmRecoveryRequestTracker) {
-    if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
-    }
+dm_free_fn! {
+    dm_platform_recovery_tracker_free(DmRecoveryRequestTracker),
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_platform_recovery_tracker_observe_request(
-    ptr: *mut DmRecoveryRequestTracker,
-    source: u8,
-    recovery_id: u32,
-    now_ns: u64,
-) {
-    if let Some(t) = unsafe { ptr.as_mut() } {
+dm_handle_mut! {
+    dm_platform_recovery_tracker_observe_request(
+        ptr: DmRecoveryRequestTracker,
+        source: u8,
+        recovery_id: u32,
+        now_ns: u64,
+    ) -> () = () => |t| {
         t.inner
-            .observe_request(recovery_source_from_u8(source), recovery_id, now_ns);
+        .observe_request(recovery_source_from_u8(source), recovery_id, now_ns);
     }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_platform_recovery_tracker_observe_completion(
-    ptr: *mut DmRecoveryRequestTracker,
-    recovery_id: u32,
-    now_ns: u64,
-) {
-    if let Some(t) = unsafe { ptr.as_mut() } {
-        t.inner.observe_completion(recovery_id, now_ns);
-    }
-}
+    dm_platform_recovery_tracker_observe_completion(
+        ptr: DmRecoveryRequestTracker,
+        recovery_id: u32,
+        now_ns: u64,
+    ) -> () = () => |t| { t.inner.observe_completion(recovery_id, now_ns); }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_platform_recovery_tracker_reset(
-    ptr: *mut DmRecoveryRequestTracker,
-    has_now_ns: bool,
-    now_ns: u64,
-) {
-    if let Some(t) = unsafe { ptr.as_mut() } {
+    dm_platform_recovery_tracker_reset(
+        ptr: DmRecoveryRequestTracker,
+        has_now_ns: bool,
+        now_ns: u64,
+    ) -> () = () => |t| {
         if has_now_ns {
             t.inner.reset(now_ns);
         } else {
@@ -967,11 +930,8 @@ pub extern "C" fn dm_platform_frame_interval_window_new(
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_platform_frame_interval_window_free(ptr: *mut DmFrameIntervalWindow) {
-    if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
-    }
+dm_free_fn! {
+    dm_platform_frame_interval_window_free(DmFrameIntervalWindow),
 }
 
 #[no_mangle]
@@ -999,26 +959,18 @@ pub unsafe extern "C" fn dm_platform_frame_interval_window_sync_stream(
     w.inner.sync_stream(video_stream_id, session_generation, id)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_platform_frame_interval_window_record_frame(
-    ptr: *mut DmFrameIntervalWindow,
-    timestamp_ns: u64,
-    is_static_frame: bool,
-) {
-    if let Some(w) = unsafe { ptr.as_mut() } {
-        w.inner.record_frame(timestamp_ns, is_static_frame);
-    }
-}
+dm_handle_mut! {
+    dm_platform_frame_interval_window_record_frame(
+        ptr: DmFrameIntervalWindow,
+        timestamp_ns: u64,
+        is_static_frame: bool,
+    ) -> () = () => |w| { w.inner.record_frame(timestamp_ns, is_static_frame); }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_platform_frame_interval_window_record_interval_ms(
-    ptr: *mut DmFrameIntervalWindow,
-    interval_ms: f64,
-    is_static_frame: bool,
-) {
-    if let Some(w) = unsafe { ptr.as_mut() } {
-        w.inner.record_interval_ms(interval_ms, is_static_frame);
-    }
+    dm_platform_frame_interval_window_record_interval_ms(
+        ptr: DmFrameIntervalWindow,
+        interval_ms: f64,
+        is_static_frame: bool,
+    ) -> () = () => |w| { w.inner.record_interval_ms(interval_ms, is_static_frame); }
 }
 
 #[no_mangle]
@@ -1099,23 +1051,11 @@ fn emit_proto_caps(
     let pf: Vec<u8> = caps.pixel_formats.iter().map(|&p| p as u8).collect();
     let res: Vec<DmDisplayResolution> = caps.resolutions.iter().copied().map(Into::into).collect();
     let view = DmCapabilitySetView {
-        encoders: if enc.is_empty() {
-            ptr::null()
-        } else {
-            enc.as_ptr()
-        },
+        encoders: slice_ptr(&enc),
         encoders_len: enc.len(),
-        pixel_formats: if pf.is_empty() {
-            ptr::null()
-        } else {
-            pf.as_ptr()
-        },
+        pixel_formats: slice_ptr(&pf),
         pixel_formats_len: pf.len(),
-        resolutions: if res.is_empty() {
-            ptr::null()
-        } else {
-            res.as_ptr()
-        },
+        resolutions: slice_ptr(&res),
         resolutions_len: res.len(),
     };
     unsafe { cb(ctx, view) };
@@ -1274,11 +1214,8 @@ pub extern "C" fn dm_platform_sha256_hasher_new() -> *mut DmUpdateSha256Hasher {
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_platform_sha256_hasher_free(ptr: *mut DmUpdateSha256Hasher) {
-    if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
-    }
+dm_free_fn! {
+    dm_platform_sha256_hasher_free(DmUpdateSha256Hasher),
 }
 
 #[no_mangle]

@@ -1,4 +1,4 @@
-import { ShortcutModifierChip } from './ShortcutModifierChip';
+import { EditorCloseButton, EditorTabBar, ModifierChipItem, ModifierChipStrip } from './ShortcutModifierChip';
 import {
   HID_MOD_ALT,
   HID_MOD_CTRL,
@@ -1367,64 +1367,26 @@ export struct TouchBarEditorModal {
               .fontWeight(FontWeight.Medium)
               .fontColor(this.theme().primaryDeep)
 
-            Flex({ wrap: FlexWrap.Wrap }) {
-              ShortcutModifierChip({
-                label: `主${this.isMac ? '⌘' : 'Ctrl'}`,
-                selected: this.currentSlot().usePrimaryMod,
-                useCardBackground: true,
-                onToggle: () => {
-                  this.mutateSelectedSlot((slot: TouchBarSlot) => {
+            ModifierChipStrip({
+              items: [
+                { key: 'primary', label: `主${this.isMac ? '⌘' : 'Ctrl'}`, selected: this.currentSlot().usePrimaryMod, bit: 0, isPrimary: true },
+                { key: 'ctrl', label: 'Ctrl', selected: (this.currentSlot().modMask & HID_MOD_CTRL) !== 0, bit: HID_MOD_CTRL },
+                { key: 'shift', label: 'Shift', selected: (this.currentSlot().modMask & HID_MOD_SHIFT) !== 0, bit: HID_MOD_SHIFT },
+                { key: 'alt', label: this.isMac ? 'Opt' : 'Alt', selected: (this.currentSlot().modMask & HID_MOD_ALT) !== 0, bit: HID_MOD_ALT },
+                { key: 'meta', label: this.isMac ? 'Cmd' : 'Win', selected: (this.currentSlot().modMask & HID_MOD_META) !== 0, bit: HID_MOD_META }
+              ],
+              useCardBackground: true,
+              onToggleItem: (item: ModifierChipItem) => {
+                this.mutateSelectedSlot((slot: TouchBarSlot) => {
+                  if (item.isPrimary === true) {
                     slot.usePrimaryMod = !slot.usePrimaryMod;
-                    slot.winOverride = undefined;
-                  });
-                }
-              })
-              ShortcutModifierChip({
-                label: 'Ctrl',
-                selected: (this.currentSlot().modMask & HID_MOD_CTRL) !== 0,
-                useCardBackground: true,
-                onToggle: () => {
-                  this.mutateSelectedSlot((slot: TouchBarSlot) => {
-                    slot.modMask ^= HID_MOD_CTRL;
-                    slot.winOverride = undefined;
-                  });
-                }
-              })
-              ShortcutModifierChip({
-                label: 'Shift',
-                selected: (this.currentSlot().modMask & HID_MOD_SHIFT) !== 0,
-                useCardBackground: true,
-                onToggle: () => {
-                  this.mutateSelectedSlot((slot: TouchBarSlot) => {
-                    slot.modMask ^= HID_MOD_SHIFT;
-                    slot.winOverride = undefined;
-                  });
-                }
-              })
-              ShortcutModifierChip({
-                label: this.isMac ? 'Opt' : 'Alt',
-                selected: (this.currentSlot().modMask & HID_MOD_ALT) !== 0,
-                useCardBackground: true,
-                onToggle: () => {
-                  this.mutateSelectedSlot((slot: TouchBarSlot) => {
-                    slot.modMask ^= HID_MOD_ALT;
-                    slot.winOverride = undefined;
-                  });
-                }
-              })
-              ShortcutModifierChip({
-                label: this.isMac ? 'Cmd' : 'Win',
-                selected: (this.currentSlot().modMask & HID_MOD_META) !== 0,
-                useCardBackground: true,
-                onToggle: () => {
-                  this.mutateSelectedSlot((slot: TouchBarSlot) => {
-                    slot.modMask ^= HID_MOD_META;
-                    slot.winOverride = undefined;
-                  });
-                }
-              })
-            }
-            .width('100%')
+                  } else {
+                    slot.modMask ^= item.bit;
+                  }
+                  slot.winOverride = undefined;
+                });
+              }
+            })
 
             ForEach(EXPRESS_KEY_PICKER_GROUPS, (group: ExpressKeyChoiceGroup) => {
               Column({ space: 5 }) {
@@ -1647,47 +1609,19 @@ export struct TouchBarEditorModal {
 
           Blank()
 
-          Button({ type: ButtonType.Normal }) {
-            StudioGlyph({ name: 'close', glyphSize: 16, color: this.theme().text2 })
-          }
-          .width(34)
-          .height(34)
-          .backgroundColor(this.theme().well)
-          .borderRadius(10)
-          .accessibilityText('关闭设置')
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-          .onClick(() => this.closeModal())
+          EditorCloseButton({ onClose: () => this.closeModal() })
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
 
-        // Segmented tabs (matches VibeCodingEditorModal)
-        Row({ space: 4 }) {
-          Button('场景与绑定', { type: ButtonType.Normal })
-            .height(32)
-            .layoutWeight(1)
-            .fontSize(12.5)
-            .fontWeight(this.tab === 'scene' ? FontWeight.Medium : FontWeight.Normal)
-            .fontColor(this.tab === 'scene' ? this.theme().onPrimary : this.theme().text2)
-            .backgroundColor(this.tab === 'scene' ? this.theme().primary : Color.Transparent)
-            .borderRadius(8)
-            .onClick(() => { this.tab = 'scene'; })
-
-          Button(`槽位与动作 (${this.currentScene().slots.length})`, { type: ButtonType.Normal })
-            .height(32)
-            .layoutWeight(1)
-            .fontSize(12.5)
-            .fontWeight(this.tab === 'slot' ? FontWeight.Medium : FontWeight.Normal)
-            .fontColor(this.tab === 'slot' ? this.theme().onPrimary : this.theme().text2)
-            .backgroundColor(this.tab === 'slot' ? this.theme().primary : Color.Transparent)
-            .borderRadius(8)
-            .onClick(() => { this.tab = 'slot'; })
-        }
-        .width('100%')
-        .padding(3)
-        .backgroundColor(this.theme().well)
-        .border({ width: 0.7, color: this.theme().divider })
-        .borderRadius(10)
+        EditorTabBar({
+          options: [
+            { value: 'scene', label: '场景与绑定' },
+            { value: 'slot', label: `槽位与动作 (${this.currentScene().slots.length})` }
+          ],
+          selectedValue: this.tab,
+          onSelect: (val: string) => { this.tab = val as EditorTab; }
+        })
 
         Scroll() {
           if (this.tab === 'scene') {

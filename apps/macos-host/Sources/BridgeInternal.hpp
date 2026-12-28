@@ -20,15 +20,18 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 struct DeviceLink;
@@ -334,6 +337,9 @@ bool request_bridge_keyframe(const std::shared_ptr<DeviceLink> &link,
                              std::uint64_t now_ns,
                              std::uint64_t min_interval_ns = 0);
 void signal_link_tx_wakeup(const std::shared_ptr<DeviceLink> &link);
+void signal_discovery_wakeup(DMBridge *bridge, bool notify_all = true);
+std::string encode_json_string_array(
+    const std::vector<std::string> &items);
 bool should_backoff_lan_tcp_write(bool has_pending_output,
                                   std::uint64_t before_tx_bytes,
                                   std::uint64_t after_tx_bytes,
@@ -864,3 +870,46 @@ struct DMBridge {
     discovery_error.clear();
   }
 };
+
+namespace deskmate::macos_bridge {
+
+inline char *copy_json_to_c_string(const std::ostringstream &json) {
+  const std::string text = json.str();
+  auto *buffer = static_cast<char *>(std::malloc(text.size() + 1));
+  if (buffer != nullptr) {
+    std::memcpy(buffer, text.c_str(), text.size() + 1);
+  }
+  return buffer;
+}
+
+inline void store_link_mic_off_fields(DeviceLink &link) {
+  link.mic_enabled.store(false, std::memory_order_release);
+  link.mic_muted.store(false, std::memory_order_release);
+  link.mic_aec_ns_enabled.store(false, std::memory_order_release);
+  link.mic_rms_level.store(0.0F, std::memory_order_release);
+  link.mic_last_frame_ns.store(0ULL, std::memory_order_release);
+}
+
+inline void erase_parallel_pair(std::vector<std::string> &ids,
+                                std::vector<std::string> &names,
+                                const std::string &target) {
+  for (std::size_t i = ids.size(); i > 0; --i) {
+    if (ids[i - 1] == target) {
+      ids.erase(ids.begin() + static_cast<std::ptrdiff_t>(i - 1));
+      if (i - 1 < names.size()) {
+        names.erase(names.begin() + static_cast<std::ptrdiff_t>(i - 1));
+      }
+    }
+  }
+}
+
+inline std::pair<int32_t, int32_t> take_pending_intents_locked(
+    DeviceLink &link) {
+  const int32_t capture = link.pending_capture_intent;
+  const int32_t input = link.pending_input_intent;
+  link.pending_capture_intent = -1;
+  link.pending_input_intent = -1;
+  return {capture, input};
+}
+
+}  // namespace deskmate::macos_bridge

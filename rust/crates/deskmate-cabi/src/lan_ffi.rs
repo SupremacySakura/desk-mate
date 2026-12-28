@@ -45,6 +45,10 @@ use crate::session_ffi::{
     DmClockVTable, DmIoResult, DmReceivedAudioFrame, DmWriteCompletion,
 };
 
+use crate::ffi_util::dm_free_fn;
+
+use crate::ffi_util::{dm_from_fields, dm_handle_const, dm_handle_mut};
+
 // ---------------------------------------------------------------------------
 // lan_policy
 // ---------------------------------------------------------------------------
@@ -202,11 +206,8 @@ pub extern "C" fn dm_lan_sha256_new() -> *mut DmSha256 {
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_sha256_free(ptr: *mut DmSha256) {
-    if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
-    }
+dm_free_fn! {
+    dm_lan_sha256_free(DmSha256),
 }
 
 #[no_mangle]
@@ -237,11 +238,8 @@ pub extern "C" fn dm_lan_sha512_new() -> *mut DmSha512 {
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_sha512_free(ptr: *mut DmSha512) {
-    if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
-    }
+dm_free_fn! {
+    dm_lan_sha512_free(DmSha512),
 }
 
 #[no_mangle]
@@ -785,55 +783,30 @@ pub extern "C" fn dm_lan_pin_guard_new(
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_pin_guard_free(ptr: *mut DmPinAttemptGuard) {
-    if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
+dm_free_fn! {
+    dm_lan_pin_guard_free(DmPinAttemptGuard),
+}
+
+dm_handle_const! {
+    dm_lan_pin_guard_can_attempt(ptr: DmPinAttemptGuard) -> bool = false => |g| { g.inner.can_attempt() }
+
+    dm_lan_pin_guard_is_locked_out(ptr: DmPinAttemptGuard) -> bool = false => |g| { g.inner.is_locked_out() }
+
+    dm_lan_pin_guard_pin_invalidated(ptr: DmPinAttemptGuard) -> bool = false => |g| {
+        g.inner.pin_invalidated()
     }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_pin_guard_can_attempt(ptr: *const DmPinAttemptGuard) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|g| g.inner.can_attempt())
-}
+    dm_lan_pin_guard_failed_attempts(ptr: DmPinAttemptGuard) -> u32 = 0 => |g| { g.inner.failed_attempts() }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_pin_guard_is_locked_out(ptr: *const DmPinAttemptGuard) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|g| g.inner.is_locked_out())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_pin_guard_pin_invalidated(ptr: *const DmPinAttemptGuard) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|g| g.inner.pin_invalidated())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_pin_guard_failed_attempts(ptr: *const DmPinAttemptGuard) -> u32 {
-    unsafe { ptr.as_ref() }.map_or(0, |g| g.inner.failed_attempts())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_pin_guard_cooldown_remaining_ns(
-    ptr: *const DmPinAttemptGuard,
-) -> u64 {
-    unsafe { ptr.as_ref() }.map_or(0, |g| g.inner.cooldown_remaining_ns())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_pin_guard_record_failure(ptr: *const DmPinAttemptGuard) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|g| g.inner.record_failure())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_pin_guard_record_success(ptr: *const DmPinAttemptGuard) {
-    if let Some(g) = unsafe { ptr.as_ref() } {
-        g.inner.record_success();
+    dm_lan_pin_guard_cooldown_remaining_ns(ptr: DmPinAttemptGuard) -> u64 = 0 => |g| {
+        g.inner.cooldown_remaining_ns()
     }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_pin_guard_reset_for_new_pin(ptr: *const DmPinAttemptGuard) {
-    if let Some(g) = unsafe { ptr.as_ref() } {
+    dm_lan_pin_guard_record_failure(ptr: DmPinAttemptGuard) -> bool = false => |g| { g.inner.record_failure() }
+
+    dm_lan_pin_guard_record_success(ptr: DmPinAttemptGuard) -> () = () => |g| { g.inner.record_success(); }
+
+    dm_lan_pin_guard_reset_for_new_pin(ptr: DmPinAttemptGuard) -> () = () => |g| {
         g.inner.reset_for_new_pin();
     }
 }
@@ -954,49 +927,26 @@ pub unsafe extern "C" fn dm_lan_handshake_new(
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_handshake_free(ptr: *mut DmLanHandshake) {
-    if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
-    }
+dm_free_fn! {
+    dm_lan_handshake_free(DmLanHandshake),
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_handshake_start(ptr: *mut DmLanHandshake) {
-    if let Some(h) = unsafe { ptr.as_mut() } {
-        h.inner.start();
-    }
-}
+dm_handle_mut! {
+    dm_lan_handshake_start(ptr: DmLanHandshake) -> () = () => |h| { h.inner.start(); }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_handshake_pump(ptr: *mut DmLanHandshake) {
-    if let Some(h) = unsafe { ptr.as_mut() } {
-        h.inner.pump(&mut h.io);
-    }
-}
+    dm_lan_handshake_pump(ptr: DmLanHandshake) -> () = () => |h| { h.inner.pump(&mut h.io); }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_handshake_abort(ptr: *mut DmLanHandshake, err: u8) {
-    if let Some(h) = unsafe { ptr.as_mut() } {
+    dm_lan_handshake_abort(ptr: DmLanHandshake, err: u8) -> () = () => |h| {
         h.inner.abort(handshake_error_from_u8(err));
     }
+
+    dm_lan_handshake_cancel_pin_session(ptr: DmLanHandshake) -> () = () => |h| { h.inner.cancel_pin_session(); }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_handshake_cancel_pin_session(ptr: *mut DmLanHandshake) {
-    if let Some(h) = unsafe { ptr.as_mut() } {
-        h.inner.cancel_pin_session();
-    }
-}
+dm_handle_const! {
+    dm_lan_handshake_state(ptr: DmLanHandshake) -> u8 = 0 => |h| { h.inner.state() as u8 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_handshake_state(ptr: *const DmLanHandshake) -> u8 {
-    unsafe { ptr.as_ref() }.map_or(0, |h| h.inner.state() as u8)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_handshake_error(ptr: *const DmLanHandshake) -> u8 {
-    unsafe { ptr.as_ref() }.map_or(0, |h| h.inner.error() as u8)
+    dm_lan_handshake_error(ptr: DmLanHandshake) -> u8 = 0 => |h| { h.inner.error() as u8 }
 }
 
 #[no_mangle]
@@ -1066,11 +1016,8 @@ pub unsafe extern "C" fn dm_lan_encrypted_io_new(
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_encrypted_io_free(ptr: *mut DmEncryptedByteIo) {
-    if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
-    }
+dm_free_fn! {
+    dm_lan_encrypted_io_free(DmEncryptedByteIo),
 }
 
 #[no_mangle]
@@ -1172,36 +1119,24 @@ pub unsafe extern "C" fn dm_lan_encrypted_io_write_with_completion(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_encrypted_io_cancel(ptr: *mut DmEncryptedByteIo) {
-    if let Some(e) = unsafe { ptr.as_mut() } {
-        e.inner.cancel();
+dm_handle_mut! {
+    dm_lan_encrypted_io_cancel(ptr: DmEncryptedByteIo) -> () = () => |e| { e.inner.cancel(); }
+
+    dm_lan_encrypted_io_flush_tx(ptr: DmEncryptedByteIo) -> u8 = 3 => |e| {
+        io_status_to_u8(e.inner.flush_tx())
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_encrypted_io_flush_tx(ptr: *mut DmEncryptedByteIo) -> u8 {
-    unsafe { ptr.as_mut() }.map_or(3, |e| io_status_to_u8(e.inner.flush_tx()))
-}
+dm_handle_const! {
+    dm_lan_encrypted_io_has_pending_tx(ptr: DmEncryptedByteIo) -> bool = false => |e| {
+        e.inner.has_pending_tx()
+    }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_encrypted_io_has_pending_tx(ptr: *const DmEncryptedByteIo) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|e| e.inner.has_pending_tx())
-}
+    dm_lan_encrypted_io_failed(ptr: DmEncryptedByteIo) -> bool = false => |e| { e.inner.failed() }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_encrypted_io_failed(ptr: *const DmEncryptedByteIo) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|e| e.inner.failed())
-}
+    dm_lan_encrypted_io_tx_record_seq(ptr: DmEncryptedByteIo) -> u64 = 0 => |e| { e.inner.tx_record_seq() }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_encrypted_io_tx_record_seq(ptr: *const DmEncryptedByteIo) -> u64 {
-    unsafe { ptr.as_ref() }.map_or(0, |e| e.inner.tx_record_seq())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_encrypted_io_rx_record_seq(ptr: *const DmEncryptedByteIo) -> u64 {
-    unsafe { ptr.as_ref() }.map_or(0, |e| e.inner.rx_record_seq())
+    dm_lan_encrypted_io_rx_record_seq(ptr: DmEncryptedByteIo) -> u64 = 0 => |e| { e.inner.rx_record_seq() }
 }
 
 // DeviceTransportArbiter
@@ -1238,11 +1173,8 @@ pub extern "C" fn dm_lan_arbiter_new() -> *mut DmDeviceTransportArbiter {
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_arbiter_free(ptr: *mut DmDeviceTransportArbiter) {
-    if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
-    }
+dm_free_fn! {
+    dm_lan_arbiter_free(DmDeviceTransportArbiter),
 }
 
 #[no_mangle]
@@ -1377,48 +1309,90 @@ pub struct DmLanVideoShardHeader {
     pub block_payload_bytes: u16,
 }
 
-impl From<LanVideoShardHeader> for DmLanVideoShardHeader {
-    fn from(h: LanVideoShardHeader) -> Self {
-        Self {
-            magic: h.magic,
-            version: h.version,
-            flags: h.flags,
-            session_nonce: h.session_nonce,
-            video_stream_id: h.video_stream_id,
-            frame_seq: h.frame_seq,
-            shard_index: h.shard_index,
-            data_shards: h.data_shards,
-            parity_shards: h.parity_shards,
-            key_epoch: h.key_epoch,
-            frame_total_bytes: h.frame_total_bytes,
-            timestamp_us: h.timestamp_us,
-            block_index: h.block_index,
-            block_total: h.block_total,
-            block_payload_bytes: h.block_payload_bytes,
-        }
-    }
-}
-
-impl From<DmLanVideoShardHeader> for LanVideoShardHeader {
-    fn from(h: DmLanVideoShardHeader) -> Self {
-        Self {
-            magic: h.magic,
-            version: h.version,
-            flags: h.flags,
-            session_nonce: h.session_nonce,
-            video_stream_id: h.video_stream_id,
-            frame_seq: h.frame_seq,
-            shard_index: h.shard_index,
-            data_shards: h.data_shards,
-            parity_shards: h.parity_shards,
-            key_epoch: h.key_epoch,
-            frame_total_bytes: h.frame_total_bytes,
-            timestamp_us: h.timestamp_us,
-            block_index: h.block_index,
-            block_total: h.block_total,
-            block_payload_bytes: h.block_payload_bytes,
-        }
-    }
+dm_from_fields! {
+    LanVideoShardHeader => DmLanVideoShardHeader |h| {
+        magic,
+        version,
+        flags,
+        session_nonce,
+        video_stream_id,
+        frame_seq,
+        shard_index,
+        data_shards,
+        parity_shards,
+        key_epoch,
+        frame_total_bytes,
+        timestamp_us,
+        block_index,
+        block_total,
+        block_payload_bytes,
+    },
+    DmLanVideoShardHeader => LanVideoShardHeader |h| {
+        magic,
+        version,
+        flags,
+        session_nonce,
+        video_stream_id,
+        frame_seq,
+        shard_index,
+        data_shards,
+        parity_shards,
+        key_epoch,
+        frame_total_bytes,
+        timestamp_us,
+        block_index,
+        block_total,
+        block_payload_bytes,
+    },
+    LanTransportStats => DmLanTransportStats |s| {
+        received_shards,
+        expected_shards,
+        duplicate_shards,
+        rejected_shards,
+        accepted_datagrams,
+        accepted_bytes,
+        accepted_data_bytes,
+        accepted_fec_bytes,
+        completed_frames,
+        fast_path_frames,
+        fec_recovered_frames,
+        unrecoverable_frames,
+        jitter_us,
+    },
+    LanUdpAudioHeader => DmLanUdpAudioHeader |h| {
+        magic,
+        version,
+        flags,
+        key_epoch,
+        channels,
+        reserved,
+        sample_rate_hz,
+        seq,
+        timestamp_us,
+        payload_bytes,
+        reserved2,
+    },
+    DmLanUdpAudioHeader => LanUdpAudioHeader |h| {
+        magic,
+        version,
+        flags,
+        key_epoch,
+        channels,
+        reserved,
+        sample_rate_hz,
+        seq,
+        timestamp_us,
+        payload_bytes,
+        reserved2,
+    },
+    LanUdpAudioStats => DmLanUdpAudioStats |s| {
+        accepted_datagrams,
+        rejected_datagrams,
+        emitted_frames,
+        duplicates_dropped,
+        recovered_frames,
+        timeout_flushes,
+    },
 }
 
 #[no_mangle]
@@ -1544,56 +1518,36 @@ pub unsafe extern "C" fn dm_lan_video_fragmenter_new(
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_video_fragmenter_free(ptr: *mut DmLanVideoFragmenter) {
-    if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
+dm_free_fn! {
+    dm_lan_video_fragmenter_free(DmLanVideoFragmenter),
+}
+
+dm_handle_mut! {
+    dm_lan_video_fragmenter_update_stream(
+        ptr: DmLanVideoFragmenter,
+        video_stream_id: u32,
+        key_epoch: u8,
+    ) -> () = () => |f| { f.inner.update_stream(video_stream_id, key_epoch); }
+
+    dm_lan_video_fragmenter_set_max_shard_payload(
+        ptr: DmLanVideoFragmenter,
+        max_shard_payload: usize,
+    ) -> () = () => |f| { f.inner.set_max_shard_payload(max_shard_payload); }
+
+    dm_lan_video_fragmenter_set_multi_block_enabled(
+        ptr: DmLanVideoFragmenter,
+        enabled: bool,
+    ) -> () = () => |f| { f.inner.set_multi_block_enabled(enabled); }
+}
+
+dm_handle_const! {
+    dm_lan_video_fragmenter_multi_block_enabled(ptr: DmLanVideoFragmenter) -> bool = false => |f| {
+        f.inner.multi_block_enabled()
     }
-}
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_video_fragmenter_update_stream(
-    ptr: *mut DmLanVideoFragmenter,
-    video_stream_id: u32,
-    key_epoch: u8,
-) {
-    if let Some(f) = unsafe { ptr.as_mut() } {
-        f.inner.update_stream(video_stream_id, key_epoch);
+    dm_lan_video_fragmenter_max_udp_frame_bytes(ptr: DmLanVideoFragmenter) -> usize = 0 => |f| {
+        f.inner.max_udp_frame_bytes()
     }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_video_fragmenter_set_max_shard_payload(
-    ptr: *mut DmLanVideoFragmenter,
-    max_shard_payload: usize,
-) {
-    if let Some(f) = unsafe { ptr.as_mut() } {
-        f.inner.set_max_shard_payload(max_shard_payload);
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_video_fragmenter_set_multi_block_enabled(
-    ptr: *mut DmLanVideoFragmenter,
-    enabled: bool,
-) {
-    if let Some(f) = unsafe { ptr.as_mut() } {
-        f.inner.set_multi_block_enabled(enabled);
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_video_fragmenter_multi_block_enabled(
-    ptr: *const DmLanVideoFragmenter,
-) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|f| f.inner.multi_block_enabled())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_video_fragmenter_max_udp_frame_bytes(
-    ptr: *const DmLanVideoFragmenter,
-) -> usize {
-    unsafe { ptr.as_ref() }.map_or(0, |f| f.inner.max_udp_frame_bytes())
 }
 
 #[no_mangle]
@@ -1677,26 +1631,6 @@ pub struct DmLanTransportStats {
     pub jitter_us: u32,
 }
 
-impl From<LanTransportStats> for DmLanTransportStats {
-    fn from(s: LanTransportStats) -> Self {
-        Self {
-            received_shards: s.received_shards,
-            expected_shards: s.expected_shards,
-            duplicate_shards: s.duplicate_shards,
-            rejected_shards: s.rejected_shards,
-            accepted_datagrams: s.accepted_datagrams,
-            accepted_bytes: s.accepted_bytes,
-            accepted_data_bytes: s.accepted_data_bytes,
-            accepted_fec_bytes: s.accepted_fec_bytes,
-            completed_frames: s.completed_frames,
-            fast_path_frames: s.fast_path_frames,
-            fec_recovered_frames: s.fec_recovered_frames,
-            unrecoverable_frames: s.unrecoverable_frames,
-            jitter_us: s.jitter_us,
-        }
-    }
-}
-
 pub struct DmLanVideoReassembler {
     inner: LanVideoReassembler,
 }
@@ -1717,44 +1651,31 @@ pub unsafe extern "C" fn dm_lan_video_reassembler_new(
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_video_reassembler_free(ptr: *mut DmLanVideoReassembler) {
-    if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
+dm_free_fn! {
+    dm_lan_video_reassembler_free(DmLanVideoReassembler),
+}
+
+dm_handle_mut! {
+    dm_lan_video_reassembler_reset_stream(
+        ptr: DmLanVideoReassembler,
+        video_stream_id: u32,
+        key_epoch: u8,
+    ) -> () = () => |r| { r.inner.reset_stream(video_stream_id, key_epoch); }
+
+    dm_lan_video_reassembler_set_reorder_grace_us(
+        ptr: DmLanVideoReassembler,
+        grace_us: u64,
+    ) -> () = () => |r| { r.inner.set_reorder_grace_us(grace_us); }
+}
+
+dm_handle_const! {
+    dm_lan_video_reassembler_reorder_grace_us(ptr: DmLanVideoReassembler) -> u64 = 0 => |r| {
+        r.inner.reorder_grace_us()
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_video_reassembler_reset_stream(
-    ptr: *mut DmLanVideoReassembler,
-    video_stream_id: u32,
-    key_epoch: u8,
-) {
-    if let Some(r) = unsafe { ptr.as_mut() } {
-        r.inner.reset_stream(video_stream_id, key_epoch);
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_video_reassembler_set_reorder_grace_us(
-    ptr: *mut DmLanVideoReassembler,
-    grace_us: u64,
-) {
-    if let Some(r) = unsafe { ptr.as_mut() } {
-        r.inner.set_reorder_grace_us(grace_us);
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_video_reassembler_reorder_grace_us(
-    ptr: *const DmLanVideoReassembler,
-) -> u64 {
-    unsafe { ptr.as_ref() }.map_or(0, |r| r.inner.reorder_grace_us())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_video_reassembler_note_tcp_frame(ptr: *mut DmLanVideoReassembler) {
-    if let Some(r) = unsafe { ptr.as_mut() } {
+dm_handle_mut! {
+    dm_lan_video_reassembler_note_tcp_frame(ptr: DmLanVideoReassembler) -> () = () => |r| {
         r.inner.note_tcp_frame();
     }
 }
@@ -1811,16 +1732,15 @@ pub unsafe extern "C" fn dm_lan_video_reassembler_feed_datagram(
     res.status as u8
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_video_reassembler_expire_stale_frames(
-    ptr: *mut DmLanVideoReassembler,
-    now_us: u64,
-    target_frame_interval_us: u64,
-) -> bool {
-    unsafe { ptr.as_mut() }.is_some_and(|r| {
+dm_handle_mut! {
+    dm_lan_video_reassembler_expire_stale_frames(
+        ptr: DmLanVideoReassembler,
+        now_us: u64,
+        target_frame_interval_us: u64,
+    ) -> bool = false => |r| {
         r.inner
             .expire_stale_frames(now_us, target_frame_interval_us)
-    })
+    }
 }
 
 #[no_mangle]
@@ -1862,11 +1782,10 @@ pub unsafe extern "C" fn dm_lan_video_reassembler_stats(
     unsafe { ptr.as_ref() }.map_or_else(DmLanTransportStats::default, |r| (*r.inner.stats()).into())
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_video_reassembler_has_window_samples(
-    ptr: *const DmLanVideoReassembler,
-) -> bool {
-    unsafe { ptr.as_ref() }.is_some_and(|r| r.inner.has_window_samples())
+dm_handle_const! {
+    dm_lan_video_reassembler_has_window_samples(ptr: DmLanVideoReassembler) -> bool = false => |r| {
+        r.inner.has_window_samples()
+    }
 }
 
 #[no_mangle]
@@ -1896,11 +1815,8 @@ pub extern "C" fn dm_lan_abr_new(
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_abr_free(ptr: *mut DmLanAbrController) {
-    if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
-    }
+dm_free_fn! {
+    dm_lan_abr_free(DmLanAbrController),
 }
 
 #[no_mangle]
@@ -1914,29 +1830,19 @@ pub unsafe extern "C" fn dm_lan_abr_update(
     a.inner.update(&(*f).into())
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_abr_set_max_bitrate_kbps(
-    ptr: *mut DmLanAbrController,
-    max_bitrate_kbps: u32,
-) {
-    if let Some(a) = unsafe { ptr.as_mut() } {
-        a.inner.set_max_bitrate_kbps(max_bitrate_kbps);
-    }
+dm_handle_mut! {
+    dm_lan_abr_set_max_bitrate_kbps(
+        ptr: DmLanAbrController,
+        max_bitrate_kbps: u32,
+    ) -> () = () => |a| { a.inner.set_max_bitrate_kbps(max_bitrate_kbps); }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_abr_target_bitrate_kbps(ptr: *const DmLanAbrController) -> u32 {
-    unsafe { ptr.as_ref() }.map_or(0, |a| a.inner.target_bitrate_kbps())
-}
+dm_handle_const! {
+    dm_lan_abr_target_bitrate_kbps(ptr: DmLanAbrController) -> u32 = 0 => |a| { a.inner.target_bitrate_kbps() }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_abr_min_bitrate_kbps(ptr: *const DmLanAbrController) -> u32 {
-    unsafe { ptr.as_ref() }.map_or(0, |a| a.inner.min_bitrate_kbps())
-}
+    dm_lan_abr_min_bitrate_kbps(ptr: DmLanAbrController) -> u32 = 0 => |a| { a.inner.min_bitrate_kbps() }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_abr_max_bitrate_kbps(ptr: *const DmLanAbrController) -> u32 {
-    unsafe { ptr.as_ref() }.map_or(0, |a| a.inner.max_bitrate_kbps())
+    dm_lan_abr_max_bitrate_kbps(ptr: DmLanAbrController) -> u32 = 0 => |a| { a.inner.max_bitrate_kbps() }
 }
 
 // LAN UDP Audio
@@ -1954,42 +1860,6 @@ pub struct DmLanUdpAudioHeader {
     pub timestamp_us: u64,
     pub payload_bytes: u16,
     pub reserved2: u16,
-}
-
-impl From<LanUdpAudioHeader> for DmLanUdpAudioHeader {
-    fn from(h: LanUdpAudioHeader) -> Self {
-        Self {
-            magic: h.magic,
-            version: h.version,
-            flags: h.flags,
-            key_epoch: h.key_epoch,
-            channels: h.channels,
-            reserved: h.reserved,
-            sample_rate_hz: h.sample_rate_hz,
-            seq: h.seq,
-            timestamp_us: h.timestamp_us,
-            payload_bytes: h.payload_bytes,
-            reserved2: h.reserved2,
-        }
-    }
-}
-
-impl From<DmLanUdpAudioHeader> for LanUdpAudioHeader {
-    fn from(h: DmLanUdpAudioHeader) -> Self {
-        Self {
-            magic: h.magic,
-            version: h.version,
-            flags: h.flags,
-            key_epoch: h.key_epoch,
-            channels: h.channels,
-            reserved: h.reserved,
-            sample_rate_hz: h.sample_rate_hz,
-            seq: h.seq,
-            timestamp_us: h.timestamp_us,
-            payload_bytes: h.payload_bytes,
-            reserved2: h.reserved2,
-        }
-    }
 }
 
 #[no_mangle]
@@ -2090,19 +1960,6 @@ pub struct DmLanUdpAudioStats {
     pub timeout_flushes: u64,
 }
 
-impl From<LanUdpAudioStats> for DmLanUdpAudioStats {
-    fn from(s: LanUdpAudioStats) -> Self {
-        Self {
-            accepted_datagrams: s.accepted_datagrams,
-            rejected_datagrams: s.rejected_datagrams,
-            emitted_frames: s.emitted_frames,
-            duplicates_dropped: s.duplicates_dropped,
-            recovered_frames: s.recovered_frames,
-            timeout_flushes: s.timeout_flushes,
-        }
-    }
-}
-
 pub struct DmLanUdpAudioReceiver {
     inner: LanUdpAudioReceiver,
 }
@@ -2122,19 +1979,12 @@ pub unsafe extern "C" fn dm_lan_audio_receiver_new(
     }))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_audio_receiver_free(ptr: *mut DmLanUdpAudioReceiver) {
-    if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
-    }
+dm_free_fn! {
+    dm_lan_audio_receiver_free(DmLanUdpAudioReceiver),
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_audio_receiver_reset(
-    ptr: *mut DmLanUdpAudioReceiver,
-    key_epoch: u8,
-) {
-    if let Some(r) = unsafe { ptr.as_mut() } {
+dm_handle_mut! {
+    dm_lan_audio_receiver_reset(ptr: DmLanUdpAudioReceiver, key_epoch: u8) -> () = () => |r| {
         r.inner.reset(key_epoch);
     }
 }
@@ -2225,7 +2075,6 @@ pub unsafe extern "C" fn dm_lan_audio_receiver_stats(
     unsafe { ptr.as_ref() }.map_or_else(DmLanUdpAudioStats::default, |r| (*r.inner.stats()).into())
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dm_lan_audio_receiver_key_epoch(ptr: *const DmLanUdpAudioReceiver) -> u8 {
-    unsafe { ptr.as_ref() }.map_or(0, |r| r.inner.key_epoch())
+dm_handle_const! {
+    dm_lan_audio_receiver_key_epoch(ptr: DmLanUdpAudioReceiver) -> u8 = 0 => |r| { r.inner.key_epoch() }
 }

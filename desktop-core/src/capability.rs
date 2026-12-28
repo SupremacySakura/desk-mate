@@ -192,6 +192,34 @@ impl CapabilityAssessment {
     }
 }
 
+impl CapabilityAssessment {
+    fn transport_not_connected(feature: FeatureKind, ts: u64) -> Self {
+        Self::new(
+            feature,
+            CapabilityState::PendingCheck,
+            "TRANSPORT_NOT_CONNECTED",
+            "尚未建立与目标设备的连接",
+            "连接设备后重新检测",
+            ResponsibilitySide::Both,
+            EvidenceSource::RuntimeTransport,
+            ts,
+        )
+    }
+
+    fn ready(feature: FeatureKind, reason_text: &str, ts: u64) -> Self {
+        Self::new(
+            feature,
+            CapabilityState::Ready,
+            "OK",
+            reason_text,
+            "开始使用",
+            ResponsibilitySide::None,
+            EvidenceSource::CompositeMatrix,
+            ts,
+        )
+    }
+}
+
 /// Raw facts collected across Host × Client × Transport × Permissions × Probes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CapabilityProbeInput {
@@ -381,28 +409,10 @@ fn eval_extended(input: &CapabilityProbeInput) -> CapabilityAssessment {
     }
 
     if input.active_transport == TransportKind::None {
-        return CapabilityAssessment::new(
-            FeatureKind::WorkModeExtended,
-            CapabilityState::PendingCheck,
-            "TRANSPORT_NOT_CONNECTED",
-            "尚未建立与目标设备的连接",
-            "连接设备后重新检测",
-            ResponsibilitySide::Both,
-            EvidenceSource::RuntimeTransport,
-            ts,
-        );
+        return CapabilityAssessment::transport_not_connected(FeatureKind::WorkModeExtended, ts);
     }
 
-    CapabilityAssessment::new(
-        FeatureKind::WorkModeExtended,
-        CapabilityState::Ready,
-        "OK",
-        "扩展副屏条件已就绪",
-        "开始使用",
-        ResponsibilitySide::None,
-        EvidenceSource::CompositeMatrix,
-        ts,
-    )
+    CapabilityAssessment::ready(FeatureKind::WorkModeExtended, "扩展副屏条件已就绪", ts)
 }
 
 fn eval_mirror(input: &CapabilityProbeInput) -> CapabilityAssessment {
@@ -447,27 +457,9 @@ fn eval_mirror(input: &CapabilityProbeInput) -> CapabilityAssessment {
         );
     }
     if input.active_transport == TransportKind::None {
-        return CapabilityAssessment::new(
-            FeatureKind::WorkModeMirror,
-            CapabilityState::PendingCheck,
-            "TRANSPORT_NOT_CONNECTED",
-            "尚未建立与目标设备的连接",
-            "连接设备后重新检测",
-            ResponsibilitySide::Both,
-            EvidenceSource::RuntimeTransport,
-            ts,
-        );
+        return CapabilityAssessment::transport_not_connected(FeatureKind::WorkModeMirror, ts);
     }
-    CapabilityAssessment::new(
-        FeatureKind::WorkModeMirror,
-        CapabilityState::Ready,
-        "OK",
-        "镜像主屏条件已就绪",
-        "开始使用",
-        ResponsibilitySide::None,
-        EvidenceSource::CompositeMatrix,
-        ts,
-    )
+    CapabilityAssessment::ready(FeatureKind::WorkModeMirror, "镜像主屏条件已就绪", ts)
 }
 
 fn eval_input_share(input: &CapabilityProbeInput) -> CapabilityAssessment {
@@ -665,14 +657,9 @@ fn eval_input_share(input: &CapabilityProbeInput) -> CapabilityAssessment {
         );
     }
 
-    CapabilityAssessment::new(
+    CapabilityAssessment::ready(
         FeatureKind::WorkModeInputShare,
-        CapabilityState::Ready,
-        "OK",
         "键鼠共享条件已就绪，可通过快捷键安全切入与取回",
-        "开始使用",
-        ResponsibilitySide::None,
-        EvidenceSource::CompositeMatrix,
         ts,
     )
 }
@@ -693,25 +680,14 @@ fn eval_keyboard_trackpad(input: &CapabilityProbeInput) -> CapabilityAssessment 
         );
     }
     if input.active_transport == TransportKind::None {
-        return CapabilityAssessment::new(
+        return CapabilityAssessment::transport_not_connected(
             FeatureKind::WorkModeKeyboardTrackpad,
-            CapabilityState::PendingCheck,
-            "TRANSPORT_NOT_CONNECTED",
-            "尚未建立与目标设备的连接",
-            "连接设备后重新检测",
-            ResponsibilitySide::Both,
-            EvidenceSource::RuntimeTransport,
             ts,
         );
     }
-    CapabilityAssessment::new(
+    CapabilityAssessment::ready(
         FeatureKind::WorkModeKeyboardTrackpad,
-        CapabilityState::Ready,
-        "OK",
         "键盘与触控板条件已就绪",
-        "开始使用",
-        ResponsibilitySide::None,
-        EvidenceSource::CompositeMatrix,
         ts,
     )
 }
@@ -759,25 +735,14 @@ fn eval_drawing_tablet(input: &CapabilityProbeInput) -> CapabilityAssessment {
         );
     }
     if input.active_transport == TransportKind::None {
-        return CapabilityAssessment::new(
+        return CapabilityAssessment::transport_not_connected(
             FeatureKind::WorkModeDrawingTablet,
-            CapabilityState::PendingCheck,
-            "TRANSPORT_NOT_CONNECTED",
-            "尚未建立与目标设备的连接",
-            "连接设备后重新检测",
-            ResponsibilitySide::Both,
-            EvidenceSource::RuntimeTransport,
             ts,
         );
     }
-    CapabilityAssessment::new(
+    CapabilityAssessment::ready(
         FeatureKind::WorkModeDrawingTablet,
-        CapabilityState::Ready,
-        "OK",
         "数位板模式条件已就绪",
-        "开始使用",
-        ResponsibilitySide::None,
-        EvidenceSource::CompositeMatrix,
         ts,
     )
 }
@@ -838,16 +803,7 @@ fn eval_hidpi(
             ts,
         );
     }
-    CapabilityAssessment::new(
-        FeatureKind::DisplayHiDpi,
-        CapabilityState::Ready,
-        "OK",
-        "支持 HiDPI 显示",
-        "开始使用",
-        ResponsibilitySide::None,
-        EvidenceSource::CompositeMatrix,
-        ts,
-    )
+    CapabilityAssessment::ready(FeatureKind::DisplayHiDpi, "支持 HiDPI 显示", ts)
 }
 
 fn eval_hdr10(input: &CapabilityProbeInput) -> CapabilityAssessment {
@@ -900,16 +856,7 @@ fn eval_hdr10(input: &CapabilityProbeInput) -> CapabilityAssessment {
             ts,
         );
     }
-    CapabilityAssessment::new(
-        FeatureKind::DisplayHdr10,
-        CapabilityState::Ready,
-        "OK",
-        "当前组合支持 HDR10 显示",
-        "开始使用",
-        ResponsibilitySide::None,
-        EvidenceSource::CompositeMatrix,
-        ts,
-    )
+    CapabilityAssessment::ready(FeatureKind::DisplayHdr10, "当前组合支持 HDR10 显示", ts)
 }
 
 fn eval_stylus(input: &CapabilityProbeInput) -> CapabilityAssessment {
@@ -968,27 +915,9 @@ fn eval_stylus(input: &CapabilityProbeInput) -> CapabilityAssessment {
         );
     }
     if input.active_transport == TransportKind::None {
-        return CapabilityAssessment::new(
-            FeatureKind::StylusPen,
-            CapabilityState::PendingCheck,
-            "TRANSPORT_NOT_CONNECTED",
-            "尚未建立与目标设备的连接",
-            "连接设备后重新检测",
-            ResponsibilitySide::Both,
-            EvidenceSource::RuntimeTransport,
-            ts,
-        );
+        return CapabilityAssessment::transport_not_connected(FeatureKind::StylusPen, ts);
     }
-    CapabilityAssessment::new(
-        FeatureKind::StylusPen,
-        CapabilityState::Ready,
-        "OK",
-        "手写笔能力已就绪",
-        "开始使用",
-        ResponsibilitySide::None,
-        EvidenceSource::CompositeMatrix,
-        ts,
-    )
+    CapabilityAssessment::ready(FeatureKind::StylusPen, "手写笔能力已就绪", ts)
 }
 
 fn eval_audio_output(input: &CapabilityProbeInput) -> CapabilityAssessment {
@@ -1006,27 +935,9 @@ fn eval_audio_output(input: &CapabilityProbeInput) -> CapabilityAssessment {
         );
     }
     if input.active_transport == TransportKind::None {
-        return CapabilityAssessment::new(
-            FeatureKind::AudioOutput,
-            CapabilityState::PendingCheck,
-            "TRANSPORT_NOT_CONNECTED",
-            "尚未建立与目标设备的连接",
-            "连接设备后重新检测",
-            ResponsibilitySide::Both,
-            EvidenceSource::RuntimeTransport,
-            ts,
-        );
+        return CapabilityAssessment::transport_not_connected(FeatureKind::AudioOutput, ts);
     }
-    CapabilityAssessment::new(
-        FeatureKind::AudioOutput,
-        CapabilityState::Ready,
-        "OK",
-        "音频输出已就绪",
-        "开始使用",
-        ResponsibilitySide::None,
-        EvidenceSource::CompositeMatrix,
-        ts,
-    )
+    CapabilityAssessment::ready(FeatureKind::AudioOutput, "音频输出已就绪", ts)
 }
 
 fn eval_mic_uplink(input: &CapabilityProbeInput) -> CapabilityAssessment {
@@ -1071,27 +982,9 @@ fn eval_mic_uplink(input: &CapabilityProbeInput) -> CapabilityAssessment {
         );
     }
     if input.active_transport == TransportKind::None {
-        return CapabilityAssessment::new(
-            FeatureKind::MicUplink,
-            CapabilityState::PendingCheck,
-            "TRANSPORT_NOT_CONNECTED",
-            "尚未建立与目标设备的连接",
-            "连接设备后重新检测",
-            ResponsibilitySide::Both,
-            EvidenceSource::RuntimeTransport,
-            ts,
-        );
+        return CapabilityAssessment::transport_not_connected(FeatureKind::MicUplink, ts);
     }
-    CapabilityAssessment::new(
-        FeatureKind::MicUplink,
-        CapabilityState::Ready,
-        "OK",
-        "麦克风上行已就绪",
-        "开始使用",
-        ResponsibilitySide::None,
-        EvidenceSource::CompositeMatrix,
-        ts,
-    )
+    CapabilityAssessment::ready(FeatureKind::MicUplink, "麦克风上行已就绪", ts)
 }
 
 fn eval_clipboard(input: &CapabilityProbeInput) -> CapabilityAssessment {
@@ -1112,27 +1005,9 @@ fn eval_clipboard(input: &CapabilityProbeInput) -> CapabilityAssessment {
         );
     }
     if input.active_transport == TransportKind::None {
-        return CapabilityAssessment::new(
-            FeatureKind::ClipboardSync,
-            CapabilityState::PendingCheck,
-            "TRANSPORT_NOT_CONNECTED",
-            "尚未建立与目标设备的连接",
-            "连接设备后重新检测",
-            ResponsibilitySide::Both,
-            EvidenceSource::RuntimeTransport,
-            ts,
-        );
+        return CapabilityAssessment::transport_not_connected(FeatureKind::ClipboardSync, ts);
     }
-    CapabilityAssessment::new(
-        FeatureKind::ClipboardSync,
-        CapabilityState::Ready,
-        "OK",
-        "文本剪贴板同步已就绪",
-        "开始使用",
-        ResponsibilitySide::None,
-        EvidenceSource::CompositeMatrix,
-        ts,
-    )
+    CapabilityAssessment::ready(FeatureKind::ClipboardSync, "文本剪贴板同步已就绪", ts)
 }
 
 fn eval_natural_edge_crossing(
@@ -1198,16 +1073,7 @@ fn eval_readiness_feedback(input: &CapabilityProbeInput) -> CapabilityAssessment
         );
     }
     if input.active_transport == TransportKind::None {
-        return CapabilityAssessment::new(
-            FeatureKind::ReadinessFeedback,
-            CapabilityState::PendingCheck,
-            "TRANSPORT_NOT_CONNECTED",
-            "尚未建立与目标设备的连接",
-            "连接设备后重新检测",
-            ResponsibilitySide::Both,
-            EvidenceSource::RuntimeTransport,
-            ts,
-        );
+        return CapabilityAssessment::transport_not_connected(FeatureKind::ReadinessFeedback, ts);
     }
     CapabilityAssessment::new(
         FeatureKind::ReadinessFeedback,

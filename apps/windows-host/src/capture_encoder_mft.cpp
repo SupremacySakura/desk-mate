@@ -1,4 +1,5 @@
 #include "capture_encoder_internal.hpp"
+#include "host_util.hpp"
 #include "deskmate/windows/color_convert.hpp"
 
 #include <algorithm>
@@ -441,32 +442,11 @@ bool try_configure_mft_types(
 }
 
 std::string wide_to_utf8(const wchar_t* text) {
-  if (text == nullptr || text[0] == L'\0') {
-    return {};
-  }
-  const int needed =
-      WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
-  if (needed <= 1) {
-    return {};
-  }
-  std::string out(static_cast<std::size_t>(needed - 1), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, text, -1, out.data(), needed, nullptr,
-                      nullptr);
-  return out;
+  return host_util::wide_to_utf8_cstr(text);
 }
 
 std::wstring utf8_to_wide(const std::string& text) {
-  if (text.empty()) {
-    return {};
-  }
-  const int needed =
-      MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
-  if (needed <= 1) {
-    return {};
-  }
-  std::wstring out(static_cast<std::size_t>(needed - 1), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, out.data(), needed);
-  return out;
+  return host_util::utf8_to_wide_cstr(text);
 }
 
 std::uint32_t stable_display_id(const std::string& device_name,

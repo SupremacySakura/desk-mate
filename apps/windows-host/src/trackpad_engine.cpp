@@ -1,4 +1,5 @@
 #include "deskmate/windows/trackpad_engine.hpp"
+#include "host_util.hpp"
 #include "deskmate_desktop_core.h"
 
 #include <algorithm>
@@ -17,24 +18,8 @@ constexpr double kMomentumStartThresholdUnitsPerS = 60.0;
 constexpr double kMomentumStopThresholdUnitsPerS = 18.0;
 constexpr double kMomentumDecayPerStep = 0.93;
 
-std::uint64_t seconds_to_us(double seconds) noexcept {
-  if (!std::isfinite(seconds) || seconds <= 0.0) {
-    return 0;
-  }
-  return static_cast<std::uint64_t>(std::llround(seconds * 1.0e6));
-}
-
-std::int32_t to_dm_mode(MultiFingerGestureMode mode) noexcept {
-  switch (mode) {
-    case MultiFingerGestureMode::ThreeOrFourFingers:
-      return DM_GESTURE_MODE_THREE_OR_FOUR;
-    case MultiFingerGestureMode::ThreeFingers:
-      return DM_GESTURE_MODE_THREE_ONLY;
-    case MultiFingerGestureMode::FourFingers:
-      return DM_GESTURE_MODE_FOUR_ONLY;
-  }
-  return DM_GESTURE_MODE_THREE_OR_FOUR;
-}
+using host_util::seconds_to_us;
+using host_util::to_dm_mode;
 
 std::uint16_t modifier_bit_for_hid(std::uint32_t hid_usage) noexcept {
   switch (hid_usage) {

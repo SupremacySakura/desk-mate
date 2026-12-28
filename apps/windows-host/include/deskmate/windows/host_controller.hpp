@@ -362,6 +362,31 @@ class HostController {
     std::atomic<bool> disconnect_requested{false};
     std::atomic<bool> reconnect_requested{false};
     std::atomic<bool> finished{false};
+
+    void reset_capture_negotiation_state() {
+      capture_profile.reset();
+      capture_effective_config = {};
+      last_encoded_frame_ns.store(0, std::memory_order_release);
+      pending_first_frame_gen.store(0, std::memory_order_release);
+      extended_native_width = 0;
+      extended_native_height = 0;
+      extended_native_refresh_hz = 0;
+      resolution_reconfigure_guard.reset();
+      last_color_profile_rev = 0;
+      requested_color_profile_mode =
+          deskmate::protocol::ColorProfileMode::Auto;
+      requested_dynamic_range_raw = 0;
+      requested_dynamic_range_mode =
+          deskmate::protocol::DynamicRangeMode::Sdr8Bit;
+      unknown_dynamic_range_fallback = false;
+      runtime_main10_fallback_latched = false;
+      active_capture_pixel_format = deskmate::protocol::PixelFormat::Nv12;
+      capture_effective_dynamic_range =
+          deskmate::protocol::DynamicRangeMode::Sdr8Bit;
+      capture_fallback_8bit = false;
+      capture_parsec_vdd_hdr_limited = false;
+      pending_color_profile_ack = false;
+    }
   };
 
   void start_service_internal();
@@ -378,6 +403,8 @@ class HostController {
   void notify_arbiter_lan_disconnected(const std::shared_ptr<LinkChannel>& ch);
   void sync_lan_silence_states();
   void refresh_lan_local_ips_locked();
+  void apply_lan_interfaces_locked(
+      const platform::LocalLanInterfaces& ifaces);
   void refresh_lan_firewall_status_locked(bool force_query);
   void populate_lan_ui_state(HostUiState& view) const;
   void discovery_loop();
@@ -424,6 +451,8 @@ class HostController {
   [[nodiscard]] const MonitorInfo* resolve_bound_extended_monitor_locked(
       const LinkChannel& channel) const;
   void refresh_monitors_locked();
+  TopologyDisplayItem make_topology_item_locked(
+      const MonitorInfo& m, bool include_deskmate_flag);
   void refresh_environment_if_stale(bool force = false);
   // probe_status() enumerates monitors and opens the VDD device interface, so
   // the 250 ms UI timer must not call it directly. Cache it and invalidate on

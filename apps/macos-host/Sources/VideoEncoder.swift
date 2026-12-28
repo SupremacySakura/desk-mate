@@ -474,46 +474,25 @@ final class VideoEncoderCore {
     }
 
     private static func probeHardwareMain10() -> Bool {
-        let hardwareRequiredSpec: [String: Any] = [
-            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true,
-        ]
-        let sourceAttributes: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String:
-                NSNumber(value: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange),
-            kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
-        ]
-        var probeSession: VTCompressionSession?
-        let createStatus = VTCompressionSessionCreate(
-            allocator: kCFAllocatorDefault,
-            width: 640,
-            height: 360,
-            codecType: kCMVideoCodecType_HEVC,
-            encoderSpecification: hardwareRequiredSpec as CFDictionary,
-            imageBufferAttributes: sourceAttributes as CFDictionary,
-            compressedDataAllocator: kCFAllocatorDefault,
-            outputCallback: nil,
-            refcon: nil,
-            compressionSessionOut: &probeSession
+        probeHevcProfile(
+            pixelFormat: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            profileLevel: kVTProfileLevel_HEVC_Main10_AutoLevel
         )
-        guard createStatus == noErr, let probeSession else {
-            return false
-        }
-        defer { VTCompressionSessionInvalidate(probeSession) }
-        let profileStatus = VTSessionSetProperty(
-            probeSession,
-            key: kVTCompressionPropertyKey_ProfileLevel,
-            value: kVTProfileLevel_HEVC_Main10_AutoLevel
-        )
-        return profileStatus == noErr
     }
 
     private static func probeHardwareHevc444() -> Bool {
+        probeHevcProfile(
+            pixelFormat: kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange,
+            profileLevel: "HEVC_Main444_AutoLevel" as CFString
+        )
+    }
+
+    private static func probeHevcProfile(pixelFormat: OSType, profileLevel: CFString) -> Bool {
         let hardwareRequiredSpec: [String: Any] = [
             kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true,
         ]
         let sourceAttributes: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String:
-                NSNumber(value: kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange),
+            kCVPixelBufferPixelFormatTypeKey as String: NSNumber(value: pixelFormat),
             kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
         ]
         var probeSession: VTCompressionSession?
@@ -536,7 +515,7 @@ final class VideoEncoderCore {
         let profileStatus = VTSessionSetProperty(
             probeSession,
             key: kVTCompressionPropertyKey_ProfileLevel,
-            value: "HEVC_Main444_AutoLevel" as CFString
+            value: profileLevel
         )
         return profileStatus == noErr
     }
@@ -885,6 +864,46 @@ final class VideoEncoderCore {
         return true
     }
 
+    private func commitAppliedBitrateProperties(
+        targetBps: Int,
+        targetQuality: Double,
+        presetUpdate: (preset: StreamQualityPreset, maxMbps: Int)?
+    ) {
+        lock.lock()
+        if let presetUpdate {
+            qualityPreset = presetUpdate.preset
+            maxBitrateMbps = presetUpdate.maxMbps
+        }
+        configuredBitRate = targetBps
+        appliedBitRateBps = targetBps
+        idleBitrateClamped = false
+        currentQuality = targetQuality
+        savedActiveQuality = targetQuality
+        rateWindowBytes = 0
+        rateWindowStartUptime = 0
+        lastSpikeGuardUptime = 0
+        lock.unlock()
+    }
+
+    private func applyFeedbackQualityProperty(
+        session pendingSession: VTCompressionSession?,
+        quality pendingQuality: Double?,
+        isHardware: Bool
+    ) {
+        guard let pendingSession, let pendingQuality else { return }
+        let qStatus = setSessionProperty(
+            pendingSession,
+            key: kVTCompressionPropertyKey_Quality,
+            value: NSNumber(value: pendingQuality)
+        )
+        if qStatus != noErr && propertySetterForTesting == nil && !isHardware &&
+           Self.isQualityUnsupportedStatus(qStatus) {
+            lock.lock()
+            qualityPropertySupported = false
+            lock.unlock()
+        }
+    }
+
     private func maybeAdjustQualityForMeasuredBitrate(frameBytes: Int, keyframe: Bool, now: TimeInterval) {
         var pendingSession: VTCompressionSession?
         var pendingQuality: Double?
@@ -915,19 +934,7 @@ final class VideoEncoderCore {
             }
             let isHardware = isHardwareEncoderSession
             lock.unlock()
-            if let pendingSession, let pendingQuality {
-                let qStatus = setSessionProperty(
-                    pendingSession,
-                    key: kVTCompressionPropertyKey_Quality,
-                    value: NSNumber(value: pendingQuality)
-                )
-                if qStatus != noErr && propertySetterForTesting == nil && !isHardware &&
-                   Self.isQualityUnsupportedStatus(qStatus) {
-                    lock.lock()
-                    qualityPropertySupported = false
-                    lock.unlock()
-                }
-            }
+            applyFeedbackQualityProperty(session: pendingSession, quality: pendingQuality, isHardware: isHardware)
             return
         }
         let dt = now - rateWindowStartUptime
@@ -958,19 +965,7 @@ final class VideoEncoderCore {
         let isHardware = isHardwareEncoderSession
         lock.unlock()
 
-        if let pendingSession, let pendingQuality {
-            let qStatus = setSessionProperty(
-                pendingSession,
-                key: kVTCompressionPropertyKey_Quality,
-                value: NSNumber(value: pendingQuality)
-            )
-            if qStatus != noErr && propertySetterForTesting == nil && !isHardware &&
-               Self.isQualityUnsupportedStatus(qStatus) {
-                lock.lock()
-                qualityPropertySupported = false
-                lock.unlock()
-            }
-        }
+        applyFeedbackQualityProperty(session: pendingSession, quality: pendingQuality, isHardware: isHardware)
     }
 
     @discardableResult
@@ -1024,18 +1019,10 @@ final class VideoEncoderCore {
             targetQuality: targetQuality
         )
         if ok {
-            lock.lock()
-            qualityPreset = preset
-            maxBitrateMbps = clampedMax
-            configuredBitRate = targetBps
-            appliedBitRateBps = targetBps
-            idleBitrateClamped = false
-            currentQuality = targetQuality
-            savedActiveQuality = targetQuality
-            rateWindowBytes = 0
-            rateWindowStartUptime = 0
-            lastSpikeGuardUptime = 0
-            lock.unlock()
+            commitAppliedBitrateProperties(
+                targetBps: targetBps, targetQuality: targetQuality,
+                presetUpdate: (preset, clampedMax)
+            )
         }
         return ok
     }
@@ -1090,16 +1077,10 @@ final class VideoEncoderCore {
             targetQuality: targetQuality
         )
         if ok {
-            lock.lock()
-            configuredBitRate = targetBps
-            appliedBitRateBps = targetBps
-            idleBitrateClamped = false
-            currentQuality = targetQuality
-            savedActiveQuality = targetQuality
-            rateWindowBytes = 0
-            rateWindowStartUptime = 0
-            lastSpikeGuardUptime = 0
-            lock.unlock()
+            commitAppliedBitrateProperties(
+                targetBps: targetBps, targetQuality: targetQuality,
+                presetUpdate: nil
+            )
         }
         return ok
     }
@@ -1327,41 +1308,17 @@ final class VideoEncoderCore {
                     prefix: prefix
                 )
             } else {
-                var payload = Data(count: totalLength)
-                let copyStatus = payload.withUnsafeMutableBytes { raw -> OSStatus in
-                    guard let base = raw.baseAddress else { return -1 }
-                    return CMBlockBufferCopyDataBytes(
-                        dataBuffer,
-                        atOffset: 0,
-                        dataLength: totalLength,
-                        destination: base
-                    )
-                }
-                guard copyStatus == noErr else {
-                    throw EncoderError.invalidSample("CMBlockBufferCopyDataBytes returned \(copyStatus)")
-                }
-                out = try AnnexB.convertLengthPrefixed(
-                    payload,
+                out = try convertCopiedBlockBuffer(
+                    dataBuffer,
+                    totalLength: totalLength,
                     nalUnitHeaderLength: currentNALLength,
                     prefix: prefix
                 )
             }
         } else {
-            var payload = Data(count: totalLength)
-            let copyStatus = payload.withUnsafeMutableBytes { raw -> OSStatus in
-                guard let base = raw.baseAddress else { return -1 }
-                return CMBlockBufferCopyDataBytes(
-                    dataBuffer,
-                    atOffset: 0,
-                    dataLength: totalLength,
-                    destination: base
-                )
-            }
-            guard copyStatus == noErr else {
-                throw EncoderError.invalidSample("CMBlockBufferCopyDataBytes returned \(copyStatus)")
-            }
-            out = try AnnexB.convertLengthPrefixed(
-                payload,
+            out = try convertCopiedBlockBuffer(
+                dataBuffer,
+                totalLength: totalLength,
                 nalUnitHeaderLength: currentNALLength,
                 prefix: prefix
             )
@@ -1505,39 +1462,31 @@ final class VideoEncoderCore {
         var usedSoftwareFallback = false
         callbackContext.encoder = self
         let retained = Unmanaged.passRetained(callbackContext)
+        func createSession(_ spec: [String: Any]) -> OSStatus {
+            VTCompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                width: Int32(width),
+                height: Int32(height),
+                codecType: codecType,
+                encoderSpecification: spec as CFDictionary,
+                imageBufferAttributes: sourceAttributes as CFDictionary,
+                compressedDataAllocator: kCFAllocatorDefault,
+                outputCallback: deskMateCompressionCallback,
+                refcon: retained.toOpaque(),
+                compressionSessionOut: &created
+            )
+        }
         var status: OSStatus
         if forceSoftwareEncoderForTesting && !isP010Main10 {
             let softwareOnlySpec: [String: Any] = [
                 kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: false,
             ]
-            status = VTCompressionSessionCreate(
-                allocator: kCFAllocatorDefault,
-                width: Int32(width),
-                height: Int32(height),
-                codecType: codecType,
-                encoderSpecification: softwareOnlySpec as CFDictionary,
-                imageBufferAttributes: sourceAttributes as CFDictionary,
-                compressedDataAllocator: kCFAllocatorDefault,
-                outputCallback: deskMateCompressionCallback,
-                refcon: retained.toOpaque(),
-                compressionSessionOut: &created
-            )
+            status = createSession(softwareOnlySpec)
             if status == noErr && created != nil {
                 usedSoftwareFallback = true
             }
         } else {
-            status = VTCompressionSessionCreate(
-                allocator: kCFAllocatorDefault,
-                width: Int32(width),
-                height: Int32(height),
-                codecType: codecType,
-                encoderSpecification: hardwareRequiredSpec as CFDictionary,
-                imageBufferAttributes: sourceAttributes as CFDictionary,
-                compressedDataAllocator: kCFAllocatorDefault,
-                outputCallback: deskMateCompressionCallback,
-                refcon: retained.toOpaque(),
-                compressionSessionOut: &created
-            )
+            status = createSession(hardwareRequiredSpec)
         }
         if status != noErr || created == nil {
             let hwStatus = status
@@ -1552,18 +1501,7 @@ final class VideoEncoderCore {
             // Older Intel Macs without hardware HEVC (or restricted GPUs) fail
             // RequireHardwareAcceleratedVideoEncoder; fall back to preferring hardware
             // with software encoding allowed for 8-bit sessions.
-            status = VTCompressionSessionCreate(
-                allocator: kCFAllocatorDefault,
-                width: Int32(width),
-                height: Int32(height),
-                codecType: codecType,
-                encoderSpecification: hardwarePreferredSpec as CFDictionary,
-                imageBufferAttributes: sourceAttributes as CFDictionary,
-                compressedDataAllocator: kCFAllocatorDefault,
-                outputCallback: deskMateCompressionCallback,
-                refcon: retained.toOpaque(),
-                compressionSessionOut: &created
-            )
+            status = createSession(hardwarePreferredSpec)
             if status == noErr && created != nil {
                 usedSoftwareFallback = true
                 NSLog(
@@ -1652,66 +1590,68 @@ final class VideoEncoderCore {
         retainedCallbackContext = nil
     }
 
+    private func convertCopiedBlockBuffer(
+        _ dataBuffer: CMBlockBuffer,
+        totalLength: Int,
+        nalUnitHeaderLength: Int,
+        prefix: Data?
+    ) throws -> Data {
+        var payload = Data(count: totalLength)
+        let copyStatus = payload.withUnsafeMutableBytes { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return -1 }
+            return CMBlockBufferCopyDataBytes(
+                dataBuffer,
+                atOffset: 0,
+                dataLength: totalLength,
+                destination: base
+            )
+        }
+        guard copyStatus == noErr else {
+            throw EncoderError.invalidSample("CMBlockBufferCopyDataBytes returned \(copyStatus)")
+        }
+        return try AnnexB.convertLengthPrefixed(
+            payload,
+            nalUnitHeaderLength: nalUnitHeaderLength,
+            prefix: prefix
+        )
+    }
+
     private func extractParameterSets(from formatDescription: CMFormatDescription) throws -> [Data] {
+        let isHevc = codec == "hevc"
+        typealias ParameterSetGetter = (
+            CMFormatDescription,
+            Int,
+            UnsafeMutablePointer<UnsafePointer<UInt8>?>?,
+            UnsafeMutablePointer<Int>?,
+            UnsafeMutablePointer<Int>?,
+            UnsafeMutablePointer<Int32>?
+        ) -> OSStatus
+        let getter: ParameterSetGetter = isHevc
+            ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex
+            : CMVideoFormatDescriptionGetH264ParameterSetAtIndex
+        let label = isHevc ? "HEVC" : "H.264"
         var count = 0
         var headerLength: Int32 = 4
         var sets: [Data] = []
-        if codec == "hevc" {
-            var status = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+        var status = getter(formatDescription, 0, nil, nil, &count, &headerLength)
+        guard status == noErr, count > 0 else {
+            throw EncoderError.invalidSample("\(label) parameter set enumeration failed")
+        }
+        for index in 0..<count {
+            var pointer: UnsafePointer<UInt8>?
+            var size = 0
+            status = getter(
                 formatDescription,
-                parameterSetIndex: 0,
-                parameterSetPointerOut: nil,
-                parameterSetSizeOut: nil,
-                parameterSetCountOut: &count,
-                nalUnitHeaderLengthOut: &headerLength
+                index,
+                &pointer,
+                &size,
+                &count,
+                &headerLength
             )
-            guard status == noErr, count > 0 else {
-                throw EncoderError.invalidSample("HEVC parameter set enumeration failed")
+            guard status == noErr, let pointer, size > 0 else {
+                throw EncoderError.invalidSample("\(label) parameter set \(index) unavailable")
             }
-            for index in 0..<count {
-                var pointer: UnsafePointer<UInt8>?
-                var size = 0
-                status = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
-                    formatDescription,
-                    parameterSetIndex: index,
-                    parameterSetPointerOut: &pointer,
-                    parameterSetSizeOut: &size,
-                    parameterSetCountOut: &count,
-                    nalUnitHeaderLengthOut: &headerLength
-                )
-                guard status == noErr, let pointer, size > 0 else {
-                    throw EncoderError.invalidSample("HEVC parameter set \(index) unavailable")
-                }
-                sets.append(Data(bytes: pointer, count: size))
-            }
-        } else {
-            var status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                formatDescription,
-                parameterSetIndex: 0,
-                parameterSetPointerOut: nil,
-                parameterSetSizeOut: nil,
-                parameterSetCountOut: &count,
-                nalUnitHeaderLengthOut: &headerLength
-            )
-            guard status == noErr, count > 0 else {
-                throw EncoderError.invalidSample("H.264 parameter set enumeration failed")
-            }
-            for index in 0..<count {
-                var pointer: UnsafePointer<UInt8>?
-                var size = 0
-                status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                    formatDescription,
-                    parameterSetIndex: index,
-                    parameterSetPointerOut: &pointer,
-                    parameterSetSizeOut: &size,
-                    parameterSetCountOut: &count,
-                    nalUnitHeaderLengthOut: &headerLength
-                )
-                guard status == noErr, let pointer, size > 0 else {
-                    throw EncoderError.invalidSample("H.264 parameter set \(index) unavailable")
-                }
-                sets.append(Data(bytes: pointer, count: size))
-            }
+            sets.append(Data(bytes: pointer, count: size))
         }
         nalUnitHeaderLength = Int(headerLength)
         return sets

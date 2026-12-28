@@ -8,8 +8,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -742,16 +744,75 @@ bool ReadString(napi_env env, napi_value value, std::string &output)
     return true;
 }
 
+bool ReadArg(napi_env env, napi_value value, std::int32_t &out)
+{
+    return napi_get_value_int32(env, value, &out) == napi_ok;
+}
+
+bool ReadArg(napi_env env, napi_value value, std::int64_t &out)
+{
+    return napi_get_value_int64(env, value, &out) == napi_ok;
+}
+
+bool ReadArg(napi_env env, napi_value value, double &out)
+{
+    return napi_get_value_double(env, value, &out) == napi_ok;
+}
+
+bool ReadArg(napi_env env, napi_value value, bool &out)
+{
+    return napi_get_value_bool(env, value, &out) == napi_ok;
+}
+
+bool ReadArg(napi_env env, napi_value value, std::string &out)
+{
+    return ReadString(env, value, out);
+}
+
+template <std::size_t N>
+std::array<napi_value, N> OptionalArgs(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = N;
+    std::array<napi_value, N> argv{};
+    if (napi_get_cb_info(env, info, &argc, argv.data(), nullptr, nullptr) != napi_ok) {
+        return {};
+    }
+    for (std::size_t i = argc; i < N; ++i) {
+        argv[i] = nullptr;
+    }
+    return argv;
+}
+
+template <std::size_t N, typename... T, std::size_t... I>
+bool ReadArgsImpl(napi_env env, const std::array<napi_value, N> &argv,
+                  std::index_sequence<I...>, T &...out)
+{
+    return (ReadArg(env, argv[I], out) && ...);
+}
+
+template <std::size_t N, typename... T>
+bool ParseArgs(napi_env env, napi_callback_info info, T &...out)
+{
+    static_assert(sizeof...(T) == N);
+    std::array<napi_value, N> argv{};
+    std::size_t argc = N;
+    if (napi_get_cb_info(env, info, &argc, argv.data(), nullptr, nullptr) != napi_ok ||
+        argc < N) {
+        return false;
+    }
+    return ReadArgsImpl(env, argv, std::index_sequence_for<T...>{}, out...);
+}
+
+constexpr napi_property_descriptor Method(const char *name, napi_callback cb)
+{
+    return {name, nullptr, cb, nullptr, nullptr, nullptr, napi_default, nullptr};
+}
+
 napi_value StartSession(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
     std::int32_t fd = -1;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 1 || napi_get_value_int32(env, argv[0], &fd) != napi_ok) {
-        return Boolean(env, false);
-    }
-    return Boolean(env, dm_ohos_rt_start_usb(EnsureRuntime(), fd));
+    return Boolean(env, ParseArgs<1>(env, info, fd) &&
+        dm_ohos_rt_start_usb(EnsureRuntime(), fd));
 }
 
 napi_value StopSession(napi_env env, napi_callback_info)
@@ -777,11 +838,8 @@ napi_value IsRunning(napi_env env, napi_callback_info)
 
 napi_value SurfaceCreated(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
     std::string surface_id;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 1 || !ReadString(env, argv[0], surface_id)) {
+    if (!ParseArgs<1>(env, info, surface_id)) {
         return Boolean(env, false);
     }
     (void)surface_id;
@@ -790,11 +848,8 @@ napi_value SurfaceCreated(napi_env env, napi_callback_info info)
 
 napi_value SurfaceDestroyed(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
     std::string surface_id;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 1 || !ReadString(env, argv[0], surface_id)) {
+    if (!ParseArgs<1>(env, info, surface_id)) {
         return Boolean(env, false);
     }
     if (!surface_id.empty() && surface_id == g_surface_key) {
@@ -809,12 +864,6 @@ napi_value SurfaceDestroyed(napi_env env, napi_callback_info info)
 
 napi_value SendInput(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 8;
-    napi_value argv[8] = {nullptr};
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 8) {
-        return Boolean(env, false);
-    }
     std::int32_t kind = 0;
     std::int32_t pointer_id = 0;
     std::int32_t flags = 0;
@@ -823,14 +872,7 @@ napi_value SendInput(napi_env env, napi_callback_info info)
     double dx = 0;
     double dy = 0;
     std::int64_t keycode = 0;
-    if (napi_get_value_int32(env, argv[0], &kind) != napi_ok ||
-        napi_get_value_int32(env, argv[1], &pointer_id) != napi_ok ||
-        napi_get_value_int32(env, argv[2], &flags) != napi_ok ||
-        napi_get_value_double(env, argv[3], &x) != napi_ok ||
-        napi_get_value_double(env, argv[4], &y) != napi_ok ||
-        napi_get_value_double(env, argv[5], &dx) != napi_ok ||
-        napi_get_value_double(env, argv[6], &dy) != napi_ok ||
-        napi_get_value_int64(env, argv[7], &keycode) != napi_ok) {
+    if (!ParseArgs<8>(env, info, kind, pointer_id, flags, x, y, dx, dy, keycode)) {
         return Boolean(env, false);
     }
     return Boolean(
@@ -844,12 +886,6 @@ napi_value SendInput(napi_env env, napi_callback_info info)
 
 napi_value SendPenInput(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 8;
-    napi_value argv[8] = {nullptr};
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 8) {
-        return Boolean(env, false);
-    }
     std::int32_t phase = 0;
     std::int32_t flags = 0;
     double x = 0;
@@ -858,24 +894,13 @@ napi_value SendPenInput(napi_env env, napi_callback_info info)
     double tilt_x = 0;
     double tilt_y = 0;
     double twist = 0;
-    if (napi_get_value_int32(env, argv[0], &phase) != napi_ok ||
-        napi_get_value_int32(env, argv[1], &flags) != napi_ok ||
-        napi_get_value_double(env, argv[2], &x) != napi_ok ||
-        napi_get_value_double(env, argv[3], &y) != napi_ok ||
-        napi_get_value_double(env, argv[4], &pressure) != napi_ok ||
-        napi_get_value_double(env, argv[5], &tilt_x) != napi_ok ||
-        napi_get_value_double(env, argv[6], &tilt_y) != napi_ok ||
-        napi_get_value_double(env, argv[7], &twist) != napi_ok) {
+    if (!ParseArgs<8>(env, info, phase, flags, x, y, pressure, tilt_x, tilt_y, twist)) {
         return Boolean(env, false);
     }
     const auto phase_u8 = static_cast<std::uint8_t>(phase);
-    const bool tip_down_phase =
-        phase_u8 == kPenPhaseDown ||
-        phase_u8 == kPenPhaseMove;
+    const bool tip_down_phase = phase_u8 == kPenPhaseDown || phase_u8 == kPenPhaseMove;
     const bool active_phase =
-        phase_u8 == kPenPhaseHoverEnter ||
-        phase_u8 == kPenPhaseHoverMove ||
-        tip_down_phase;
+        phase_u8 == kPenPhaseHoverEnter || phase_u8 == kPenPhaseHoverMove || tip_down_phase;
     g_pen_tip_down.store(tip_down_phase, std::memory_order_release);
     g_pen_active.store(active_phase, std::memory_order_release);
     g_pen_suppress_touch_until_ns.store(
@@ -903,39 +928,23 @@ napi_value SendPenInput(napi_env env, napi_callback_info info)
 
 napi_value NoteLifecycle(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
     std::string event;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 1 || !ReadString(env, argv[0], event)) {
-        return Boolean(env, false);
-    }
-    return Boolean(
-        env, dm_ohos_rt_note_lifecycle(EnsureRuntime(), event.c_str()));
+    return Boolean(env, ParseArgs<1>(env, info, event) &&
+        dm_ohos_rt_note_lifecycle(EnsureRuntime(), event.c_str()));
 }
 
 napi_value SetWorkMode(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
     std::int32_t mode = 0;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 1 || napi_get_value_int32(env, argv[0], &mode) != napi_ok) {
-        return Boolean(env, false);
-    }
-    return Boolean(
-        env, dm_ohos_rt_set_work_mode(EnsureRuntime(), static_cast<std::uint8_t>(mode)));
+    return Boolean(env, ParseArgs<1>(env, info, mode) &&
+        dm_ohos_rt_set_work_mode(EnsureRuntime(), static_cast<std::uint8_t>(mode)));
 }
 
 napi_value SetStreamQuality(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 2;
-    napi_value argv[2] = {nullptr};
     std::int32_t preset = 0;
     std::int32_t max_bitrate_mbps = 0;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 2 || napi_get_value_int32(env, argv[0], &preset) != napi_ok ||
-        napi_get_value_int32(env, argv[1], &max_bitrate_mbps) != napi_ok) {
+    if (!ParseArgs<2>(env, info, preset, max_bitrate_mbps)) {
         return Boolean(env, false);
     }
     const bool ok = dm_ohos_rt_set_stream_quality(
@@ -950,39 +959,25 @@ napi_value SetStreamQuality(napi_env env, napi_callback_info info)
 
 napi_value SetColorProfile(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
     std::int32_t color_mode = 0;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 1 || napi_get_value_int32(env, argv[0], &color_mode) != napi_ok) {
-        return Boolean(env, false);
-    }
-    return Boolean(
-        env, dm_ohos_rt_set_color_profile(EnsureRuntime(), static_cast<std::uint8_t>(color_mode)));
+    return Boolean(env, ParseArgs<1>(env, info, color_mode) &&
+        dm_ohos_rt_set_color_profile(EnsureRuntime(), static_cast<std::uint8_t>(color_mode)));
 }
 
 napi_value SetDynamicRangeMode(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
     std::int32_t dynamic_range_mode = 0;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 1 || napi_get_value_int32(env, argv[0], &dynamic_range_mode) != napi_ok) {
-        return Boolean(env, false);
-    }
-    return Boolean(
-        env, dm_ohos_rt_set_dynamic_range_mode(
-                 EnsureRuntime(), static_cast<std::uint8_t>(dynamic_range_mode)));
+    return Boolean(env, ParseArgs<1>(env, info, dynamic_range_mode) &&
+        dm_ohos_rt_set_dynamic_range_mode(
+            EnsureRuntime(), static_cast<std::uint8_t>(dynamic_range_mode)));
 }
 
 napi_value SetAudioPlaybackEnabled(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
+    const auto argv = OptionalArgs<1>(env, info);
     bool enabled = true;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok &&
-        argc >= 1 && argv[0] != nullptr) {
-        (void)napi_get_value_bool(env, argv[0], &enabled);
+    if (argv[0] != nullptr) {
+        (void)ReadArg(env, argv[0], enabled);
     }
     dm_ohos_rt_set_audio_playback_enabled(EnsureRuntime(), enabled);
     napi_value undef = nullptr;
@@ -992,43 +987,27 @@ napi_value SetAudioPlaybackEnabled(napi_env env, napi_callback_info info)
 
 napi_value SetMicAecEnabled(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
     bool enabled = true;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 1 || napi_get_value_bool(env, argv[0], &enabled) != napi_ok) {
-        return Boolean(env, false);
-    }
-    return Boolean(
-        env, dm_ohos_rt_set_mic_aec_enabled(EnsureRuntime(), enabled));
+    return Boolean(env, ParseArgs<1>(env, info, enabled) &&
+        dm_ohos_rt_set_mic_aec_enabled(EnsureRuntime(), enabled));
 }
 
 napi_value StartMicCapture(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 3;
-    napi_value argv[3] = {nullptr, nullptr, nullptr};
+    const auto argv = OptionalArgs<3>(env, info);
     std::uint64_t expected_session_gen = 0;
     std::uint64_t expected_request_gen = 0;
     std::optional<bool> aec_enabled_override;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok) {
-        if (argc >= 1 && argv[0] != nullptr) {
-            std::int64_t val = 0;
-            if (napi_get_value_int64(env, argv[0], &val) == napi_ok && val > 0) {
-                expected_session_gen = static_cast<std::uint64_t>(val);
-            }
-        }
-        if (argc >= 2 && argv[1] != nullptr) {
-            std::int64_t val = 0;
-            if (napi_get_value_int64(env, argv[1], &val) == napi_ok && val > 0) {
-                expected_request_gen = static_cast<std::uint64_t>(val);
-            }
-        }
-        if (argc >= 3 && argv[2] != nullptr) {
-            bool aec_val = true;
-            if (napi_get_value_bool(env, argv[2], &aec_val) == napi_ok) {
-                aec_enabled_override = aec_val;
-            }
-        }
+    std::int64_t val = 0;
+    if (argv[0] != nullptr && ReadArg(env, argv[0], val) && val > 0) {
+        expected_session_gen = static_cast<std::uint64_t>(val);
+    }
+    if (argv[1] != nullptr && ReadArg(env, argv[1], val) && val > 0) {
+        expected_request_gen = static_cast<std::uint64_t>(val);
+    }
+    bool aec_val = true;
+    if (argv[2] != nullptr && ReadArg(env, argv[2], aec_val)) {
+        aec_enabled_override = aec_val;
     }
     const std::int32_t aec_override =
         aec_enabled_override.has_value() ? (*aec_enabled_override ? 1 : 0) : -1;
@@ -1045,52 +1024,26 @@ napi_value StopMicCapture(napi_env env, napi_callback_info)
 
 napi_value SetMicLocalMuted(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
     bool muted = false;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 1 || napi_get_value_bool(env, argv[0], &muted) != napi_ok) {
-        return Boolean(env, false);
-    }
-    return Boolean(
-        env, dm_ohos_rt_set_mic_local_muted(EnsureRuntime(), muted));
+    return Boolean(env, ParseArgs<1>(env, info, muted) &&
+        dm_ohos_rt_set_mic_local_muted(EnsureRuntime(), muted));
 }
 
 napi_value SetMicMuted(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
-    bool muted = false;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 1 || napi_get_value_bool(env, argv[0], &muted) != napi_ok) {
-        return Boolean(env, false);
-    }
-    return Boolean(
-        env, dm_ohos_rt_set_mic_local_muted(EnsureRuntime(), muted));
+    return SetMicLocalMuted(env, info);
 }
 
 napi_value RequestMicHotStandby(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
     bool enabled = false;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 1 || napi_get_value_bool(env, argv[0], &enabled) != napi_ok) {
-        return Boolean(env, false);
-    }
-    return Boolean(
-        env, dm_ohos_rt_request_mic_hot_standby(EnsureRuntime(), enabled));
+    return Boolean(env, ParseArgs<1>(env, info, enabled) &&
+        dm_ohos_rt_request_mic_hot_standby(EnsureRuntime(), enabled));
 }
 
 napi_value MicRmsLevel(napi_env env, napi_callback_info)
 {
-    napi_value result = nullptr;
-    const double level = static_cast<double>(
-        dm_ohos_rt_mic_rms_level(EnsureRuntime()));
-    if (napi_create_double(env, level, &result) != napi_ok) {
-        return nullptr;
-    }
-    return result;
+    return Double(env, static_cast<double>(dm_ohos_rt_mic_rms_level(EnsureRuntime())));
 }
 
 napi_value ReportMicPermissionDenied(napi_env env, napi_callback_info)
@@ -1102,11 +1055,8 @@ napi_value ReportMicPermissionDenied(napi_env env, napi_callback_info)
 
 napi_value SetPreferredCodec(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
     std::string codec;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 1 || !ReadString(env, argv[0], codec)) {
+    if (!ParseArgs<1>(env, info, codec)) {
         return Boolean(env, false);
     }
     dm_ohos_rt_set_preferred_codec(EnsureRuntime(), codec.c_str());
@@ -1115,11 +1065,8 @@ napi_value SetPreferredCodec(napi_env env, napi_callback_info info)
 
 napi_value SetPreferredRefreshHz(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
     std::int32_t encoded_hz = 0;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 1 || napi_get_value_int32(env, argv[0], &encoded_hz) != napi_ok) {
+    if (!ParseArgs<1>(env, info, encoded_hz)) {
         return Boolean(env, false);
     }
     const bool ok = dm_ohos_rt_set_preferred_refresh_hz(
@@ -1152,34 +1099,23 @@ napi_value SetPreferredRefreshHz(napi_env env, napi_callback_info info)
 
 napi_value SetPreferredResolution(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 2;
-    napi_value argv[2] = {nullptr};
     std::int32_t width = 0;
     std::int32_t height = 0;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 2 || napi_get_value_int32(env, argv[0], &width) != napi_ok ||
-        napi_get_value_int32(env, argv[1], &height) != napi_ok) {
+    if (!ParseArgs<2>(env, info, width, height)) {
         return Boolean(env, false);
     }
-    dm_ohos_rt_set_preferred_resolution(EnsureRuntime(), static_cast<std::uint32_t>(width),
-                                              static_cast<std::uint32_t>(height));
+    dm_ohos_rt_set_preferred_resolution(EnsureRuntime(),
+                                        static_cast<std::uint32_t>(width),
+                                        static_cast<std::uint32_t>(height));
     return Boolean(env, true);
 }
 
 napi_value SetDisplayMetrics(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 3;
-    napi_value argv[3] = {nullptr};
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 3) {
-        return Boolean(env, false);
-    }
     std::int32_t width = 0;
     std::int32_t height = 0;
     std::int32_t refresh_hz = 0;
-    if (napi_get_value_int32(env, argv[0], &width) != napi_ok ||
-        napi_get_value_int32(env, argv[1], &height) != napi_ok ||
-        napi_get_value_int32(env, argv[2], &refresh_hz) != napi_ok) {
+    if (!ParseArgs<3>(env, info, width, height, refresh_hz)) {
         return Boolean(env, false);
     }
     int hz = 60;
@@ -1203,23 +1139,16 @@ napi_value SetDisplayMetrics(napi_env env, napi_callback_info info)
 
 napi_value SetDisplayTrackpadTuning(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 2;
-    napi_value argv[2] = {nullptr};
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 2) {
-        return Boolean(env, false);
-    }
     double pointer_speed = 0.0;
     double scroll_speed = 0.0;
-    if (napi_get_value_double(env, argv[0], &pointer_speed) != napi_ok ||
-        napi_get_value_double(env, argv[1], &scroll_speed) != napi_ok) {
+    if (!ParseArgs<2>(env, info, pointer_speed, scroll_speed)) {
         return Boolean(env, false);
     }
     const double clamped_ptr = std::clamp(pointer_speed, 0.4, 4.0);
     const double clamped_scroll = std::clamp(scroll_speed, 0.25, 4.0);
-    const auto ptr_u16 = static_cast<std::uint32_t>(std::lround(clamped_ptr * 1000.0));
-    const auto scroll_u16 = static_cast<std::uint32_t>(std::lround(clamped_scroll * 1000.0));
-    g_display_trackpad_tuning.store((ptr_u16 << 16) | (scroll_u16 & 0xFFFFU),
+    const auto ptr_u32 = static_cast<std::uint32_t>(std::lround(clamped_ptr * 1000.0));
+    const auto scroll_u32 = static_cast<std::uint32_t>(std::lround(clamped_scroll * 1000.0));
+    g_display_trackpad_tuning.store((ptr_u32 << 16) | (scroll_u32 & 0xFFFFU),
                                     std::memory_order_relaxed);
     (void)dm_ohos_rt_set_display_trackpad_tuning(EnsureRuntime(), static_cast<float>(clamped_ptr),
                                                 static_cast<float>(clamped_scroll));
@@ -1233,20 +1162,11 @@ napi_value SnapshotJson(napi_env env, napi_callback_info)
 
 napi_value TouchBarSubscribe(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 4;
-    napi_value argv[4] = {nullptr};
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 4) {
-        return Boolean(env, false);
-    }
     std::int32_t feature_mask = 0;
     std::int32_t flags = 0;
     std::int32_t spectrum_hz = 24;
     std::int32_t spectrum_bands = 16;
-    if (napi_get_value_int32(env, argv[0], &feature_mask) != napi_ok ||
-        napi_get_value_int32(env, argv[1], &flags) != napi_ok ||
-        napi_get_value_int32(env, argv[2], &spectrum_hz) != napi_ok ||
-        napi_get_value_int32(env, argv[3], &spectrum_bands) != napi_ok) {
+    if (!ParseArgs<4>(env, info, feature_mask, flags, spectrum_hz, spectrum_bands)) {
         return Boolean(env, false);
     }
     return Boolean(env, dm_ohos_rt_touchbar_subscribe(
@@ -1258,18 +1178,10 @@ napi_value TouchBarSubscribe(napi_env env, napi_callback_info info)
 
 napi_value TouchBarAction(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 3;
-    napi_value argv[3] = {nullptr};
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 3) {
-        return Boolean(env, false);
-    }
     std::int32_t action_kind = 0;
     std::int32_t param_i32 = 0;
     std::string payload;
-    if (napi_get_value_int32(env, argv[0], &action_kind) != napi_ok ||
-        napi_get_value_int32(env, argv[1], &param_i32) != napi_ok ||
-        !ReadString(env, argv[2], payload)) {
+    if (!ParseArgs<3>(env, info, action_kind, param_i32, payload)) {
         return Boolean(env, false);
     }
     return Boolean(env, dm_ohos_rt_touchbar_action(
@@ -1356,11 +1268,8 @@ void CallClipboardJsCallback(napi_env env, napi_value js_cb, void *, void *data)
 
 napi_value SendClipboardText(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
     std::string text;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 1 || !ReadString(env, argv[0], text)) {
+    if (!ParseArgs<1>(env, info, text)) {
         return Int32(env, 3);  // EmptyPayload
     }
     return Int32(env, dm_ohos_rt_send_clipboard_text(
@@ -1371,11 +1280,8 @@ napi_value SendClipboardText(napi_env env, napi_callback_info info)
 
 napi_value SendTextInput(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
     std::string text;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 1 || !ReadString(env, argv[0], text) || text.empty() ||
+    if (!ParseArgs<1>(env, info, text) || text.empty() ||
         text.size() > kMaxTextInputBytes) {
         return Int32(env, -1);
     }
@@ -1387,9 +1293,9 @@ napi_value SendTextInput(napi_env env, napi_callback_info info)
 
 napi_value SetClipboardCallback(napi_env env, napi_callback_info info)
 {
+    std::array<napi_value, 1> argv{};
     std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok) {
+    if (napi_get_cb_info(env, info, &argc, argv.data(), nullptr, nullptr) != napi_ok) {
         return Boolean(env, false);
     }
     napi_valuetype type = napi_undefined;
@@ -1449,15 +1355,9 @@ napi_value TakeClipboardText(napi_env env, napi_callback_info)
 
 napi_value StartLan(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
     std::string config_json;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 1 || !ReadString(env, argv[0], config_json)) {
-        return Boolean(env, false);
-    }
-    return Boolean(
-        env, dm_ohos_rt_start_lan_json(EnsureRuntime(), config_json.c_str()));
+    return Boolean(env, ParseArgs<1>(env, info, config_json) &&
+        dm_ohos_rt_start_lan_json(EnsureRuntime(), config_json.c_str()));
 }
 
 napi_value StopLan(napi_env env, napi_callback_info)
@@ -1465,196 +1365,130 @@ napi_value StopLan(napi_env env, napi_callback_info)
     return Boolean(env, dm_ohos_rt_stop_lan(EnsureRuntime()));
 }
 
-napi_value DiscoverLanHosts(napi_env env, napi_callback_info info)
+std::string DiscoverLanJsonString(std::int32_t timeout_ms,
+                                  const std::string &extra_ifaces_json)
 {
-    std::size_t argc = 2;
-    napi_value argv[2] = {nullptr, nullptr};
-    std::int32_t timeout_ms = 600;
-    std::string extra_ifaces_json;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok) {
-        if (argc >= 1 && argv[0] != nullptr) {
-            (void)napi_get_value_int32(env, argv[0], &timeout_ms);
-        }
-        if (argc >= 2 && argv[1] != nullptr) {
-            (void)ReadString(env, argv[1], extra_ifaces_json);
-        }
-    }
     const auto clamped = static_cast<std::uint32_t>(std::clamp(timeout_ms, 0, 10000));
-    return String(env, ReadRustUtf8([&](char *buf, std::size_t cap) {
+    return ReadRustUtf8([&](char *buf, std::size_t cap) {
         return dm_ohos_lan_discover_json(
             clamped, extra_ifaces_json.empty() ? nullptr : extra_ifaces_json.c_str(),
-            buf, cap);
-    }));
-}
-
-struct DiscoverLanHostsAsyncCtx {
-    napi_async_work work = nullptr;
-    napi_deferred deferred = nullptr;
-    std::int32_t timeout_ms = 600;
-    std::string extra_ifaces_json;
-    std::string result_json;
-};
-
-void DiscoverLanHostsExecute(napi_env, void *data)
-{
-    auto *ctx = static_cast<DiscoverLanHostsAsyncCtx *>(data);
-    if (ctx == nullptr) {
-        return;
-    }
-    const auto clamped =
-        static_cast<std::uint32_t>(std::clamp(ctx->timeout_ms, 0, 10000));
-    ctx->result_json = ReadRustUtf8([&](char *buf, std::size_t cap) {
-        return dm_ohos_lan_discover_json(
-            clamped, ctx->extra_ifaces_json.empty()
-                         ? nullptr
-                         : ctx->extra_ifaces_json.c_str(),
             buf, cap);
     });
 }
 
-void DiscoverLanHostsComplete(napi_env env, napi_status status, void *data)
+void ReadLanDiscoverArgs(napi_env env, napi_callback_info info,
+                         std::int32_t &timeout_ms, std::string &extra_ifaces_json)
 {
-    auto *ctx = static_cast<DiscoverLanHostsAsyncCtx *>(data);
+    const auto argv = OptionalArgs<2>(env, info);
+    if (argv[0] != nullptr) {
+        (void)ReadArg(env, argv[0], timeout_ms);
+    }
+    if (argv[1] != nullptr) {
+        (void)ReadArg(env, argv[1], extra_ifaces_json);
+    }
+}
+
+napi_value DiscoverLanHosts(napi_env env, napi_callback_info info)
+{
+    std::int32_t timeout_ms = 600;
+    std::string extra_ifaces_json;
+    ReadLanDiscoverArgs(env, info, timeout_ms, extra_ifaces_json);
+    return String(env, DiscoverLanJsonString(timeout_ms, extra_ifaces_json));
+}
+
+struct JsonAsyncCtx {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string result_json;
+    std::function<std::string()> compute;
+};
+
+void JsonAsyncExecute(napi_env, void *data)
+{
+    auto *ctx = static_cast<JsonAsyncCtx *>(data);
+    if (ctx != nullptr && ctx->compute) {
+        ctx->result_json = ctx->compute();
+    }
+}
+
+void JsonAsyncComplete(napi_env env, napi_status status, void *data)
+{
+    auto *ctx = static_cast<JsonAsyncCtx *>(data);
     if (ctx == nullptr) {
         return;
     }
     if (ctx->deferred != nullptr) {
-        if (status == napi_ok) {
-            napi_resolve_deferred(env, ctx->deferred, String(env, ctx->result_json));
-        } else {
-            napi_resolve_deferred(env, ctx->deferred, String(env, "[]"));
-        }
+        napi_value result =
+            String(env, status == napi_ok ? ctx->result_json : std::string("[]"));
+        (void)napi_resolve_deferred(env, ctx->deferred, result);
     }
     if (ctx->work != nullptr) {
         napi_delete_async_work(env, ctx->work);
     }
     delete ctx;
+}
+
+template <typename Compute>
+napi_value RunJsonAsync(napi_env env, const char *name, Compute &&compute)
+{
+    auto ctx = std::make_unique<JsonAsyncCtx>();
+    ctx->compute = std::forward<Compute>(compute);
+    napi_value promise = nullptr;
+    if (napi_create_promise(env, &ctx->deferred, &promise) != napi_ok) {
+        return nullptr;
+    }
+    napi_value resource_name = String(env, name);
+    if (napi_create_async_work(env, nullptr, resource_name, JsonAsyncExecute,
+                               JsonAsyncComplete, ctx.get(), &ctx->work) != napi_ok ||
+        napi_queue_async_work(env, ctx->work) != napi_ok) {
+        (void)napi_resolve_deferred(env, ctx->deferred, String(env, "[]"));
+        if (ctx->work != nullptr) {
+            napi_delete_async_work(env, ctx->work);
+        }
+        return promise;
+    }
+    (void)ctx.release();
+    return promise;
 }
 
 napi_value DiscoverLanHostsAsync(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 2;
-    napi_value argv[2] = {nullptr, nullptr};
     std::int32_t timeout_ms = 600;
     std::string extra_ifaces_json;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok) {
-        if (argc >= 1 && argv[0] != nullptr) {
-            (void)napi_get_value_int32(env, argv[0], &timeout_ms);
-        }
-        if (argc >= 2 && argv[1] != nullptr) {
-            (void)ReadString(env, argv[1], extra_ifaces_json);
-        }
-    }
-    auto *ctx = new DiscoverLanHostsAsyncCtx();
-    ctx->timeout_ms = timeout_ms;
-    ctx->extra_ifaces_json = std::move(extra_ifaces_json);
-    napi_value promise = nullptr;
-    if (napi_create_promise(env, &ctx->deferred, &promise) != napi_ok) {
-        delete ctx;
-        return nullptr;
-    }
-    napi_value resource_name = String(env, "DiscoverLanHostsAsync");
-    if (napi_create_async_work(env, nullptr, resource_name,
-                               DiscoverLanHostsExecute,
-                               DiscoverLanHostsComplete, ctx,
-                               &ctx->work) != napi_ok ||
-        napi_queue_async_work(env, ctx->work) != napi_ok) {
-        napi_resolve_deferred(env, ctx->deferred, String(env, "[]"));
-        if (ctx->work != nullptr) {
-            napi_delete_async_work(env, ctx->work);
-        }
-        delete ctx;
-        return promise;
-    }
-    return promise;
-}
-
-struct ProbeLanHostAsyncCtx {
-    napi_async_work work = nullptr;
-    napi_deferred deferred = nullptr;
-    std::string target_ip;
-    std::int32_t timeout_ms = 1500;
-    std::string result_json;
-};
-
-void ProbeLanHostExecute(napi_env, void *data)
-{
-    auto *ctx = static_cast<ProbeLanHostAsyncCtx *>(data);
-    if (ctx == nullptr) {
-        return;
-    }
-    ctx->result_json = ReadRustUtf8([&](char *buf, std::size_t cap) {
-        return dm_ohos_lan_probe_json(
-            ctx->target_ip.c_str(), static_cast<std::uint16_t>(19820),
-            static_cast<std::uint32_t>(std::clamp(ctx->timeout_ms, 150, 3000)), buf,
-            cap);
-    });
-}
-
-void ProbeLanHostComplete(napi_env env, napi_status status, void *data)
-{
-    auto *ctx = static_cast<ProbeLanHostAsyncCtx *>(data);
-    if (ctx == nullptr) {
-        return;
-    }
-    if (ctx->deferred != nullptr) {
-        if (status == napi_ok) {
-            napi_resolve_deferred(env, ctx->deferred, String(env, ctx->result_json));
-        } else {
-            napi_resolve_deferred(env, ctx->deferred, String(env, "[]"));
-        }
-    }
-    if (ctx->work != nullptr) {
-        napi_delete_async_work(env, ctx->work);
-    }
-    delete ctx;
+    ReadLanDiscoverArgs(env, info, timeout_ms, extra_ifaces_json);
+    return RunJsonAsync(env, "DiscoverLanHostsAsync",
+                        [timeout_ms, extra_ifaces_json]() {
+                            return DiscoverLanJsonString(timeout_ms, extra_ifaces_json);
+                        });
 }
 
 napi_value ProbeLanHostAsync(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 2;
-    napi_value argv[2] = {nullptr, nullptr};
     std::string target_ip;
     std::int32_t timeout_ms = 1500;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok) {
-        if (argc >= 1 && argv[0] != nullptr) {
-            (void)ReadString(env, argv[0], target_ip);
-        }
-        if (argc >= 2 && argv[1] != nullptr) {
-            (void)napi_get_value_int32(env, argv[1], &timeout_ms);
-        }
+    const auto argv = OptionalArgs<2>(env, info);
+    if (argv[0] != nullptr) {
+        (void)ReadArg(env, argv[0], target_ip);
     }
-    auto *ctx = new ProbeLanHostAsyncCtx();
-    ctx->target_ip = std::move(target_ip);
-    ctx->timeout_ms = timeout_ms;
-    napi_value promise = nullptr;
-    if (napi_create_promise(env, &ctx->deferred, &promise) != napi_ok) {
-        delete ctx;
-        return nullptr;
+    if (argv[1] != nullptr) {
+        (void)ReadArg(env, argv[1], timeout_ms);
     }
-    napi_value resource_name = String(env, "ProbeLanHostAsync");
-    if (napi_create_async_work(env, nullptr, resource_name,
-                               ProbeLanHostExecute,
-                               ProbeLanHostComplete, ctx,
-                               &ctx->work) != napi_ok ||
-        napi_queue_async_work(env, ctx->work) != napi_ok) {
-        napi_resolve_deferred(env, ctx->deferred, String(env, "[]"));
-        if (ctx->work != nullptr) {
-            napi_delete_async_work(env, ctx->work);
-        }
-        delete ctx;
-        return promise;
-    }
-    return promise;
+    return RunJsonAsync(env, "ProbeLanHostAsync",
+                        [target_ip, timeout_ms]() {
+                            return ReadRustUtf8([&](char *buf, std::size_t cap) {
+                                return dm_ohos_lan_probe_json(
+                                    target_ip.c_str(), static_cast<std::uint16_t>(19820),
+                                    static_cast<std::uint32_t>(
+                                        std::clamp(timeout_ms, 150, 3000)),
+                                    buf, cap);
+                            });
+                        });
 }
 
 napi_value GetLanTrustedHosts(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
     std::string store_path;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 1 || !ReadString(env, argv[0], store_path)) {
+    if (!ParseArgs<1>(env, info, store_path)) {
         return String(env, "[]");
     }
     return String(env, ReadRustUtf8([&](char *buf, std::size_t cap) {
@@ -1664,30 +1498,21 @@ napi_value GetLanTrustedHosts(napi_env env, napi_callback_info info)
 
 napi_value ForgetLanHost(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 2;
-    napi_value argv[2] = {nullptr, nullptr};
     std::string store_path;
     std::string fingerprint;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 2 || !ReadString(env, argv[0], store_path) ||
-        !ReadString(env, argv[1], fingerprint)) {
-        return Boolean(env, false);
-    }
-    return Boolean(env,
-                   dm_ohos_lan_forget_host(store_path.c_str(), fingerprint.c_str()));
+    return Boolean(env, ParseArgs<2>(env, info, store_path, fingerprint) &&
+        dm_ohos_lan_forget_host(store_path.c_str(), fingerprint.c_str()));
 }
 
 napi_value ParseLanPairingUri(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
     std::string uri;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 1 || !ReadString(env, argv[0], uri)) {
+    if (!ParseArgs<1>(env, info, uri)) {
         return String(env, "{\"valid\":false,\"error\":\"invalid_arg\"}");
     }
-    return String(
-        env, ReadRustUtf8([&](char *buf, std::size_t cap) { return dm_ohos_lan_parse_pairing_uri(uri.c_str(), buf, cap); }));
+    return String(env, ReadRustUtf8([&](char *buf, std::size_t cap) {
+        return dm_ohos_lan_parse_pairing_uri(uri.c_str(), buf, cap);
+    }));
 }
 
 napi_value IsRustCoreAvailable(napi_env env, napi_callback_info)
@@ -1697,12 +1522,6 @@ napi_value IsRustCoreAvailable(napi_env env, napi_callback_info)
 
 napi_value EvalPressureCurveRust(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 7;
-    napi_value argv[7] = {nullptr};
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 7) {
-        return Double(env, 0.0);
-    }
     std::int32_t mode = 1;
     double gamma = 1.0;
     double p0 = 0.0;
@@ -1710,13 +1529,7 @@ napi_value EvalPressureCurveRust(napi_env env, napi_callback_info info)
     double p2 = 0.0;
     double p3 = 0.0;
     double raw = 0.0;
-    if (napi_get_value_int32(env, argv[0], &mode) != napi_ok ||
-        napi_get_value_double(env, argv[1], &gamma) != napi_ok ||
-        napi_get_value_double(env, argv[2], &p0) != napi_ok ||
-        napi_get_value_double(env, argv[3], &p1) != napi_ok ||
-        napi_get_value_double(env, argv[4], &p2) != napi_ok ||
-        napi_get_value_double(env, argv[5], &p3) != napi_ok ||
-        napi_get_value_double(env, argv[6], &raw) != napi_ok) {
+    if (!ParseArgs<7>(env, info, mode, gamma, p0, p1, p2, p3, raw)) {
         return Double(env, 0.0);
     }
     const MobileCoreApi *api = dm_mobile_core_v1();
@@ -1736,13 +1549,9 @@ napi_value EvalPressureCurveRust(napi_env env, napi_callback_info info)
 
 napi_value InvokeMobileCoreJson(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 2;
-    napi_value argv[2] = {nullptr, nullptr};
     std::string op;
     std::string req_json;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 2 || !ReadString(env, argv[0], op) ||
-        !ReadString(env, argv[1], req_json)) {
+    if (!ParseArgs<2>(env, info, op, req_json)) {
         return String(env, "");
     }
     const MobileCoreApi *api = dm_mobile_core_v1();
@@ -1765,11 +1574,8 @@ napi_value InvokeMobileCoreJson(napi_env env, napi_callback_info info)
 
 napi_value SetTouchEnabled(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
     bool enabled = false;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 1 || napi_get_value_bool(env, argv[0], &enabled) != napi_ok) {
+    if (!ParseArgs<1>(env, info, enabled)) {
         return Boolean(env, false);
     }
     std::vector<QueuedNativeTouch> release;
@@ -1792,14 +1598,9 @@ napi_value SetTouchEnabled(napi_env env, napi_callback_info info)
 
 napi_value SetDisplayMultiFingerConfig(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 2;
-    napi_value argv[2] = {nullptr, nullptr};
     bool three_enabled = true;
     bool four_enabled = true;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 2 ||
-        napi_get_value_bool(env, argv[0], &three_enabled) != napi_ok ||
-        napi_get_value_bool(env, argv[1], &four_enabled) != napi_ok) {
+    if (!ParseArgs<2>(env, info, three_enabled, four_enabled)) {
         return Boolean(env, false);
     }
     g_three_finger_gesture_enabled.store(three_enabled,
@@ -1828,11 +1629,8 @@ napi_value SetDisplayMultiFingerConfig(napi_env env, napi_callback_info info)
 
 napi_value SetDisplayGestureGate(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
     bool gated = false;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-        argc < 1 || napi_get_value_bool(env, argv[0], &gated) != napi_ok) {
+    if (!ParseArgs<1>(env, info, gated)) {
         return Boolean(env, false);
     }
     (void)dm_ohos_rt_set_display_gesture_gate(EnsureRuntime(), gated);
@@ -1881,106 +1679,56 @@ void RegisterXComponent(napi_env env, napi_value exports)
 napi_value Init(napi_env env, napi_value exports)
 {
     napi_property_descriptor properties[] = {
-        {"startSession", nullptr, StartSession, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"stopSession", nullptr, StopSession, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"requestStop", nullptr, RequestStop, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"reconnectSession", nullptr, ReconnectSession, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"isRunning", nullptr, IsRunning, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"surfaceCreated", nullptr, SurfaceCreated, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"surfaceDestroyed", nullptr, SurfaceDestroyed, nullptr, nullptr,
-         nullptr, napi_default, nullptr},
-        {"sendInput", nullptr, SendInput, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"sendPenInput", nullptr, SendPenInput, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"noteLifecycle", nullptr, NoteLifecycle, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"setWorkMode", nullptr, SetWorkMode, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"setStreamQuality", nullptr, SetStreamQuality, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"setColorProfile", nullptr, SetColorProfile, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"setDynamicRangeMode", nullptr, SetDynamicRangeMode, nullptr, nullptr,
-         nullptr, napi_default, nullptr},
-        {"setAudioPlaybackEnabled", nullptr, SetAudioPlaybackEnabled, nullptr,
-         nullptr, nullptr, napi_default, nullptr},
-        {"setMicAecEnabled", nullptr, SetMicAecEnabled, nullptr, nullptr,
-         nullptr, napi_default, nullptr},
-        {"startMicCapture", nullptr, StartMicCapture, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"stopMicCapture", nullptr, StopMicCapture, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"setMicLocalMuted", nullptr, SetMicLocalMuted, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"setMicMuted", nullptr, SetMicMuted, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"requestMicHotStandby", nullptr, RequestMicHotStandby, nullptr, nullptr,
-         nullptr, napi_default, nullptr},
-        {"micRmsLevel", nullptr, MicRmsLevel, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"reportMicPermissionDenied", nullptr, ReportMicPermissionDenied, nullptr,
-         nullptr, nullptr, napi_default, nullptr},
-        {"setPreferredCodec", nullptr, SetPreferredCodec, nullptr, nullptr,
-         nullptr, napi_default, nullptr},
-        {"setPreferredRefreshHz", nullptr, SetPreferredRefreshHz, nullptr,
-         nullptr, nullptr, napi_default, nullptr},
-        {"setPreferredResolution", nullptr, SetPreferredResolution, nullptr,
-         nullptr, nullptr, napi_default, nullptr},
-        {"setDisplayMetrics", nullptr, SetDisplayMetrics, nullptr, nullptr,
-         nullptr, napi_default, nullptr},
-        {"setTouchEnabled", nullptr, SetTouchEnabled, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"setDisplayGestureGate", nullptr, SetDisplayGestureGate, nullptr,
-         nullptr, nullptr, napi_default, nullptr},
-        {"setDisplayMultiFingerConfig", nullptr, SetDisplayMultiFingerConfig,
-         nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"setDisplayTrackpadTuning", nullptr, SetDisplayTrackpadTuning, nullptr,
-         nullptr, nullptr, napi_default, nullptr},
-        {"snapshotJson", nullptr, SnapshotJson, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"touchBarSubscribe", nullptr, TouchBarSubscribe, nullptr, nullptr,
-         nullptr, napi_default, nullptr},
-        {"touchBarAction", nullptr, TouchBarAction, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"touchBarStateJson", nullptr, TouchBarStateJson, nullptr, nullptr,
-         nullptr, napi_default, nullptr},
-        {"sendClipboardText", nullptr, SendClipboardText, nullptr, nullptr,
-         nullptr, napi_default, nullptr},
-        {"sendTextInput", nullptr, SendTextInput, nullptr, nullptr,
-         nullptr, napi_default, nullptr},
-        {"setClipboardCallback", nullptr, SetClipboardCallback, nullptr,
-         nullptr, nullptr, napi_default, nullptr},
-        {"takeClipboardText", nullptr, TakeClipboardText, nullptr, nullptr,
-         nullptr, napi_default, nullptr},
-        {"startLan", nullptr, StartLan, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"stopLan", nullptr, StopLan, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"discoverLanHosts", nullptr, DiscoverLanHosts, nullptr, nullptr,
-         nullptr, napi_default, nullptr},
-        {"discoverLanHostsAsync", nullptr, DiscoverLanHostsAsync, nullptr,
-         nullptr, nullptr, napi_default, nullptr},
-        {"probeLanHostAsync", nullptr, ProbeLanHostAsync, nullptr,
-         nullptr, nullptr, napi_default, nullptr},
-        {"getLanTrustedHosts", nullptr, GetLanTrustedHosts, nullptr, nullptr,
-         nullptr, napi_default, nullptr},
-        {"forgetLanHost", nullptr, ForgetLanHost, nullptr, nullptr, nullptr,
-         napi_default, nullptr},
-        {"parseLanPairingUri", nullptr, ParseLanPairingUri, nullptr, nullptr,
-         nullptr, napi_default, nullptr},
-        {"isRustCoreAvailable", nullptr, IsRustCoreAvailable, nullptr, nullptr,
-         nullptr, napi_default, nullptr},
-        {"evalPressureCurveRust", nullptr, EvalPressureCurveRust, nullptr,
-         nullptr, nullptr, napi_default, nullptr},
-        {"invokeMobileCoreJson", nullptr, InvokeMobileCoreJson, nullptr,
-         nullptr, nullptr, napi_default, nullptr},
+        Method("startSession", StartSession),
+        Method("stopSession", StopSession),
+        Method("requestStop", RequestStop),
+        Method("reconnectSession", ReconnectSession),
+        Method("isRunning", IsRunning),
+        Method("surfaceCreated", SurfaceCreated),
+        Method("surfaceDestroyed", SurfaceDestroyed),
+        Method("sendInput", SendInput),
+        Method("sendPenInput", SendPenInput),
+        Method("noteLifecycle", NoteLifecycle),
+        Method("setWorkMode", SetWorkMode),
+        Method("setStreamQuality", SetStreamQuality),
+        Method("setColorProfile", SetColorProfile),
+        Method("setDynamicRangeMode", SetDynamicRangeMode),
+        Method("setAudioPlaybackEnabled", SetAudioPlaybackEnabled),
+        Method("setMicAecEnabled", SetMicAecEnabled),
+        Method("startMicCapture", StartMicCapture),
+        Method("stopMicCapture", StopMicCapture),
+        Method("setMicLocalMuted", SetMicLocalMuted),
+        Method("setMicMuted", SetMicMuted),
+        Method("requestMicHotStandby", RequestMicHotStandby),
+        Method("micRmsLevel", MicRmsLevel),
+        Method("reportMicPermissionDenied", ReportMicPermissionDenied),
+        Method("setPreferredCodec", SetPreferredCodec),
+        Method("setPreferredRefreshHz", SetPreferredRefreshHz),
+        Method("setPreferredResolution", SetPreferredResolution),
+        Method("setDisplayMetrics", SetDisplayMetrics),
+        Method("setTouchEnabled", SetTouchEnabled),
+        Method("setDisplayGestureGate", SetDisplayGestureGate),
+        Method("setDisplayMultiFingerConfig", SetDisplayMultiFingerConfig),
+        Method("setDisplayTrackpadTuning", SetDisplayTrackpadTuning),
+        Method("snapshotJson", SnapshotJson),
+        Method("touchBarSubscribe", TouchBarSubscribe),
+        Method("touchBarAction", TouchBarAction),
+        Method("touchBarStateJson", TouchBarStateJson),
+        Method("sendClipboardText", SendClipboardText),
+        Method("sendTextInput", SendTextInput),
+        Method("setClipboardCallback", SetClipboardCallback),
+        Method("takeClipboardText", TakeClipboardText),
+        Method("startLan", StartLan),
+        Method("stopLan", StopLan),
+        Method("discoverLanHosts", DiscoverLanHosts),
+        Method("discoverLanHostsAsync", DiscoverLanHostsAsync),
+        Method("probeLanHostAsync", ProbeLanHostAsync),
+        Method("getLanTrustedHosts", GetLanTrustedHosts),
+        Method("forgetLanHost", ForgetLanHost),
+        Method("parseLanPairingUri", ParseLanPairingUri),
+        Method("isRustCoreAvailable", IsRustCoreAvailable),
+        Method("evalPressureCurveRust", EvalPressureCurveRust),
+        Method("invokeMobileCoreJson", InvokeMobileCoreJson),
     };
     if (napi_define_properties(env, exports,
                                sizeof(properties) / sizeof(properties[0]),

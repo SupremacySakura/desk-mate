@@ -1,5 +1,6 @@
 #include "../src/capture_encoder_async.hpp"
 #include "../src/touchbar_lyrics.hpp"
+#include "../src/json_dom.hpp"
 #include "deskmate/clock.hpp"
 #include "deskmate/lan_policy.hpp"
 #include "deskmate/platform/aoa.hpp"
@@ -6519,6 +6520,124 @@ void test_windows_uipi_prompt_state_and_shell_class_filter() {
   CHECK(!is_harmless_shell_window_class("Photoshop"));
   CHECK(!is_harmless_shell_window_class("TaskManagerWindow"));
   CHECK(!is_harmless_shell_window_class(""));
+}
+
+
+void test_windows_shared_json_parser_boundaries() {
+  using namespace deskmate::windows;
+  using json_dom::JsonParser;
+  using json_dom::JsonValue;
+
+  CHECK(json_dom::json_escape("\b\f\n\r\t\x01\x1f\"\\") ==
+        "\\u0008\\u000c\\n\\r\\t\\u0001\\u001f\\\"\\\\");
+  CHECK(json_dom::json_escape("中文") == "中文");
+
+  auto nested_arrays = [](int count, bool empty_inner) {
+    std::string text;
+    for (int i = 0; i < count; ++i) {
+      text.push_back('[');
+    }
+    if (!empty_inner) {
+      text.push_back('0');
+    }
+    for (int i = 0; i < count; ++i) {
+      text.push_back(']');
+    }
+    return text;
+  };
+
+  {
+    JsonValue root;
+    CHECK(JsonParser(nested_arrays(63, false), 64).parse(root));
+    CHECK(!JsonParser(nested_arrays(64, false), 64).parse(root));
+    CHECK(JsonParser(nested_arrays(64, true), 64).parse(root));
+    CHECK(!JsonParser(nested_arrays(65, true), 64).parse(root));
+  }
+  {
+    JsonValue root;
+    CHECK(JsonParser(nested_arrays(100, false)).parse(root));
+  }
+
+  {
+    JsonValue root;
+    CHECK(JsonParser("{\"s\":\"a\nb\",\"u\":\"\\uD83D\\uDE00\",\"z\":\"\\u0000\",\"dup\":1,\"dup\":2}")
+              .parse(root));
+    CHECK(root.get_string("s") == "a\nb");
+    const std::string cesu8("\xED\xA0\xBD\xED\xB8\x80", 6);
+    CHECK(root.get_string("u") == cesu8);
+    CHECK(root.get_string("z").size() == 1);
+    CHECK(root.get_string("z")[0] == '\0');
+    CHECK(root.get_i64("dup", -1) == 1);
+  }
+  {
+    JsonValue root;
+    CHECK(!JsonParser("\"\\u+123\"").parse(root));
+    CHECK(!JsonParser("\"\\u12\"").parse(root));
+    CHECK(!JsonParser("+1").parse(root));
+    CHECK(!JsonParser("-").parse(root));
+    CHECK(JsonParser("01").parse(root));
+    CHECK(root.num_val == 1.0);
+    CHECK(JsonParser("1.").parse(root));
+    CHECK(root.type == JsonValue::Type::Number && root.num_val == 1.0);
+    CHECK(JsonParser("1e999").parse(root));
+    CHECK(std::isinf(root.num_val));
+  }
+  {
+    JsonValue root;
+    CHECK(JsonParser("{\"a\":\"123abc\",\"b\":-1,\"c\":\"\",\"d\":\"abc\"}")
+              .parse(root));
+    CHECK(root.get_u64("a", 7) == 123);
+    CHECK(root.get_u64("b", 7) == 7);
+    CHECK(root.get_u64("c", 7) == 7);
+    CHECK(root.get_u64("d", 7) == 7);
+  }
+
+  std::error_code ec;
+  const auto tmp_dir = std::filesystem::temp_directory_path(ec);
+  const auto settings_path =
+      (tmp_dir / ("deskmate_json_boundary_" +
+                  std::to_string(random_nonzero_u32()) + ".json")).string();
+  auto write_file = [](const std::string& path, const std::string& text) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << text;
+  };
+
+  write_file(settings_path, "{\"window_snapback_enabled\":false}");
+  SettingsStore store(settings_path);
+  CHECK(!store.prefs().window_snapback_enabled);
+
+  write_file(settings_path, nested_arrays(65, true));
+  CHECK(!store.load());
+  CHECK(!store.prefs().window_snapback_enabled);
+
+  write_file(settings_path, "{\"window_snapback_enabled\":true,\"pad\":" +
+                               nested_arrays(63, false) + "}");
+  SettingsStore deep_store(settings_path);
+  CHECK(!deep_store.load());
+  CHECK(deep_store.prefs().window_snapback_enabled);
+
+  const auto snap_path =
+      (tmp_dir / ("deskmate_snap_json_boundary_" +
+                  std::to_string(random_nonzero_u32()) + ".json")).string();
+  write_file(snap_path,
+             "{\"devices\":[{\"device_id\":\"dev-json\",\"windows\":[{"
+             "\"app_id\":\"Notepad.EXE\",\"window_handle\":\"123\",\"rel_w\":0.25}]}],"
+             "\"pad\":" +
+                 nested_arrays(100, false) + "}");
+  WindowSnapbackStore snap_store(snap_path);
+  const auto snap = snap_store.snapshot_for("dev-json");
+  CHECK(snap.has_value());
+  CHECK(snap->windows.size() == 1);
+  CHECK(snap->windows.front().app_id == "notepad.exe");
+  CHECK(snap->windows.front().window_handle == 123);
+  CHECK(snap->windows.front().rel_w == 0.25);
+
+  write_file(snap_path, "[1,2,3]");
+  CHECK(!snap_store.load());
+  CHECK(snap_store.snapshot_for("dev-json").has_value());
+
+  std::filesystem::remove(settings_path, ec);
+  std::filesystem::remove(snap_path, ec);
 }
 
 void test_windows_window_snapback_planner() {
@@ -16814,6 +16933,7 @@ int main(int argc, char** argv) {
   test_windows_virtual_trackpad_offscreen_cursor_recenter();
   test_windows_plan_synthetic_touch_frame_negative_coords_and_primary();
   test_windows_uipi_prompt_state_and_shell_class_filter();
+  test_windows_shared_json_parser_boundaries();
   test_windows_window_snapback_planner();
   test_usb_speed_slot_policy_and_congestion_threshold();
   test_usb_effective_speed_joint_endpoint_detection();

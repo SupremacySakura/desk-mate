@@ -104,44 +104,24 @@ impl RedactedPerfSummary {
     }
 
     pub fn collect_uncollected_fields(&self) -> Vec<String> {
-        let mut missing = Vec::new();
-        if self.sample_count.is_none() {
-            missing.push("perf.sample_count".to_string());
-        }
-        if self.capture_fps.is_none() {
-            missing.push("perf.capture_fps".to_string());
-        }
-        if self.encode_fps.is_none() {
-            missing.push("perf.encode_fps".to_string());
-        }
-        if self.send_fps.is_none() {
-            missing.push("perf.send_fps".to_string());
-        }
-        if self.receive_fps.is_none() {
-            missing.push("perf.receive_fps".to_string());
-        }
-        if self.decode_fps.is_none() {
-            missing.push("perf.decode_fps".to_string());
-        }
-        if self.commit_fps.is_none() {
-            missing.push("perf.commit_fps".to_string());
-        }
-        if self.present_fps.is_none() {
-            missing.push("perf.present_fps".to_string());
-        }
-        if self.rtt_ms.is_none() {
-            missing.push("perf.rtt_ms".to_string());
-        }
-        if self.encode_ms.is_none() {
-            missing.push("perf.encode_ms".to_string());
-        }
-        if self.bitrate_mbps.is_none() {
-            missing.push("perf.bitrate_mbps".to_string());
-        }
-        if self.loss_pct.is_none() {
-            missing.push("perf.loss_pct".to_string());
-        }
-        missing
+        [
+            ("perf.sample_count", self.sample_count.is_none()),
+            ("perf.capture_fps", self.capture_fps.is_none()),
+            ("perf.encode_fps", self.encode_fps.is_none()),
+            ("perf.send_fps", self.send_fps.is_none()),
+            ("perf.receive_fps", self.receive_fps.is_none()),
+            ("perf.decode_fps", self.decode_fps.is_none()),
+            ("perf.commit_fps", self.commit_fps.is_none()),
+            ("perf.present_fps", self.present_fps.is_none()),
+            ("perf.rtt_ms", self.rtt_ms.is_none()),
+            ("perf.encode_ms", self.encode_ms.is_none()),
+            ("perf.bitrate_mbps", self.bitrate_mbps.is_none()),
+            ("perf.loss_pct", self.loss_pct.is_none()),
+        ]
+        .into_iter()
+        .filter(|(_, missing)| *missing)
+        .map(|(name, _)| name.to_string())
+        .collect()
     }
 }
 
@@ -640,39 +620,48 @@ fn fmt_opt_f32(val: Option<f32>, unit: &str) -> String {
     }
 }
 
+fn write_labeled_triples<'a>(
+    out: &mut String,
+    header: &str,
+    rows: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+) {
+    let mut rows = rows.peekable();
+    if rows.peek().is_none() {
+        return;
+    }
+    let _ = writeln!(out, "{header}");
+    for (a, b, c) in rows {
+        let _ = writeln!(out, "  - {a}: {b} ({c})");
+    }
+}
+
 fn format_device_section(out: &mut String, heading: &str, dev: &RedactedDeviceSummary) {
     let _ = writeln!(out, "## {heading} ({})", dev.alias);
-    let _ = writeln!(out, "- 平台类别: {}", dev.platform_category);
-    let _ = writeln!(out, "- 连接链路: {}", dev.transport_kind);
-    let _ = writeln!(out, "- 工作模式: {}", dev.work_mode);
-    let _ = writeln!(out, "- 连接阶段: {}", dev.connection_phase);
-
-    if !dev.capability_states.is_empty() {
-        let _ = writeln!(out, "- 能力状态:");
-        for cap in &dev.capability_states {
-            let _ = writeln!(
-                out,
-                "  - {}: {} ({})",
-                cap.feature, cap.state, cap.reason_code
-            );
-        }
+    for (label, val) in [
+        ("平台类别", &dev.platform_category),
+        ("连接链路", &dev.transport_kind),
+        ("工作模式", &dev.work_mode),
+        ("连接阶段", &dev.connection_phase),
+    ] {
+        let _ = writeln!(out, "- {label}: {val}");
     }
-
+    write_labeled_triples(
+        out,
+        "- 能力状态:",
+        dev.capability_states
+            .iter()
+            .map(|c| (c.feature.as_str(), c.state.as_str(), c.reason_code.as_str())),
+    );
     if !dev.error_codes.is_empty() {
         let _ = writeln!(out, "- 错误码: {}", dev.error_codes.join(", "));
     }
-
-    if !dev.repair_outcomes.is_empty() {
-        let _ = writeln!(out, "- 修复结果:");
-        for repair in &dev.repair_outcomes {
-            let _ = writeln!(
-                out,
-                "  - {}: {} ({})",
-                repair.action_code, repair.outcome, repair.reason_code
-            );
-        }
-    }
-
+    write_labeled_triples(
+        out,
+        "- 修复结果:",
+        dev.repair_outcomes
+            .iter()
+            .map(|r| (r.action_code.as_str(), r.outcome.as_str(), r.reason_code.as_str())),
+    );
     if !dev.stage_timing_deltas_ms.is_empty() {
         let _ = writeln!(out, "- 阶段耗时:");
         for timing in &dev.stage_timing_deltas_ms {
@@ -687,22 +676,21 @@ fn format_device_section(out: &mut String, heading: &str, dev: &RedactedDeviceSu
         .unwrap_or_else(|| "未采集".to_string());
     let _ = writeln!(out, "- 性能统计 (脱敏):");
     let _ = writeln!(out, "  - 样本数: {sample_str}");
-    let _ = writeln!(out, "  - 采集 FPS: {}", fmt_opt_f32(perf.capture_fps, ""));
-    let _ = writeln!(out, "  - 编码 FPS: {}", fmt_opt_f32(perf.encode_fps, ""));
-    let _ = writeln!(out, "  - 发送 FPS: {}", fmt_opt_f32(perf.send_fps, ""));
-    let _ = writeln!(out, "  - 接收 FPS: {}", fmt_opt_f32(perf.receive_fps, ""));
-    let _ = writeln!(out, "  - 解码 FPS: {}", fmt_opt_f32(perf.decode_fps, ""));
-    let _ = writeln!(out, "  - 提交 FPS: {}", fmt_opt_f32(perf.commit_fps, ""));
-    let _ = writeln!(out, "  - 呈现 FPS: {}", fmt_opt_f32(perf.present_fps, ""));
-    let _ = writeln!(out, "  - 链路 RTT: {}", fmt_opt_f32(perf.rtt_ms, " ms"));
-    let _ = writeln!(out, "  - 编码耗时: {}", fmt_opt_f32(perf.encode_ms, " ms"));
-    let _ = writeln!(
-        out,
-        "  - 码率: {}",
-        fmt_opt_f32(perf.bitrate_mbps, " Mbps")
-    );
-    let _ = writeln!(out, "  - 丢包率: {}", fmt_opt_f32(perf.loss_pct, "%"));
-
+    for (label, val, unit) in [
+        ("采集 FPS", perf.capture_fps, ""),
+        ("编码 FPS", perf.encode_fps, ""),
+        ("发送 FPS", perf.send_fps, ""),
+        ("接收 FPS", perf.receive_fps, ""),
+        ("解码 FPS", perf.decode_fps, ""),
+        ("提交 FPS", perf.commit_fps, ""),
+        ("呈现 FPS", perf.present_fps, ""),
+        ("链路 RTT", perf.rtt_ms, " ms"),
+        ("编码耗时", perf.encode_ms, " ms"),
+        ("码率", perf.bitrate_mbps, " Mbps"),
+        ("丢包率", perf.loss_pct, "%"),
+    ] {
+        let _ = writeln!(out, "  - {label}: {}", fmt_opt_f32(val, unit));
+    }
     if !dev.uncollected_fields.is_empty() {
         let _ = writeln!(out, "- 未采集项: {}", dev.uncollected_fields.join(", "));
     }
@@ -734,46 +722,35 @@ fn format_readable_text(model: &RedactedReportModel) -> String {
 /// Checks `content` against strict privacy leak patterns and optional test canaries.
 pub fn assert_no_sensitive_leaks(content: &str, extra_canaries: &[&str]) -> Result<(), ReportError> {
     let lower = content.to_ascii_lowercase();
-    if lower.contains("deskmate://") {
-        return Err(ReportError::SensitiveContentDetected {
-            rule: "pairing_uri",
-        });
+    let checks: [(bool, &'static str); 7] = [
+        (lower.contains("deskmate://"), "pairing_uri"),
+        (
+            ["/users/", "/home/", "c:\\users\\", "c:/users/", "file://"]
+                .iter()
+                .any(|needle| lower.contains(needle)),
+            "user_home_path",
+        ),
+        (contains_ipv4(content), "ipv4"),
+        (contains_ipv6(content), "ipv6"),
+        (contains_mac(content), "mac_address"),
+        (contains_six_digit_pin(content), "pairing_pin"),
+        (
+            ["clipboard", "keystroke", "macro_content", "serial=", "pin="]
+                .iter()
+                .any(|needle| lower.contains(needle)),
+            "sensitive_marker",
+        ),
+    ];
+    for (hit, rule) in checks {
+        if hit {
+            return Err(ReportError::SensitiveContentDetected { rule });
+        }
     }
-    if lower.contains("/users/")
-        || lower.contains("/home/")
-        || lower.contains("c:\\users\\")
-        || lower.contains("c:/users/")
-        || lower.contains("file://")
+    if extra_canaries
+        .iter()
+        .any(|canary| !canary.is_empty() && content.contains(canary))
     {
-        return Err(ReportError::SensitiveContentDetected {
-            rule: "user_home_path",
-        });
-    }
-    if contains_ipv4(content) {
-        return Err(ReportError::SensitiveContentDetected { rule: "ipv4" });
-    }
-    if contains_ipv6(content) {
-        return Err(ReportError::SensitiveContentDetected { rule: "ipv6" });
-    }
-    if contains_mac(content) {
-        return Err(ReportError::SensitiveContentDetected { rule: "mac_address" });
-    }
-    if contains_six_digit_pin(content) {
-        return Err(ReportError::SensitiveContentDetected { rule: "pairing_pin" });
-    }
-    for sensitive_key in ["clipboard", "keystroke", "macro_content", "serial=", "pin="] {
-        if lower.contains(sensitive_key) {
-            return Err(ReportError::SensitiveContentDetected {
-                rule: "sensitive_marker",
-            });
-        }
-    }
-    for canary in extra_canaries {
-        if !canary.is_empty() && content.contains(canary) {
-            return Err(ReportError::SensitiveContentDetected {
-                rule: "canary_leak",
-            });
-        }
+        return Err(ReportError::SensitiveContentDetected { rule: "canary_leak" });
     }
     Ok(())
 }

@@ -10,6 +10,7 @@ use gpui::{
 };
 use std::rc::Rc;
 use std::time::Duration;
+use crate::row_kit::{flex_row, mono_plain_style, mono_txt_style, txt_plain_style, txt_style};
 
 pub type PanelActionCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -157,17 +158,11 @@ impl Render for FloatingPerfPanel {
             None
         };
 
-        let stability_color = match stability {
-            StabilityLevel::Excellent => p.success,
-            StabilityLevel::Good => p.accent,
-            StabilityLevel::Fluctuating => p.warning,
-            StabilityLevel::Offline => p.text3,
-        };
-        let stability_text_color = match stability {
-            StabilityLevel::Excellent => p.success_text,
-            StabilityLevel::Good => p.accent_deep,
-            StabilityLevel::Fluctuating => p.warning,
-            StabilityLevel::Offline => p.text3,
+        let (stability_color, stability_text_color) = match stability {
+            StabilityLevel::Excellent => (p.success, p.success_text),
+            StabilityLevel::Good => (p.accent, p.accent_deep),
+            StabilityLevel::Fluctuating => (p.warning, p.warning),
+            StabilityLevel::Offline => (p.text3, p.text3),
         };
 
         let on_close = self.callbacks.on_close.clone();
@@ -261,49 +256,30 @@ impl Render for FloatingPerfPanel {
                         })
                         .child(div().size(px(7.0)).rounded(Radii::PILL).bg(stability_color))
                         .child(
-                            div()
-                                .flex_1()
-                                .font_family(mono_font_family())
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text)
+                            mono_txt_style(10.5, FontWeight::SEMIBOLD, p.text).flex_1()
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .child(label),
                         ),
                 )
-                .child(
-                    div()
-                        .id("perf-mini-expand")
-                        .size(px(18.0))
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(move |st| st.bg(hover_bg))
-                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                            cx.stop_propagation();
-                            on_toggle_mini(w, cx);
-                        })
-                        .child(expand_collapse_icon(true, 10.5, p.text2)),
-                )
-                .child(
-                    div()
-                        .id("perf-mini-close")
-                        .size(px(18.0))
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(move |st| st.bg(hover_bg))
-                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                            cx.stop_propagation();
-                            on_close(w, cx);
-                        })
-                        .child(glyph("close", px(10.0), p.text2)),
-                );
+                .child(perf_icon_btn(
+                    "perf-mini-expand",
+                    18.0,
+                    5.0,
+                    None,
+                    Some(hover_bg),
+                    move |w, cx| on_toggle_mini(w, cx),
+                    expand_collapse_icon(true, 10.5, p.text2),
+                ))
+                .child(perf_icon_btn(
+                    "perf-mini-close",
+                    18.0,
+                    5.0,
+                    None,
+                    Some(hover_bg),
+                    move |w, cx| on_close(w, cx),
+                    glyph("close", px(10.0), p.text2),
+                ));
             return if reduced_motion {
                 mini_el.into_any_element()
             } else {
@@ -441,103 +417,63 @@ impl Render for FloatingPerfPanel {
                                     .bg(stability_color),
                             )
                             .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(stability_text_color)
+                                txt_style(11.5, FontWeight::SEMIBOLD, stability_text_color).flex_shrink_0()
                                     .whitespace_nowrap()
                                     .child(stability.label()),
                             )
                             .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(11.0))
-                                    .text_color(p.text3)
+                                txt_plain_style(11.0, p.text3).flex_shrink_0()
                                     .child("·"),
                             )
                             .child(
-                                div()
-                                    .flex_1()
+                                txt_style(11.5, FontWeight::MEDIUM, p.text).flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text)
                                     .whitespace_nowrap()
                                     .overflow_hidden()
                                     .child(device_name),
                             )
                             .when_some(multi_label, |d, lbl| {
                                 d.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .font_family(mono_font_family())
-                                        .text_size(px(9.5))
-                                        .text_color(p.text3)
+                                    mono_plain_style(9.5, p.text3).flex_shrink_0()
                                         .child(lbl),
                                 )
                             }),
                     )
                     // Tilted pin toggle
-                    .child(
-                        div()
-                            .id("perf-btn-pin")
-                            .size(px(22.0))
-                            .rounded(px(6.0))
-                            .bg(if pinned {
-                                p.accent_soft
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                cx.stop_propagation();
-                                on_toggle_pin(w, cx);
-                            })
-                            .child(pin_icon(
-                                12.0,
-                                if pinned { p.accent_deep } else { p.text3 },
-                                pinned,
-                            )),
-                    )
+                    .child(perf_icon_btn(
+                        "perf-btn-pin",
+                        22.0,
+                        6.0,
+                        pinned.then_some(p.accent_soft),
+                        None,
+                        move |w, cx| on_toggle_pin(w, cx),
+                        pin_icon(
+                            12.0,
+                            if pinned { p.accent_deep } else { p.text3 },
+                            pinned,
+                        ),
+                    ))
                     // Mini toggle
-                    .child(
-                        div()
-                            .id("perf-btn-mini")
-                            .size(px(22.0))
-                            .rounded(px(6.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |st| st.bg(hover_bg))
-                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                cx.stop_propagation();
-                                on_toggle_mini(w, cx);
-                            })
-                            .child(expand_collapse_icon(false, 10.5, p.text2)),
-                    )
+                    .child(perf_icon_btn(
+                        "perf-btn-mini",
+                        22.0,
+                        6.0,
+                        None,
+                        Some(hover_bg),
+                        move |w, cx| on_toggle_mini(w, cx),
+                        expand_collapse_icon(false, 10.5, p.text2),
+                    ))
                     // Close
-                    .child(
-                        div()
-                            .id("perf-btn-close")
-                            .size(px(22.0))
-                            .rounded(px(6.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |st| st.bg(hover_bg))
-                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                cx.stop_propagation();
-                                on_close(w, cx);
-                            })
-                            .child(glyph("close", px(10.0), p.text2)),
-                    ),
+                    .child(perf_icon_btn(
+                        "perf-btn-close",
+                        22.0,
+                        6.0,
+                        None,
+                        Some(hover_bg),
+                        move |w, cx| on_close(w, cx),
+                        glyph("close", px(10.0), p.text2),
+                    )),
             )
             // Hairline divider
             .child(div().w_full().h(px(1.0)).bg(p.line))
@@ -582,13 +518,9 @@ impl Render for FloatingPerfPanel {
                     .gap(px(5.0))
                     .child(glyph(banner_icon, px(11.0), banner_color))
                     .child(
-                        div()
-                            .flex_1()
+                        txt_style(10.0, FontWeight::MEDIUM, banner_color).flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(banner_color)
                             .whitespace_nowrap()
                             .child(banner_text),
                     ),
@@ -631,16 +563,9 @@ impl Render for FloatingPerfPanel {
                             }),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
+                        flex_row(4.0)
                             .child(
-                                div()
-                                    .font_family(mono_font_family())
-                                    .text_size(px(9.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text2)
+                                mono_txt_style(9.0, FontWeight::MEDIUM, p.text2)
                                     .whitespace_nowrap()
                                     .child(channel_label),
                             )
@@ -671,10 +596,7 @@ impl Render for FloatingPerfPanel {
                                         on_toggle_details(w, cx);
                                     })
                                     .child(
-                                        div()
-                                            .text_size(px(9.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.text2)
+                                        txt_style(9.0, FontWeight::MEDIUM, p.text2)
                                             .child(if details { "收起" } else { "详情" }),
                                     )
                                     .child(glyph(
@@ -827,6 +749,32 @@ impl Render for FloatingPerfPanel {
 }
 
 /// Compact left-aligned metric tile matching Quiet Squircle palette.
+fn perf_icon_btn(
+    id: &'static str,
+    size_px: f32,
+    radius: f32,
+    bg: Option<gpui::Hsla>,
+    hover_bg: Option<gpui::Hsla>,
+    on_press: impl Fn(&mut Window, &mut App) + 'static,
+    icon: impl IntoElement,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .size(px(size_px))
+        .rounded(px(radius))
+        .when_some(bg, |d, c| d.bg(c))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .when_some(hover_bg, |d, c| d.hover(move |st| st.bg(c)))
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            cx.stop_propagation();
+            on_press(w, cx);
+        })
+        .child(icon)
+}
+
 fn metric_tile(
     p: &Palette,
     value: String,
@@ -844,19 +792,12 @@ fn metric_tile(
         .items_start()
         .gap(px(2.0))
         .child(
-            div()
-                .font_family(mono_font_family())
-                .text_size(px(14.5))
-                .font_weight(FontWeight::BOLD)
-                .text_color(val_color)
+            mono_txt_style(14.5, FontWeight::BOLD, val_color)
                 .whitespace_nowrap()
                 .child(value),
         )
         .child(
-            div()
-                .text_size(px(9.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text3)
+            txt_style(9.0, FontWeight::MEDIUM, p.text3)
                 .whitespace_nowrap()
                 .child(label),
         )
@@ -1019,22 +960,11 @@ fn detail_row(
         .items_center()
         .gap(px(4.0))
         .child(
-            div()
-                .flex_shrink_0()
-                .w(px(28.0))
-                .text_size(px(9.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text3)
+            txt_style(9.0, FontWeight::MEDIUM, p.text3).flex_shrink_0().w(px(28.0))
                 .child(label),
         )
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .font_family(mono_font_family())
-                .text_size(px(8.5))
-                .text_color(value_color)
+            mono_plain_style(8.5, value_color).flex_1().min_w_0().truncate()
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .flex()

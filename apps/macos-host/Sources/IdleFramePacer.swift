@@ -345,6 +345,21 @@ final class IdleFramePacer {
         }
     }
 
+    private func refreshAutoIdleCadence() {
+        guard policy == .auto else { return }
+        let activeFps = Self.computeIdleFps(
+            for: targetFrameRate,
+            policy: .auto,
+            idleElapsedSeconds: 0.0
+        )
+        idleFps = activeFps
+        idleIntervalSeconds = 1.0 / activeFps
+        idleGraceSeconds = Self.computeIdleGraceSeconds(
+            targetFrameRate: targetFrameRate,
+            resolvedIdleFps: activeFps
+        )
+    }
+
     /// Wakes the pacer immediately on cursor/input/recovery activity without waiting
     /// for the next slow auto-idle tick. Returns `true` if the active cadence interval
     /// sped up and the caller should re-arm its idle timer.
@@ -357,19 +372,7 @@ final class IdleFramePacer {
         inIdlePhase = false
         isIdlePaced = false
         lastIdleEmitTime = 0
-        if policy == .auto {
-            let activeFps = Self.computeIdleFps(
-                for: targetFrameRate,
-                policy: .auto,
-                idleElapsedSeconds: 0.0
-            )
-            idleFps = activeFps
-            idleIntervalSeconds = 1.0 / activeFps
-            idleGraceSeconds = Self.computeIdleGraceSeconds(
-                targetFrameRate: targetFrameRate,
-                resolvedIdleFps: activeFps
-            )
-        }
+        refreshAutoIdleCadence()
         if idleSnapshotPixelBuffer != nil || pendingLivePixelBuffer != nil {
             nextIdleDueTime = now + idleGraceSeconds
         } else {
@@ -402,19 +405,7 @@ final class IdleFramePacer {
         inIdlePhase = false
         isIdlePaced = false
         idleElapsedSeconds = 0.0
-        if policy == .auto {
-            let activeFps = Self.computeIdleFps(
-                for: targetFrameRate,
-                policy: .auto,
-                idleElapsedSeconds: 0.0
-            )
-            idleFps = activeFps
-            idleIntervalSeconds = 1.0 / activeFps
-            idleGraceSeconds = Self.computeIdleGraceSeconds(
-                targetFrameRate: targetFrameRate,
-                resolvedIdleFps: activeFps
-            )
-        }
+        refreshAutoIdleCadence()
         lastLiveFrameTime = now
         lastIdleEmitTime = 0
         nextIdleDueTime = now + idleGraceSeconds

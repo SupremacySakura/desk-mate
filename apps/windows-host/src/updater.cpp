@@ -3,6 +3,7 @@
 #include "deskmate/platform/update_crypto.hpp"
 #include "deskmate/platform/update_manifest.hpp"
 #include "deskmate/platform/utf8_path.hpp"
+#include "host_util.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1945,17 +1946,7 @@ LegacyCleanupSummary UpdateManager::cleanup_legacy_artifacts() {
 }
 
 std::string normalize_install_path_for_match(std::string_view path) {
-  auto trim_ws = [](std::string_view sv) {
-    while (!sv.empty() &&
-           std::isspace(static_cast<unsigned char>(sv.front())) != 0) {
-      sv.remove_prefix(1);
-    }
-    while (!sv.empty() &&
-           std::isspace(static_cast<unsigned char>(sv.back())) != 0) {
-      sv.remove_suffix(1);
-    }
-    return sv;
-  };
+  constexpr auto trim_ws = host_util::trim_sv;
 
   path = trim_ws(path);
   if (path.size() >= 2 && path.front() == '"' && path.back() == '"') {

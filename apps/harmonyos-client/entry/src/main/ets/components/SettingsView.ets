@@ -81,7 +81,7 @@ import {
 } from '../deskmate/UiModels';
 import { SettingsGroupIcon } from './SettingsCategoryIcon';
 import { StudioGlyph } from './StudioGlyph';
-import { PillOption, SettingsPillSegment, SettingsToggleRow } from './SettingsControls';
+import { PillOption, SettingsPillRow, SettingsPillSegment, SettingsToggleRow } from './SettingsControls';
 
 const QUALITY_PILL_OPTIONS: Array<PillOption> = [
   { value: '0', label: '标准流畅' },
@@ -515,6 +515,18 @@ export struct SettingsView {
     }
   }
 
+  @Builder
+  private defaultConnectModePillRow() {
+    SettingsPillRow({
+      title: '连接后默认进入模式',
+      subtitle: '默认停留首页，按需自选',
+      options: DEFAULT_MODE_PILL_OPTIONS,
+      selectedValue: normalizeDefaultConnectModePreference(this.defaultConnectMode),
+      compact: this.compact,
+      onSelect: (v: string) => this.onSelectDefaultConnectMode(v)
+    })
+  }
+
   // ==================== 1. 视频 ====================
   @Builder
   private videoSectionBody() {
@@ -704,42 +716,24 @@ export struct SettingsView {
       this.rowDivider()
 
       // 视频编码格式
-      Column({ space: 10 }) {
-        Text('视频编码格式')
-          .fontSize(13.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.theme().text)
-          .width('100%')
-
-        SettingsPillSegment({
-          options: CODEC_PILL_OPTIONS,
-          selectedValue: this.preferredCodec,
-          compact: this.compact,
-          onSelect: (v: string) => this.onSelectCodec(v)
-        })
-      }
-      .width('100%')
-      .padding({ top: 13, bottom: 13 })
+      SettingsPillRow({
+        title: '视频编码格式',
+        options: CODEC_PILL_OPTIONS,
+        selectedValue: this.preferredCodec,
+        compact: this.compact,
+        onSelect: (v: string) => this.onSelectCodec(v)
+      })
 
       this.rowDivider()
 
       // 画质偏好
-      Column({ space: 10 }) {
-        Text('画质偏好')
-          .fontSize(13.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.theme().text)
-          .width('100%')
-
-        SettingsPillSegment({
-          options: QUALITY_PILL_OPTIONS,
-          selectedValue: `${this.streamQualityPreset}`,
-          compact: this.compact,
-          onSelect: (v: string) => this.onSelectStreamQuality(Number(v))
-        })
-      }
-      .width('100%')
-      .padding({ top: 13, bottom: 13 })
+      SettingsPillRow({
+        title: '画质偏好',
+        options: QUALITY_PILL_OPTIONS,
+        selectedValue: `${this.streamQualityPreset}`,
+        compact: this.compact,
+        onSelect: (v: string) => this.onSelectStreamQuality(Number(v))
+      })
 
       this.rowDivider()
 
@@ -787,53 +781,30 @@ export struct SettingsView {
       this.rowDivider()
 
       // 色彩空间
-      Column({ space: 10 }) {
-        Text('色彩空间')
-          .fontSize(13.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.theme().text)
-          .width('100%')
-
-        SettingsPillSegment({
-          options: COLOR_PROFILE_PILL_OPTIONS,
-          selectedValue: `${this.colorProfileMode}`,
-          compact: this.compact,
-          onSelect: (v: string) => this.onSelectColorProfile(Number(v))
-        })
-      }
-      .width('100%')
-      .padding({ top: 13, bottom: 13 })
+      SettingsPillRow({
+        title: '色彩空间',
+        options: COLOR_PROFILE_PILL_OPTIONS,
+        selectedValue: `${this.colorProfileMode}`,
+        compact: this.compact,
+        onSelect: (v: string) => this.onSelectColorProfile(Number(v))
+      })
 
       this.rowDivider()
 
       // 10-bit / 真 HDR
-      Column({ space: 10 }) {
-        Column({ space: 2 }) {
-          Text('10-bit / 真 HDR')
-            .fontSize(13.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.theme().text)
-          Text('需电脑与本机均支持 HEVC Main10')
-            .fontSize(11)
-            .fontColor(this.theme().text3)
-        }
-        .alignItems(HorizontalAlign.Start)
-        .width('100%')
-
-        SettingsPillSegment({
-          options: DYNAMIC_RANGE_OPTIONS.map((opt: RefreshOption): PillOption => ({
-            value: `${opt.value}`,
-            label: opt.title,
-            enabled: this.isDynamicRangeOptionEnabled(opt.value)
-          })),
-          selectedValue: `${this.dynamicRangeMode}`,
-          compact: this.compact,
-          dense: true,
-          onSelect: (v: string) => this.onSelectDynamicRangeMode(Number(v))
-        })
-      }
-      .width('100%')
-      .padding({ top: 13, bottom: 13 })
+      SettingsPillRow({
+        title: '10-bit / 真 HDR',
+        subtitle: '需电脑与本机均支持 HEVC Main10',
+        options: DYNAMIC_RANGE_OPTIONS.map((opt: RefreshOption): PillOption => ({
+          value: `${opt.value}`,
+          label: opt.title,
+          enabled: this.isDynamicRangeOptionEnabled(opt.value)
+        })),
+        selectedValue: `${this.dynamicRangeMode}`,
+        compact: this.compact,
+        dense: true,
+        onSelect: (v: string) => this.onSelectDynamicRangeMode(Number(v))
+      })
     }
     .width('100%')
   }
@@ -842,41 +813,23 @@ export struct SettingsView {
   @Builder
   private screenSectionBody() {
     Column({ space: 0 }) {
-      Column({ space: 10 }) {
-        Text('安全区适配')
-          .fontSize(13.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.theme().text)
-          .width('100%')
-
-        SettingsPillSegment({
-          options: SAFE_AREA_PILL_OPTIONS,
-          selectedValue: this.safeAreaMode,
-          compact: this.compact,
-          onSelect: (v: string) => this.onSelectSafeArea(v)
-        })
-      }
-      .width('100%')
-      .padding({ top: 13, bottom: 13 })
+      SettingsPillRow({
+        title: '安全区适配',
+        options: SAFE_AREA_PILL_OPTIONS,
+        selectedValue: this.safeAreaMode,
+        compact: this.compact,
+        onSelect: (v: string) => this.onSelectSafeArea(v)
+      })
 
       this.rowDivider()
 
-      Column({ space: 10 }) {
-        Text('副屏方向')
-          .fontSize(13.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.theme().text)
-          .width('100%')
-
-        SettingsPillSegment({
-          options: ORIENTATION_PILL_OPTIONS,
-          selectedValue: this.displayOrientation,
-          compact: this.compact,
-          onSelect: (v: string) => this.onSelectDisplayOrientation(v)
-        })
-      }
-      .width('100%')
-      .padding({ top: 13, bottom: 13 })
+      SettingsPillRow({
+        title: '副屏方向',
+        options: ORIENTATION_PILL_OPTIONS,
+        selectedValue: this.displayOrientation,
+        compact: this.compact,
+        onSelect: (v: string) => this.onSelectDisplayOrientation(v)
+      })
 
       this.rowDivider()
 
@@ -894,53 +847,18 @@ export struct SettingsView {
   @Builder
   private linkSectionBody() {
     Column({ space: 0 }) {
-      Column({ space: 10 }) {
-        Column({ space: 2 }) {
-          Text('连接后默认进入模式')
-            .fontSize(13.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.theme().text)
-          Text('默认停留首页，按需自选')
-            .fontSize(11)
-            .fontColor(this.theme().text3)
-        }
-        .alignItems(HorizontalAlign.Start)
-        .width('100%')
-
-        SettingsPillSegment({
-          options: DEFAULT_MODE_PILL_OPTIONS,
-          selectedValue: normalizeDefaultConnectModePreference(this.defaultConnectMode),
-          compact: this.compact,
-          onSelect: (v: string) => this.onSelectDefaultConnectMode(v)
-        })
-      }
-      .width('100%')
-      .padding({ top: 13, bottom: 13 })
+      this.defaultConnectModePillRow()
 
       this.rowDivider()
 
-      Column({ space: 10 }) {
-        Column({ space: 2 }) {
-          Text('局域网 UDP + FEC 抗抖动')
-            .fontSize(13.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.theme().text)
-          Text('仅私网传输 · 零公网外联')
-            .fontSize(11)
-            .fontColor(this.theme().text3)
-        }
-        .alignItems(HorizontalAlign.Start)
-        .width('100%')
-
-        SettingsPillSegment({
-          options: LAN_FEC_PILL_OPTIONS,
-          selectedValue: `${this.lanFecMode}`,
-          compact: this.compact,
-          onSelect: (v: string) => this.onSelectLanFecMode(Number(v))
-        })
-      }
-      .width('100%')
-      .padding({ top: 13, bottom: 13 })
+      SettingsPillRow({
+        title: '局域网 UDP + FEC 抗抖动',
+        subtitle: '仅私网传输 · 零公网外联',
+        options: LAN_FEC_PILL_OPTIONS,
+        selectedValue: `${this.lanFecMode}`,
+        compact: this.compact,
+        onSelect: (v: string) => this.onSelectLanFecMode(Number(v))
+      })
 
       this.rowDivider()
 
@@ -1111,24 +1029,15 @@ export struct SettingsView {
       if (this.canvasGesturesEnabled) {
         this.rowDivider()
 
-        Column({ space: 10 }) {
-          Text('画布手势激活时机')
-            .fontSize(13.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.theme().text)
-            .width('100%')
-
-          SettingsPillSegment({
-            options: CANVAS_ACTIVATION_PILL_OPTIONS,
-            selectedValue: this.canvasGestureActivation,
-            compact: this.compact,
-            onSelect: (v: string) => this.onSelectCanvasGestureActivation(
-              v === 'always' ? 'always' : 'stylus_window'
-            )
-          })
-        }
-        .width('100%')
-        .padding({ top: 13, bottom: 13 })
+        SettingsPillRow({
+          title: '画布手势激活时机',
+          options: CANVAS_ACTIVATION_PILL_OPTIONS,
+          selectedValue: this.canvasGestureActivation,
+          compact: this.compact,
+          onSelect: (v: string) => this.onSelectCanvasGestureActivation(
+            v === 'always' ? 'always' : 'stylus_window'
+          )
+        })
       }
     }
     .width('100%')
@@ -1244,24 +1153,15 @@ export struct SettingsView {
       this.rowDivider()
 
       // 外观风格
-      Column({ space: 10 }) {
-        Text('外观风格')
-          .fontSize(13.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.theme().text)
-          .width('100%')
-
-        SettingsPillSegment({
-          options: APPEARANCE_PILL_OPTIONS,
-          selectedValue: this.appearanceMode,
-          compact: this.compact,
-          onSelect: (v: string) => this.onSelectAppearanceMode(
-            v === 'light' || v === 'dark' ? v : 'system'
-          )
-        })
-      }
-      .width('100%')
-      .padding({ top: 13, bottom: 13 })
+      SettingsPillRow({
+        title: '外观风格',
+        options: APPEARANCE_PILL_OPTIONS,
+        selectedValue: this.appearanceMode,
+        compact: this.compact,
+        onSelect: (v: string) => this.onSelectAppearanceMode(
+          v === 'light' || v === 'dark' ? v : 'system'
+        )
+      })
 
       this.rowDivider()
 
@@ -1726,28 +1626,15 @@ export struct SettingsView {
   private generalGroupBody() {
     Column({ space: 0 }) {
       this.sectionSubHeader('默认工作模式')
-      Column({ space: 10 }) {
-        Column({ space: 2 }) {
-          Text('连接后默认进入模式')
-            .fontSize(13.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.theme().text)
-          Text('默认停留首页，按需自选')
-            .fontSize(11)
-            .fontColor(this.theme().text3)
-        }
-        .alignItems(HorizontalAlign.Start)
-        .width('100%')
-
-        SettingsPillSegment({
-          options: DEFAULT_MODE_PILL_OPTIONS,
-          selectedValue: normalizeDefaultConnectModePreference(this.defaultConnectMode),
-          compact: this.compact,
-          onSelect: (v: string) => this.onSelectDefaultConnectMode(v)
-        })
-      }
-      .width('100%')
-      .padding({ top: 10, bottom: 13 })
+      SettingsPillRow({
+        title: '连接后默认进入模式',
+        subtitle: '默认停留首页，按需自选',
+        options: DEFAULT_MODE_PILL_OPTIONS,
+        selectedValue: normalizeDefaultConnectModePreference(this.defaultConnectMode),
+        compact: this.compact,
+        padTop: 10,
+        onSelect: (v: string) => this.onSelectDefaultConnectMode(v)
+      })
 
       this.rowDivider()
       this.sectionSubHeader('外观与主题')
@@ -2044,19 +1931,7 @@ export struct SettingsView {
               this.reconnectBanner()
 
               Column() {
-                if (this.activeGroup === SettingsGroupId.CONNECTION) {
-                  this.connectionGroupBody()
-                } else if (this.activeGroup === SettingsGroupId.DISPLAY) {
-                  this.displayGroupBody()
-                } else if (this.activeGroup === SettingsGroupId.INPUT) {
-                  this.inputGroupBody()
-                } else if (this.activeGroup === SettingsGroupId.AUDIO_COLLAB) {
-                  this.audioCollabGroupBody()
-                } else if (this.activeGroup === SettingsGroupId.SYSTEM_DIAG) {
-                  this.systemDiagGroupBody()
-                } else {
-                  this.generalGroupBody()
-                }
+                this.groupContentFor(this.activeGroup)
               }
               .width('100%')
               .padding({ left: 24, right: 24, top: 6, bottom: 14 })

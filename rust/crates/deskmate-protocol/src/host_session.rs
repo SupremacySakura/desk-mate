@@ -6,8 +6,7 @@ use std::collections::BTreeSet;
 
 use crate::io::{ByteIo, IoStatus, MonotonicClock};
 use crate::lifecycle::{
-    decode_clock_message, ClockEstimate, ClockMessage, ClockMessageKind, ClockSample,
-    ClockSyncEstimator,
+    decode_clock_message, ClockMessage, ClockMessageKind, ClockSample, ClockSyncEstimator,
 };
 use crate::protocol::{
     client_supports_clipboard_sync, client_supports_extended_prepare, client_supports_input_share,
@@ -15,17 +14,16 @@ use crate::protocol::{
     decode_client_platform, decode_input_payload, decode_input_share_control,
     decode_pen_input_payload, decode_session_readiness, decode_set_work_mode,
     decode_stream_profile, decode_stream_quality, decode_text_input, encode_audio_payload,
-    encode_input_share_control, encode_packet, encode_session_readiness, encode_set_work_mode,
-    encode_stream_prepare_body, encode_stream_profile, encode_stream_quality,
-    encode_tablet_target_info, is_pen_input_payload, is_stream_profile_compatible,
-    is_touch_bar_opcode, AudioFrame, CapabilitySet, ClientPlatform, ColorProfileMessage,
-    ControlMessage, ControlOpcode, Header, HostCapabilities, HostOs, InputEvent,
-    InputShareControlMessage, LanTransportFeedbackMessage, LanVideoConfigMessage, MessageType,
-    MicControlMessage, Packet, PenInputEvent, SessionReadinessMessage, SetWorkModeMessage,
-    StreamProfile, StreamQualityMessage, TabletTargetInfoMessage, TextInputMessage,
-    TrackpadBackend, VideoFrameToSend, WorkMode, K_AUDIO_FLAG_UPLINK_MIC, K_FLAG_KEY_FRAME,
-    K_INPUT_CAP_CLIPBOARD_SYNC, K_INPUT_CAP_INPUT_SHARE, K_INPUT_CAP_READINESS_FEEDBACK,
-    K_INPUT_CAP_TEXT_INPUT, K_MAX_NON_VIDEO_PAYLOAD, K_STREAM_QUALITY_FLAG_ACK,
+    encode_packet, encode_set_work_mode, encode_stream_prepare_body, encode_stream_profile,
+    encode_stream_quality, encode_tablet_target_info, is_pen_input_payload,
+    is_stream_profile_compatible, is_touch_bar_opcode, AudioFrame, CapabilitySet, ClientPlatform,
+    ColorProfileMessage, ControlMessage, ControlOpcode, Header, HostCapabilities, HostOs,
+    InputEvent, InputShareControlMessage, LanTransportFeedbackMessage, LanVideoConfigMessage,
+    MessageType, MicControlMessage, Packet, PenInputEvent, SessionReadinessMessage,
+    SetWorkModeMessage, StreamProfile, StreamQualityMessage, TabletTargetInfoMessage,
+    TextInputMessage, TrackpadBackend, VideoFrameToSend, WorkMode, K_AUDIO_FLAG_UPLINK_MIC,
+    K_FLAG_KEY_FRAME, K_INPUT_CAP_CLIPBOARD_SYNC, K_INPUT_CAP_INPUT_SHARE,
+    K_INPUT_CAP_READINESS_FEEDBACK, K_INPUT_CAP_TEXT_INPUT, K_STREAM_QUALITY_FLAG_ACK,
     K_WORK_MODE_FLAG_ACK, K_WORK_MODE_FLAG_REJECTED,
 };
 use crate::recovery::decode_recovery_id;
@@ -39,12 +37,15 @@ use crate::session::{
     validate_capabilities_for_start, validate_limits, write_u32, AudioSendStatus,
     ClipboardSendStatus, DecodedEndpointEvent, EndpointCore, HostBoundary, HostEvent,
     HostInputState, HostSessionConfig, HostVideoState, NegotiatedStream, OrderedHostInputItem,
-    ReceivedAudioFrame, ReceivedClipboardText, ReceivedTouchBarMessage, ReconfigurationPhase,
-    ReconfigurationStatus, SessionCommandStatus, SessionFailure, SessionState, VideoSendStatus,
+    ReceivedAudioFrame, ReceivedTouchBarMessage, ReconfigurationPhase, ReconfigurationStatus,
+    SessionCommandStatus, SessionFailure, SessionState, VideoSendStatus,
     K_COMMIT_ACK_FIRST_IDR_STAGE, K_HEARTBEAT_INTERVAL_NS,
     K_KEYBOARD_TRACKPAD_KEEPALIVE_INTERVAL_NS, K_MAX_QUEUED_AUDIO_FRAMES,
     K_MAX_QUEUED_INPUT_EVENTS, K_MAX_QUEUED_INPUT_SHARE_CONTROL_MESSAGES,
     K_MAX_QUEUED_READINESS_MESSAGES, K_MAX_QUEUED_TEXT_INPUT_MESSAGES, K_PEER_SILENCE_TIMEOUT_NS,
+};
+use crate::session_shared_methods::{
+    dm_common_session_methods, dm_core_getters, dm_io_boundary_accessors,
 };
 
 struct PendingClockRequest {
@@ -197,22 +198,6 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
             received_touch_bar_messages: Vec::new(),
             received_uplink_audio_frames: Vec::new(),
         }
-    }
-
-    pub fn io(&self) -> &I {
-        &self.io
-    }
-
-    pub fn io_mut(&mut self) -> &mut I {
-        &mut self.io
-    }
-
-    pub fn boundary(&self) -> &B {
-        &self.boundary
-    }
-
-    pub fn boundary_mut(&mut self) -> &mut B {
-        &mut self.boundary
     }
 
     pub fn start(&mut self) {
@@ -402,37 +387,20 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
         }
     }
 
+    dm_io_boundary_accessors!();
+
+    dm_core_getters! {
+        state -> SessionState,
+        is_terminal -> bool,
+        failure -> Option<SessionFailure>,
+        failure_detail -> &'static str,
+        session_nonce -> u32,
+        negotiated_stream -> Option<&NegotiatedStream>,
+    }
+
+    dm_common_session_methods!();
+
     // --- Accessors ---
-
-    #[must_use]
-    pub const fn state(&self) -> SessionState {
-        self.core.state()
-    }
-
-    #[must_use]
-    pub const fn is_terminal(&self) -> bool {
-        self.core.is_terminal()
-    }
-
-    #[must_use]
-    pub const fn failure(&self) -> Option<SessionFailure> {
-        self.core.failure()
-    }
-
-    #[must_use]
-    pub const fn failure_detail(&self) -> &'static str {
-        self.core.failure_detail()
-    }
-
-    #[must_use]
-    pub const fn session_nonce(&self) -> u32 {
-        self.core.session_nonce()
-    }
-
-    #[must_use]
-    pub const fn negotiated_stream(&self) -> Option<&NegotiatedStream> {
-        self.core.negotiated_stream()
-    }
 
     #[must_use]
     pub const fn active_video_stream(&self) -> Option<&NegotiatedStream> {
@@ -520,11 +488,6 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
         self.extended_display_present
     }
 
-    #[must_use]
-    pub const fn work_mode(&self) -> WorkMode {
-        self.work_mode
-    }
-
     pub fn set_mirror_available(&mut self, available: bool) {
         self.mirror_available = available;
     }
@@ -544,11 +507,6 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
     }
 
     #[must_use]
-    pub const fn stream_quality(&self) -> StreamQualityMessage {
-        self.stream_quality
-    }
-
-    #[must_use]
     pub const fn stream_quality_revision(&self) -> u64 {
         self.stream_quality_revision
     }
@@ -565,21 +523,6 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
     #[must_use]
     pub const fn input_state(&self) -> HostInputState {
         self.input_state
-    }
-
-    #[must_use]
-    pub const fn reconfiguration(&self) -> Option<&ReconfigurationStatus> {
-        self.reconfiguration.as_ref()
-    }
-
-    #[must_use]
-    pub const fn clock_estimate(&self) -> Option<&ClockEstimate> {
-        self.clock_estimator.estimate()
-    }
-
-    #[must_use]
-    pub const fn tablet_target_info(&self) -> Option<&TabletTargetInfoMessage> {
-        self.tablet_target_info.as_ref()
     }
 
     #[must_use]
@@ -804,11 +747,6 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
         self.core
             .transition(SessionState::Stopped, None, self.clock.now_ns());
         self.refresh_states();
-    }
-
-    pub fn stop(&mut self) {
-        self.request_stop();
-        self.complete_stop();
     }
 
     pub fn pause(&mut self) -> SessionCommandStatus {
@@ -1252,28 +1190,6 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
         SessionCommandStatus::Ok
     }
 
-    pub fn send_touch_bar_message(
-        &mut self,
-        opcode: ControlOpcode,
-        body: &[u8],
-    ) -> SessionCommandStatus {
-        let Some(config_id) = self.core.negotiated_stream().map(|s| s.config_id) else {
-            return SessionCommandStatus::InvalidState;
-        };
-        if self.core.is_terminal() || self.core.state() != SessionState::Streaming {
-            return SessionCommandStatus::InvalidState;
-        }
-        if !is_touch_bar_opcode(opcode) || body.len() > K_MAX_NON_VIDEO_PAYLOAD - 10 {
-            return SessionCommandStatus::InvalidArgument;
-        }
-        self.queue_control(opcode, 0, config_id, body.to_vec(), 0);
-        SessionCommandStatus::Ok
-    }
-
-    pub fn take_touch_bar_messages(&mut self) -> Vec<ReceivedTouchBarMessage> {
-        std::mem::take(&mut self.received_touch_bar_messages)
-    }
-
     pub fn send_clipboard_text(&mut self, utf8: &str) -> ClipboardSendStatus {
         let config_id = self.core.negotiated_stream().map_or(0, |s| s.config_id);
         let negotiated = self.clipboard_sync_negotiated();
@@ -1291,10 +1207,6 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
         }
     }
 
-    pub fn take_clipboard_texts(&mut self) -> Vec<ReceivedClipboardText> {
-        self.core.take_clipboard_texts()
-    }
-
     pub fn send_color_profile(&mut self, message: &ColorProfileMessage) -> SessionCommandStatus {
         let config_id = self.core.negotiated_stream().map_or(0, |s| s.config_id);
         match self.core.build_color_profile_packet(message, config_id) {
@@ -1306,20 +1218,6 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
         }
     }
 
-    pub fn take_color_profile_messages(&mut self) -> Vec<ColorProfileMessage> {
-        self.core.take_color_profile_messages()
-    }
-
-    #[must_use]
-    pub const fn color_profile(&self) -> ColorProfileMessage {
-        self.core.color_profile()
-    }
-
-    #[must_use]
-    pub const fn color_profile_revision(&self) -> u64 {
-        self.core.color_profile_revision()
-    }
-
     pub fn send_mic_control(&mut self, message: &MicControlMessage) -> SessionCommandStatus {
         let config_id = self.core.negotiated_stream().map_or(0, |s| s.config_id);
         match self.core.build_mic_control_packet(message, config_id) {
@@ -1329,10 +1227,6 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
             }
             Err(status) => status,
         }
-    }
-
-    pub fn take_mic_control_messages(&mut self) -> Vec<MicControlMessage> {
-        self.core.take_mic_control_messages()
     }
 
     pub fn send_lan_video_config(
@@ -1347,20 +1241,6 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
             }
             Err(status) => status,
         }
-    }
-
-    pub fn take_lan_video_config_messages(&mut self) -> Vec<LanVideoConfigMessage> {
-        self.core.take_lan_video_config_messages()
-    }
-
-    #[must_use]
-    pub const fn lan_video_config(&self) -> Option<&LanVideoConfigMessage> {
-        self.core.lan_video_config()
-    }
-
-    #[must_use]
-    pub const fn lan_video_config_revision(&self) -> u64 {
-        self.core.lan_video_config_revision()
     }
 
     pub fn send_lan_transport_feedback(
@@ -1378,75 +1258,6 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
             }
             Err(status) => status,
         }
-    }
-
-    pub fn take_lan_transport_feedback_messages(&mut self) -> Vec<LanTransportFeedbackMessage> {
-        self.core.take_lan_transport_feedback_messages()
-    }
-
-    #[must_use]
-    pub const fn last_lan_transport_feedback(&self) -> Option<&LanTransportFeedbackMessage> {
-        self.core.last_lan_transport_feedback()
-    }
-
-    pub fn send_session_readiness(
-        &mut self,
-        message: &SessionReadinessMessage,
-    ) -> SessionCommandStatus {
-        let Some(config_id) = self.core.negotiated_stream().map(|s| s.config_id) else {
-            return SessionCommandStatus::InvalidState;
-        };
-        if self.core.is_terminal() || !self.readiness_feedback_negotiated() {
-            return SessionCommandStatus::InvalidState;
-        }
-        if !matches!(
-            self.core.state(),
-            SessionState::Streaming
-                | SessionState::AwaitingFirstIdr
-                | SessionState::Reconfiguring
-                | SessionState::Paused
-        ) {
-            return SessionCommandStatus::InvalidState;
-        }
-        let Ok(body) = encode_session_readiness(message) else {
-            return SessionCommandStatus::InvalidArgument;
-        };
-        self.queue_control(ControlOpcode::SessionReadiness, 0, config_id, body, 0);
-        SessionCommandStatus::Ok
-    }
-
-    pub fn take_session_readiness_messages(&mut self) -> Vec<SessionReadinessMessage> {
-        std::mem::take(&mut self.readiness_messages)
-    }
-
-    pub fn send_input_share_control(
-        &mut self,
-        message: &InputShareControlMessage,
-    ) -> SessionCommandStatus {
-        let Some(config_id) = self.core.negotiated_stream().map(|s| s.config_id) else {
-            return SessionCommandStatus::InvalidState;
-        };
-        if self.core.is_terminal() || !self.input_share_negotiated() {
-            return SessionCommandStatus::InvalidState;
-        }
-        if !matches!(
-            self.core.state(),
-            SessionState::Streaming
-                | SessionState::AwaitingFirstIdr
-                | SessionState::Reconfiguring
-                | SessionState::Paused
-        ) {
-            return SessionCommandStatus::InvalidState;
-        }
-        let Ok(body) = encode_input_share_control(message) else {
-            return SessionCommandStatus::InvalidArgument;
-        };
-        self.queue_control(ControlOpcode::InputShareControl, 0, config_id, body, 0);
-        SessionCommandStatus::Ok
-    }
-
-    pub fn take_input_share_control_messages(&mut self) -> Vec<InputShareControlMessage> {
-        std::mem::take(&mut self.input_share_control_messages)
     }
 
     // --- Internal protocol handlers ---

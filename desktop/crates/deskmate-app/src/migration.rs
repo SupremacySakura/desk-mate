@@ -1,6 +1,7 @@
 use crate::config::{backup_path_for_config_v2, ConfigV2, PairedDeviceV2};
 use crate::preferences::PerformancePreferencePreset;
 use crate::theme::{AccentPreset, AppearanceMode, HexColor};
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
@@ -98,47 +99,66 @@ struct LegacyWindowsPrefs {
 }
 
 /// Imports macOS `oink.*` UserDefaults keys exported as a flat JSON object.
-pub fn import_macos_oink_defaults_map(cfg: &mut ConfigV2, map: &HashMap<String, serde_json::Value>) -> bool {
+fn apply_str_field<T>(
+    map: &HashMap<String, serde_json::Value>,
+    key: &str,
+    dst: &mut T,
+    parse: impl Fn(&str) -> Option<T>,
+) -> bool {
+    if let Some(v) = map.get(key).and_then(|v| v.as_str()).and_then(parse) {
+        *dst = v;
+        true
+    } else {
+        false
+    }
+}
+
+fn apply_bool_field(map: &HashMap<String, serde_json::Value>, key: &str, dst: &mut bool) -> bool {
+    if let Some(v) = map.get(key).and_then(|v| v.as_bool()) {
+        *dst = v;
+        true
+    } else {
+        false
+    }
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+fn preserve_source_path(cfg: &mut ConfigV2, path: &Path) {
+    cfg.legacy_import_meta
+        .source_paths_preserved
+        .push(path.display().to_string());
+}
+
+pub fn import_macos_oink_defaults_map(
+    cfg: &mut ConfigV2,
+    map: &HashMap<String, serde_json::Value>,
+) -> bool {
     let mut changed = false;
-    if let Some(raw) = map.get("oink.appearanceMode").and_then(|v| v.as_str()) {
-        if let Some(mode) = AppearanceMode::parse_str(raw) {
-            cfg.appearance = mode;
-            changed = true;
-        }
-    }
-    if let Some(raw) = map.get("oink.accentPreset").and_then(|v| v.as_str()) {
-        if let Some(preset) = AccentPreset::parse_str(raw) {
-            cfg.accent_preset = preset;
-            changed = true;
-        }
-    }
-    if let Some(raw) = map.get("oink.customAccentHex").and_then(|v| v.as_str()) {
-        if let Some(hex) = HexColor::normalize(raw) {
-            cfg.custom_accent_hex = hex;
-            changed = true;
-        }
-    }
-    if let Some(v) = map.get("oink.reduceMotion").and_then(|v| v.as_bool()) {
-        cfg.reduced_motion = v;
+    if apply_str_field(map, "oink.appearanceMode", &mut cfg.appearance, AppearanceMode::parse_str) {
         changed = true;
     }
-    if let Some(v) = map.get("oink.sidebarCollapsed").and_then(|v| v.as_bool()) {
-        cfg.sidebar_collapsed = v;
+    if apply_str_field(map, "oink.accentPreset", &mut cfg.accent_preset, AccentPreset::parse_str) {
         changed = true;
     }
-    if let Some(v) = map.get("oink.perfMonitor.miniMode").and_then(|v| v.as_bool()) {
-        cfg.floating_panel.mini_mode = v;
+    if apply_str_field(map, "oink.customAccentHex", &mut cfg.custom_accent_hex, HexColor::normalize) {
         changed = true;
     }
-    if let Some(v) = map.get("oink.perfMonitor.pinned").and_then(|v| v.as_bool()) {
-        cfg.floating_panel.pinned = v;
+    if apply_bool_field(map, "oink.reduceMotion", &mut cfg.reduced_motion) {
         changed = true;
     }
-    if let Some(v) = map
-        .get("oink.perfMonitor.detailsExpanded")
-        .and_then(|v| v.as_bool())
-    {
-        cfg.floating_panel.details_expanded = v;
+    if apply_bool_field(map, "oink.sidebarCollapsed", &mut cfg.sidebar_collapsed) {
+        changed = true;
+    }
+    if apply_bool_field(map, "oink.perfMonitor.miniMode", &mut cfg.floating_panel.mini_mode) {
+        changed = true;
+    }
+    if apply_bool_field(map, "oink.perfMonitor.pinned", &mut cfg.floating_panel.pinned) {
+        changed = true;
+    }
+    if apply_bool_field(map, "oink.perfMonitor.detailsExpanded", &mut cfg.floating_panel.details_expanded) {
         changed = true;
     }
     changed
@@ -171,10 +191,7 @@ pub fn import_legacy_configs_with_oink(
 
     if let Some(path) = macos_paired_devices_path {
         if path.exists() {
-            match fs::read(path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Vec<LegacyMacosDevice>>(&bytes).ok())
-            {
+            match read_json::<Vec<LegacyMacosDevice>>(path) {
                 Some(devices) => {
                     for dev in devices {
                         cfg.paired_devices.push(PairedDeviceV2 {
@@ -190,22 +207,12 @@ pub fn import_legacy_configs_with_oink(
                             preferred_scale_preset: dev.preferred_scale_preset,
                             manual_connect_only: dev.manual_connect_only.unwrap_or(false),
                             source: "macos_legacy".to_string(),
-                            trusted_fingerprint: None,
-                            preferred_transport: None,
-                            preferred_audio_enabled: None,
-                            preferred_performance_preset: None,
-                            preferred_priority_tier: None,
-                            preferred_mirror_source: None,
-                            preferred_work_mode: None,
-                            last_successful_work_mode: None,
-                            custom_bitrate_mbps: None,
+                            ..Default::default()
                         });
                     }
                     report.macos_devices_imported = cfg.paired_devices.len();
                     cfg.legacy_import_meta.imported_macos_paired_devices = true;
-                    cfg.legacy_import_meta
-                        .source_paths_preserved
-                        .push(path.display().to_string());
+                    preserve_source_path(&mut cfg, path);
                 }
                 None => {
                     report.warnings.push(format!(
@@ -219,16 +226,11 @@ pub fn import_legacy_configs_with_oink(
 
     if let Some(path) = macos_snapback_path {
         if path.exists() {
-            let valid_json = fs::read(path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .is_some();
+            let valid_json = read_json::<serde_json::Value>(path).is_some();
             if valid_json {
                 report.macos_snapback_seen = true;
                 cfg.legacy_import_meta.imported_macos_snapback = true;
-                cfg.legacy_import_meta
-                    .source_paths_preserved
-                    .push(path.display().to_string());
+                preserve_source_path(&mut cfg, path);
             } else {
                 report.warnings.push(format!(
                     "无法解析旧 macOS 窗口回弹文件: {}",
@@ -240,18 +242,12 @@ pub fn import_legacy_configs_with_oink(
 
     if let Some(path) = macos_oink_defaults_path {
         if path.exists() {
-            match fs::read(path)
-                .ok()
-                .and_then(|bytes| {
-                    serde_json::from_slice::<HashMap<String, serde_json::Value>>(&bytes).ok()
-                }) {
+            match read_json::<HashMap<String, serde_json::Value>>(path) {
                 Some(map) => {
                     if import_macos_oink_defaults_map(&mut cfg, &map) {
                         report.macos_oink_prefs_imported = true;
                         cfg.legacy_import_meta.imported_macos_oink_prefs = true;
-                        cfg.legacy_import_meta
-                            .source_paths_preserved
-                            .push(path.display().to_string());
+                        preserve_source_path(&mut cfg, path);
                     }
                 }
                 None => {
@@ -266,65 +262,41 @@ pub fn import_legacy_configs_with_oink(
 
     if let Some(path) = windows_settings_path {
         if path.exists() {
-            match fs::read(path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<LegacyWindowsPrefs>(&bytes).ok())
-            {
+            match read_json::<LegacyWindowsPrefs>(path) {
                 Some(win) => {
                     let prefs = &mut cfg.preferences;
-                    if let Some(v) = win.auto_virtual_display {
-                        prefs.auto_virtual_display = v;
+                    macro_rules! copy_pref {
+                        ($($field:ident),* $(,)?) => { $(
+                            if let Some(v) = win.$field {
+                                prefs.$field = v;
+                            }
+                        )* };
                     }
-                    if let Some(v) = win.window_snapback_enabled {
-                        prefs.window_snapback_enabled = v;
-                    }
-                    if let Some(v) = win.default_position {
-                        prefs.default_position = v;
-                    }
-                    if let Some(v) = win.default_virtual_scale_percent {
-                        prefs.default_virtual_scale_percent = v;
-                    }
-                    if let Some(v) = win.allow_input {
-                        prefs.allow_input = v;
-                    }
-                    if let Some(v) = win.clipboard_sync_enabled {
-                        prefs.clipboard_sync_enabled = v;
-                    }
-                    if let Some(v) = win.touch_input_mode {
-                        prefs.touch_input_mode = v;
-                    }
-                    if let Some(v) = win.multi_finger_gesture_mode {
-                        prefs.multi_finger_gesture_mode = v;
-                    }
-                    if let Some(v) = win.auto_start_service {
-                        prefs.auto_start_service = v;
-                    }
-                    if let Some(v) = win.auto_connect_on_plug {
-                        prefs.auto_connect_on_plug = v;
-                    }
-                    if let Some(v) = win.auto_check_updates {
-                        prefs.auto_check_updates = v;
-                    }
-                    if let Some(v) = win.lan_service_enabled {
-                        prefs.lan_service_enabled = v;
-                    }
+                    copy_pref!(
+                        auto_virtual_display,
+                        window_snapback_enabled,
+                        default_position,
+                        default_virtual_scale_percent,
+                        allow_input,
+                        clipboard_sync_enabled,
+                        touch_input_mode,
+                        multi_finger_gesture_mode,
+                        auto_start_service,
+                        auto_connect_on_plug,
+                        auto_check_updates,
+                        lan_service_enabled,
+                    );
                     if let Some(v) = win.lan_tcp_port.filter(|&p| p > 0) {
                         prefs.lan_tcp_port = v;
                     }
-                    if let Some(v) = win.preferred_monitor_name {
-                        prefs.preferred_monitor_name = v;
-                    }
-                    if let Some(v) = win.update_mirror_prefix {
-                        prefs.update_mirror_prefix = v;
-                    }
-                    if let Some(v) = win.skipped_update_version {
-                        prefs.skipped_update_version = v;
-                    }
+                    copy_pref!(
+                        preferred_monitor_name,
+                        update_mirror_prefix,
+                        skipped_update_version,
+                    );
                     report.windows_prefs_imported = true;
                     cfg.legacy_import_meta.imported_windows_preferences = true;
-                    cfg.legacy_import_meta
-                        .source_paths_preserved
-                        .push(path.display().to_string());
+                    preserve_source_path(&mut cfg, path);
                 }
                 None => {
                     report.warnings.push(format!(

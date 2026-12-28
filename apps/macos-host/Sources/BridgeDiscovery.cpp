@@ -15,6 +15,14 @@
 namespace deskmate::macos_bridge {
 
 namespace {
+void wait_discovery_tick_locked(DMBridge *bridge) {
+  std::unique_lock lock(bridge->discovery_mutex);
+  bridge->discovery_cv.wait_for(lock, std::chrono::milliseconds(400), [bridge] {
+    return bridge->stop_requested.load() || bridge->discovery_wakeup;
+  });
+  bridge->discovery_wakeup = false;
+}
+
 
 std::string trim_ascii(std::string value) {
   auto keep = [](unsigned char ch) { return ch >= 0x20 && ch != 0x7F; };
@@ -63,6 +71,23 @@ std::string format_usb_fallback_id(std::uint16_t vendor_id,
   return std::string(buf);
 }
 
+void apply_fallback_usb_identity(UsbDeviceIdentity &identity,
+                                 const char *fallback_name) {
+  if (!identity.serial.empty()) {
+    identity.id = "usb:" + identity.serial;
+  } else if (!identity.port_path.empty()) {
+    identity.id = "usb:port:" + identity.port_path;
+  } else {
+    identity.id =
+        format_usb_fallback_id(identity.vendor_id, identity.product_id);
+  }
+  if (is_generic_device_name(identity.name)) {
+    identity.name = !identity.manufacturer.empty()
+                        ? (identity.manufacturer + " 设备")
+                        : fallback_name;
+  }
+}
+
 std::string format_port_path(libusb_device *device, std::uint8_t bus) {
   if (device == nullptr) {
     return "";
@@ -98,19 +123,7 @@ std::string format_device_instance_key(std::uint8_t bus, std::uint8_t address,
 
 void resolve_device_identity(DMBridge *bridge, UsbDeviceIdentity &identity) {
   if (!identity.in_accessory_mode) {
-    if (!identity.serial.empty()) {
-      identity.id = "usb:" + identity.serial;
-    } else if (!identity.port_path.empty()) {
-      identity.id = "usb:port:" + identity.port_path;
-    } else {
-      identity.id =
-          format_usb_fallback_id(identity.vendor_id, identity.product_id);
-    }
-    if (is_generic_device_name(identity.name)) {
-      identity.name = !identity.manufacturer.empty()
-                          ? (identity.manufacturer + " 设备")
-                          : "HarmonyOS / Android 设备";
-    }
+    apply_fallback_usb_identity(identity, "HarmonyOS / Android 设备");
     if (bridge != nullptr) {
       std::lock_guard lock(bridge->device_policy_mutex);
       if (!identity.serial.empty()) {
@@ -174,19 +187,7 @@ void resolve_device_identity(DMBridge *bridge, UsbDeviceIdentity &identity) {
     }
   }
 
-  if (!identity.serial.empty()) {
-    identity.id = "usb:" + identity.serial;
-  } else if (!identity.port_path.empty()) {
-    identity.id = "usb:port:" + identity.port_path;
-  } else {
-    identity.id =
-        format_usb_fallback_id(identity.vendor_id, identity.product_id);
-  }
-  if (is_generic_device_name(identity.name)) {
-    identity.name = !identity.manufacturer.empty()
-                        ? (identity.manufacturer + " 设备")
-                        : "DeskMate 设备";
-  }
+  apply_fallback_usb_identity(identity, "DeskMate 设备");
 }
 
 void inspect_usb_device(DMBridge *bridge, libusb_device *device,
@@ -723,26 +724,14 @@ void discovery_main(DMBridge *bridge) {
       }
     }
     if (bridge->context == nullptr) {
-      std::unique_lock lock(bridge->discovery_mutex);
-      bridge->discovery_cv.wait_for(lock, std::chrono::milliseconds(400),
-                                    [bridge] {
-                                      return bridge->stop_requested.load() ||
-                                             bridge->discovery_wakeup;
-                                    });
-      bridge->discovery_wakeup = false;
+      wait_discovery_tick_locked(bridge);
       continue;
     }
 
     libusb_device **devices = nullptr;
     const ssize_t count = libusb_get_device_list(bridge->context, &devices);
     if (count < 0) {
-      std::unique_lock lock(bridge->discovery_mutex);
-      bridge->discovery_cv.wait_for(lock, std::chrono::milliseconds(400),
-                                    [bridge] {
-                                      return bridge->stop_requested.load() ||
-                                             bridge->discovery_wakeup;
-                                    });
-      bridge->discovery_wakeup = false;
+      wait_discovery_tick_locked(bridge);
       continue;
     }
 
@@ -1159,13 +1148,7 @@ void discovery_main(DMBridge *bridge) {
       }
     }
 
-    std::unique_lock lock(bridge->discovery_mutex);
-    bridge->discovery_cv.wait_for(lock, std::chrono::milliseconds(400),
-                                  [bridge] {
-                                    return bridge->stop_requested.load() ||
-                                           bridge->discovery_wakeup;
-                                  });
-    bridge->discovery_wakeup = false;
+    wait_discovery_tick_locked(bridge);
   }
 
   reap_finished_links(bridge);

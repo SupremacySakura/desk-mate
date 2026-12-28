@@ -5227,10 +5227,19 @@ mod tests {
         rt.start_usb(device_fd, cfg).expect("start_usb");
 
         let d1 = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < d1 && !rt.is_usb_streaming() {
+        while Instant::now() < d1
+            && !(host_streaming_count.load(Ordering::Acquire) >= 1
+                && rt.snapshot_json().contains("\"session\":\"streaming\""))
+        {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(rt.is_usb_streaming(), "initial session failed to stream");
+        let initial_snap = rt.snapshot_json();
+        assert!(
+            host_streaming_count.load(Ordering::Acquire) >= 1
+                && initial_snap.contains("\"session\":\"streaming\""),
+            "initial session failed to reach strict streaming: {initial_snap}"
+        );
 
         do_disconnect.store(true, Ordering::Release);
         let d2 = Instant::now() + Duration::from_secs(3);
@@ -5260,7 +5269,10 @@ mod tests {
         assert!(rt.reconnect_session(), "reconnect_session() returned false");
         let d3 = Instant::now() + Duration::from_secs(3);
         while Instant::now() < d3 {
-            if host_streaming_count.load(Ordering::Acquire) >= 2 && rt.is_usb_streaming() {
+            let snap = rt.snapshot_json();
+            if host_streaming_count.load(Ordering::Acquire) >= 2
+                && snap.contains("\"session\":\"streaming\"")
+            {
                 break;
             }
             thread::sleep(Duration::from_millis(5));

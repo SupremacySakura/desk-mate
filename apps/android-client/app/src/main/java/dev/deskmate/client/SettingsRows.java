@@ -23,25 +23,27 @@ import android.widget.TextView;
 
 /** Shared settings controls. Each row uses the palette and listeners of its own screen. */
 final class SettingsRows {
+    private static final int SUB_PLAIN = 0;
+    private static final int SUB_ELLIPSIZE = 1;
+    private static final int SUB_TNUM_ELLIPSIZE = 2;
+
     private SettingsRows() {}
 
-    static void addDivider(Activity activity, StudioDrawables.Palette p, LinearLayout card) {
-        card.addView(UiModels.makeHairlineDivider(activity, p.softHairline, 0.8f));
-    }
-
-    static void addDisclosureRow(Activity activity, StudioDrawables.Palette p,
-                                         LinearLayout card, String title, String subtitle,
-                                         boolean expanded, Runnable onToggle, View expandedBody) {
-        final LinearLayout wrap = new LinearLayout(activity);
-        wrap.setOrientation(LinearLayout.VERTICAL);
-
+    private static LinearLayout horizontalRow(Activity activity, boolean clickable) {
         final LinearLayout row = new LinearLayout(activity);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setClickable(true);
-        row.setFocusable(true);
+        if (clickable) {
+            row.setClickable(true);
+            row.setFocusable(true);
+        }
         row.setPadding(0, UiModels.dp(activity, 13f), 0, UiModels.dp(activity, 13f));
+        return row;
+    }
 
+    private static void addTextColumn(Activity activity, StudioDrawables.Palette p,
+                                      LinearLayout row, String title, String subtitle,
+                                      int subStyle, float rightMarginDp) {
         final LinearLayout tCol = new LinearLayout(activity);
         tCol.setOrientation(LinearLayout.VERTICAL);
         final TextView titleTv = new TextView(activity);
@@ -56,18 +58,53 @@ final class SettingsRows {
             subTv.setText(subtitle);
             subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
             subTv.setTextColor(p.inkMuted);
-            subTv.setSingleLine(true);
-            subTv.setEllipsize(TextUtils.TruncateAt.END);
-            subTv.setFontFeatureSettings("tnum");
-            final LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            sLp.topMargin = UiModels.dp(activity, 2f);
-            tCol.addView(subTv, sLp);
+            if (subStyle == SUB_PLAIN) {
+                tCol.addView(subTv);
+            } else {
+                subTv.setSingleLine(true);
+                subTv.setEllipsize(TextUtils.TruncateAt.END);
+                if (subStyle == SUB_TNUM_ELLIPSIZE) {
+                    subTv.setFontFeatureSettings("tnum");
+                }
+                final LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                sLp.topMargin = UiModels.dp(activity, 2f);
+                tCol.addView(subTv, sLp);
+            }
         }
         final LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        tLp.rightMargin = UiModels.dp(activity, 10f);
+        tLp.rightMargin = UiModels.dp(activity, rightMarginDp);
         row.addView(tCol, tLp);
+    }
+
+    private static TextView addSliderReadout(Activity activity, StudioDrawables.Palette p,
+                                             LinearLayout row, String initialText, float widthDp) {
+        final TextView readout = new TextView(activity);
+        readout.setText(initialText);
+        readout.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        readout.setTextColor(p.inkSecondary);
+        readout.setFontFeatureSettings("tnum");
+        readout.setGravity(Gravity.END);
+        final LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+            UiModels.dp(activity, widthDp), ViewGroup.LayoutParams.WRAP_CONTENT);
+        rLp.leftMargin = UiModels.dp(activity, 8f);
+        row.addView(readout, rLp);
+        return readout;
+    }
+
+    static void addDivider(Activity activity, StudioDrawables.Palette p, LinearLayout card) {
+        card.addView(UiModels.makeHairlineDivider(activity, p.softHairline, 0.8f));
+    }
+
+    static void addDisclosureRow(Activity activity, StudioDrawables.Palette p,
+                                         LinearLayout card, String title, String subtitle,
+                                         boolean expanded, Runnable onToggle, View expandedBody) {
+        final LinearLayout wrap = new LinearLayout(activity);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+
+        final LinearLayout row = horizontalRow(activity, true);
+        addTextColumn(activity, p, row, title, subtitle, SUB_TNUM_ELLIPSIZE, 10f);
 
         final ImageView chev = UiIcons.glyphImage(
             activity, VectorGlyphDrawable.Glyph.CHEVRON_RIGHT,
@@ -167,30 +204,8 @@ final class SettingsRows {
     static void addBitrateSliderRow(Activity activity, StudioDrawables.Palette p,
                                             LinearLayout card, int currentMbps, boolean compact,
                                             IntConsumer onChange) {
-        final LinearLayout row = new LinearLayout(activity);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, UiModels.dp(activity, 13f), 0, UiModels.dp(activity, 13f));
-
-        final LinearLayout tCol = new LinearLayout(activity);
-        tCol.setOrientation(LinearLayout.VERTICAL);
-        final TextView titleTv = new TextView(activity);
-        titleTv.setText("码率上限");
-        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-        titleTv.setTextColor(p.ink);
-        tCol.addView(titleTv);
-
-        final TextView subTv = new TextView(activity);
-        subTv.setText("动态码率封顶（0 为自动）");
-        subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        subTv.setTextColor(p.inkMuted);
-        tCol.addView(subTv);
-
-        final LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        tLp.rightMargin = UiModels.dp(activity, 10f);
-        row.addView(tCol, tLp);
+        final LinearLayout row = horizontalRow(activity, false);
+        addTextColumn(activity, p, row, "码率上限", "动态码率封顶（0 为自动）", SUB_PLAIN, 10f);
 
         final SeekBar bar = new SeekBar(activity);
         bar.setMax(24);  // 0..120 Mbps step 5
@@ -200,16 +215,8 @@ final class SettingsRows {
         row.addView(bar, new LinearLayout.LayoutParams(
             UiModels.dp(activity, compact ? 92f : 132f), ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        final TextView readout = new TextView(activity);
-        readout.setText(UiModels.maxBitrateDisplayName(currentMbps));
-        readout.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        readout.setTextColor(p.inkSecondary);
-        readout.setFontFeatureSettings("tnum");
-        readout.setGravity(Gravity.END);
-        final LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
-            UiModels.dp(activity, 56f), ViewGroup.LayoutParams.WRAP_CONTENT);
-        rLp.leftMargin = UiModels.dp(activity, 8f);
-        row.addView(readout, rLp);
+        final TextView readout = addSliderReadout(
+            activity, p, row, UiModels.maxBitrateDisplayName(currentMbps), 56f);
 
         bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
@@ -233,31 +240,8 @@ final class SettingsRows {
                                           LinearLayout card, String title, String subtitle,
                                           float minVal, float maxVal, float step, float current,
                                           boolean compact, FloatFormatter formatter, FloatConsumer onChange) {
-        final LinearLayout row = new LinearLayout(activity);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, UiModels.dp(activity, 13f), 0, UiModels.dp(activity, 13f));
-
-        final LinearLayout tCol = new LinearLayout(activity);
-        tCol.setOrientation(LinearLayout.VERTICAL);
-        final TextView titleTv = new TextView(activity);
-        titleTv.setText(title);
-        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-        titleTv.setTextColor(p.ink);
-        tCol.addView(titleTv);
-
-        if (!TextUtils.isEmpty(subtitle)) {
-            final TextView subTv = new TextView(activity);
-            subTv.setText(subtitle);
-            subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-            subTv.setTextColor(p.inkMuted);
-            tCol.addView(subTv);
-        }
-        final LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        tLp.rightMargin = UiModels.dp(activity, 10f);
-        row.addView(tCol, tLp);
+        final LinearLayout row = horizontalRow(activity, false);
+        addTextColumn(activity, p, row, title, subtitle, SUB_PLAIN, 10f);
 
         final int steps = Math.max(1, Math.round((maxVal - minVal) / step));
         final SeekBar bar = new SeekBar(activity);
@@ -267,16 +251,8 @@ final class SettingsRows {
         row.addView(bar, new LinearLayout.LayoutParams(
             UiModels.dp(activity, compact ? 92f : 132f), ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        final TextView readout = new TextView(activity);
-        readout.setText(formatter.format(current));
-        readout.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        readout.setTextColor(p.inkSecondary);
-        readout.setFontFeatureSettings("tnum");
-        readout.setGravity(Gravity.END);
-        final LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
-            UiModels.dp(activity, 46f), ViewGroup.LayoutParams.WRAP_CONTENT);
-        rLp.leftMargin = UiModels.dp(activity, 8f);
-        row.addView(readout, rLp);
+        final TextView readout = addSliderReadout(
+            activity, p, row, formatter.format(current), 46f);
 
         bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
@@ -297,38 +273,8 @@ final class SettingsRows {
     static void addSwitchRow(Activity activity, StudioDrawables.Palette p,
                                      LinearLayout card, String title, String subtitle,
                                      boolean checked, BoolConsumer onToggle) {
-        final LinearLayout row = new LinearLayout(activity);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, UiModels.dp(activity, 13f), 0, UiModels.dp(activity, 13f));
-
-        final LinearLayout tCol = new LinearLayout(activity);
-        tCol.setOrientation(LinearLayout.VERTICAL);
-
-        final TextView titleTv = new TextView(activity);
-        titleTv.setText(title);
-        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-        titleTv.setTextColor(p.ink);
-        tCol.addView(titleTv);
-
-        if (!TextUtils.isEmpty(subtitle)) {
-            final TextView subTv = new TextView(activity);
-            subTv.setText(subtitle);
-            subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-            subTv.setTextColor(p.inkMuted);
-            subTv.setSingleLine(true);
-            subTv.setEllipsize(TextUtils.TruncateAt.END);
-            final LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            sLp.topMargin = UiModels.dp(activity, 2f);
-            tCol.addView(subTv, sLp);
-        }
-
-        final LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        tLp.rightMargin = UiModels.dp(activity, 12f);
-        row.addView(tCol, tLp);
+        final LinearLayout row = horizontalRow(activity, false);
+        addTextColumn(activity, p, row, title, subtitle, SUB_ELLIPSIZE, 12f);
 
         final Switch sw = new Switch(activity);
         sw.setChecked(checked);
@@ -341,40 +287,8 @@ final class SettingsRows {
     static void addActionRow(Activity activity, StudioDrawables.Palette p,
                                      LinearLayout card, String title, String subtitle,
                                      Runnable onTap) {
-        final LinearLayout row = new LinearLayout(activity);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setClickable(true);
-        row.setFocusable(true);
-        row.setPadding(0, UiModels.dp(activity, 13f), 0, UiModels.dp(activity, 13f));
-
-        final LinearLayout tCol = new LinearLayout(activity);
-        tCol.setOrientation(LinearLayout.VERTICAL);
-
-        final TextView titleTv = new TextView(activity);
-        titleTv.setText(title);
-        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-        titleTv.setTextColor(p.ink);
-        tCol.addView(titleTv);
-
-        if (!TextUtils.isEmpty(subtitle)) {
-            final TextView subTv = new TextView(activity);
-            subTv.setText(subtitle);
-            subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-            subTv.setTextColor(p.inkMuted);
-            subTv.setSingleLine(true);
-            subTv.setEllipsize(TextUtils.TruncateAt.END);
-            final LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            sLp.topMargin = UiModels.dp(activity, 2f);
-            tCol.addView(subTv, sLp);
-        }
-
-        final LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        tLp.rightMargin = UiModels.dp(activity, 10f);
-        row.addView(tCol, tLp);
+        final LinearLayout row = horizontalRow(activity, true);
+        addTextColumn(activity, p, row, title, subtitle, SUB_ELLIPSIZE, 10f);
 
         final ImageView chev = UiIcons.glyphImage(
             activity, VectorGlyphDrawable.Glyph.CHEVRON_RIGHT, p.inkMuted, 16f);

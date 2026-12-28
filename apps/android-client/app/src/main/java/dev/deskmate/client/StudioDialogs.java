@@ -343,6 +343,34 @@ final class StudioDialogs {
         return tv;
     }
 
+    private static TextView makePlainFieldLabel(Context context,
+                                                StudioDrawables.Palette palette, String label) {
+        final TextView tv = new TextView(context);
+        tv.setText(label);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        tv.setTextColor(palette.inkSecondary);
+        return tv;
+    }
+
+    private static void applyBottomSheetWindow(Activity activity, Dialog dialog, boolean adjustResize) {
+        final Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            if (adjustResize) {
+                window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+            }
+            final WindowManager.LayoutParams lp = window.getAttributes();
+            lp.dimAmount = 0.40f;
+            lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+            final int screenW = activity.getResources().getDisplayMetrics().widthPixels;
+            final boolean wide = DeviceLayout.windowWidthDp(activity) >= 600f;
+            lp.width = wide ? Math.min(screenW, UiModels.dp(activity, 460f)) : ViewGroup.LayoutParams.MATCH_PARENT;
+            lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+            window.setAttributes(lp);
+        }
+    }
+
     private static TextView makeDialogButton(Context context,
                                              StudioDrawables.Palette palette,
                                              String label,
@@ -492,19 +520,7 @@ final class StudioDialogs {
         sheet.addView(cancelBtn, cancelLp);
 
         dialog.setContentView(sheet);
-        final Window window = dialog.getWindow();
-        if (window != null) {
-            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-            final WindowManager.LayoutParams lp = window.getAttributes();
-            lp.dimAmount = 0.40f;
-            lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-            final int screenW = activity.getResources().getDisplayMetrics().widthPixels;
-            final boolean wide = DeviceLayout.windowWidthDp(activity) >= 600f;
-            lp.width = wide ? Math.min(screenW, UiModels.dp(activity, 460f)) : ViewGroup.LayoutParams.MATCH_PARENT;
-            lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
-            window.setAttributes(lp);
-        }
+        applyBottomSheetWindow(activity, dialog, false);
         dialog.show();
     }
 
@@ -702,10 +718,7 @@ final class StudioDialogs {
         sheet.addView(header, UiModels.bottomMarginLp(activity, 14f));
 
         // Field 1: 局域网私网或 Tailscale IP + port side-by-side
-        final TextView ipLbl = new TextView(activity);
-        ipLbl.setText("私有局域网或 Tailscale IP");
-        ipLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        ipLbl.setTextColor(palette.inkSecondary);
+        final TextView ipLbl = makePlainFieldLabel(activity, palette, "私有局域网或 Tailscale IP");
         sheet.addView(ipLbl, UiModels.bottomMarginLp(activity, 8f));
 
         final LinearLayout addrRow = new LinearLayout(activity);
@@ -850,10 +863,8 @@ final class StudioDialogs {
         }
 
         // Field 2: 6 位配对码（已信任电脑可留空）
-        final TextView pinLbl = new TextView(activity);
-        pinLbl.setText("6 位配对码（已信任电脑可留空）");
-        pinLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        pinLbl.setTextColor(palette.inkSecondary);
+        final TextView pinLbl = makePlainFieldLabel(
+            activity, palette, "6 位配对码（已信任电脑可留空）");
         sheet.addView(pinLbl, UiModels.bottomMarginLp(activity, 8f));
 
         final EditText pinEdit = makeOinkInput(
@@ -965,20 +976,7 @@ final class StudioDialogs {
         });
 
         dialog.setContentView(sheet);
-        final Window window = dialog.getWindow();
-        if (window != null) {
-            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-            final WindowManager.LayoutParams lp = window.getAttributes();
-            lp.dimAmount = 0.40f;
-            lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-            final int screenW = activity.getResources().getDisplayMetrics().widthPixels;
-            final boolean wide = DeviceLayout.windowWidthDp(activity) >= 600f;
-            lp.width = wide ? Math.min(screenW, UiModels.dp(activity, 460f)) : ViewGroup.LayoutParams.MATCH_PARENT;
-            lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
-            window.setAttributes(lp);
-        }
+        applyBottomSheetWindow(activity, dialog, true);
         dialog.show();
         if (TextUtils.isEmpty(prefillIp)) {
             showSoftKeyboardFor(activity, ipEdit);

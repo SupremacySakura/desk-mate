@@ -130,25 +130,16 @@ namespace detail {
 }  // namespace detail
 
 [[nodiscard]] inline Result<std::vector<std::uint8_t>> encode_input_payload(
-    const InputEvent& event) {
+    const InputEvent& event)  {
   const DmInputEvent c = detail::to_c_input(event);
-  cabi_detail::OwnedBytesGuard out;
-  const DmProtoError err = dm_proto_encode_input_payload(&c, &out.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
-  }
-  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+  return detail::encode_bytes(dm_proto_encode_input_payload, &c);
 }
 
 [[nodiscard]] inline Result<InputEvent> decode_input_payload(
-    std::span<const std::uint8_t> payload) {
-  DmInputEvent c{};
-  const DmProtoError err =
-      dm_proto_decode_input_payload(cabi_detail::to_slice(payload), &c);
-  if (err.code != 0) {
-    return Result<InputEvent>::failure(detail::from_c_error(err));
-  }
-  return Result<InputEvent>::success(detail::from_c_input(c));
+    std::span<const std::uint8_t> payload)  {
+  return detail::decode_value<InputEvent, DmInputEvent>(
+      payload, dm_proto_decode_input_payload,
+      detail::from_c_input);
 }
 
 [[nodiscard]] inline bool is_pen_input_payload(
@@ -157,36 +148,22 @@ namespace detail {
 }
 
 [[nodiscard]] inline Result<std::vector<std::uint8_t>> encode_pen_input_payload(
-    const PenInputEvent& event) {
+    const PenInputEvent& event)  {
   const DmPenInputEvent c = detail::to_c_pen(event);
-  cabi_detail::OwnedBytesGuard out;
-  const DmProtoError err = dm_proto_encode_pen_input_payload(&c, &out.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
-  }
-  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+  return detail::encode_bytes(dm_proto_encode_pen_input_payload, &c);
 }
 
 [[nodiscard]] inline Result<PenInputEvent> decode_pen_input_payload(
-    std::span<const std::uint8_t> payload) {
-  DmPenInputEvent c{};
-  const DmProtoError err =
-      dm_proto_decode_pen_input_payload(cabi_detail::to_slice(payload), &c);
-  if (err.code != 0) {
-    return Result<PenInputEvent>::failure(detail::from_c_error(err));
-  }
-  return Result<PenInputEvent>::success(detail::from_c_pen(c));
+    std::span<const std::uint8_t> payload)  {
+  return detail::decode_value<PenInputEvent, DmPenInputEvent>(
+      payload, dm_proto_decode_pen_input_payload,
+      detail::from_c_pen);
 }
 
 [[nodiscard]] inline Result<std::vector<std::uint8_t>> encode_audio_payload(
-    const AudioFrame& frame) {
+    const AudioFrame& frame)  {
   const DmAudioFrame c = detail::to_c_audio(frame);
-  cabi_detail::OwnedBytesGuard out;
-  const DmProtoError err = dm_proto_encode_audio_payload(&c, &out.buf);
-  if (err.code != 0) {
-    return Result<std::vector<std::uint8_t>>::failure(detail::from_c_error(err));
-  }
-  return Result<std::vector<std::uint8_t>>::success(out.to_vector());
+  return detail::encode_bytes(dm_proto_encode_audio_payload, &c);
 }
 
 [[nodiscard]] inline Result<AudioFrame> decode_audio_payload(

@@ -1,5 +1,15 @@
 use crate::main_window::BackendCommandCallback;
 use crate::text_input::StudioTextInput;
+use crate::row_kit::{
+    col_gap,
+    flag_toggle_handler,
+    flex_between,
+    flex_row,
+    mono_plain_style,
+    mono_txt_style,
+    txt_plain_style,
+    txt_style,
+};
 use deskmate_app::{
     is_video_work_mode, work_mode_status_label, AppState, ClientPlatform, DeviceCard, NavMode,
     SettingsSection,
@@ -86,28 +96,33 @@ pub fn render_sidebar(
 }
 
 fn section_header_label(p: &Palette, title: &'static str, count: Option<usize>) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(5.0))
+    flex_row(5.0)
         .px(px(10.0))
         .child(
-            div()
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text3)
+            txt_style(11.0, FontWeight::MEDIUM, p.text3)
                 .child(title),
         )
         .when_some(count, |d, c| {
             d.child(
-                div()
-                    .font_family(mono_font_family())
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.text3)
+                mono_txt_style(10.5, FontWeight::MEDIUM, p.text3)
                     .child(format!("{c}")),
             )
         })
+}
+
+fn device_group(
+    p: &Palette,
+    collapsed: bool,
+    title: &'static str,
+    count: usize,
+    rows: gpui::Div,
+) -> gpui::Div {
+    col_gap(4.0)
+        .when(collapsed, |d| d.items_center())
+        .when(!collapsed, |d| {
+            d.child(section_header_label(p, title, Some(count)))
+        })
+        .child(rows)
 }
 
 fn render_home_sidebar(
@@ -137,10 +152,7 @@ fn render_home_sidebar(
 
     // 1. 本机
     container = container.child(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
+        col_gap(4.0)
             .when(collapsed, |d| d.items_center())
             .when(!collapsed, |d| d.child(section_header_label(p, "本机", None)))
             .child(render_local_host_row(
@@ -154,96 +166,54 @@ fn render_home_sidebar(
 
     // 2. 在线 N
     if !online.is_empty() {
-        container = container.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .when(collapsed, |d| d.items_center())
-                .when(!collapsed, |d| {
-                    d.child(section_header_label(p, "在线", Some(online.len())))
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .children(online.into_iter().map(|dev| {
-                            render_online_row(
-                                p,
-                                state,
-                                state_entity.clone(),
-                                rename_input.clone(),
-                                dev,
-                                collapsed,
-                                Rc::clone(&on_exec_command),
-                                Rc::clone(&ctx_menu_pos),
-                            )
-                        })),
-                ),
-        );
+        let online_len = online.len();
+        let rows = col_gap(3.0).children(online.into_iter().map(|dev| {
+            render_online_row(
+                p,
+                state,
+                state_entity.clone(),
+                rename_input.clone(),
+                dev,
+                collapsed,
+                Rc::clone(&on_exec_command),
+                Rc::clone(&ctx_menu_pos),
+            )
+        }));
+        container = container.child(device_group(p, collapsed, "在线", online_len, rows));
     }
 
     // 3. 待连接 N
     if !pending.is_empty() {
-        container = container.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .when(collapsed, |d| d.items_center())
-                .when(!collapsed, |d| {
-                    d.child(section_header_label(p, "待连接", Some(pending.len())))
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .children(pending.into_iter().map(|dev| {
-                            render_pending_row(
-                                p,
-                                state,
-                                state_entity.clone(),
-                                dev,
-                                collapsed,
-                                Rc::clone(&on_exec_command),
-                            )
-                        })),
-                ),
-        );
+        let pending_len = pending.len();
+        let rows = col_gap(3.0).children(pending.into_iter().map(|dev| {
+            render_pending_row(
+                p,
+                state,
+                state_entity.clone(),
+                dev,
+                collapsed,
+                Rc::clone(&on_exec_command),
+            )
+        }));
+        container = container.child(device_group(p, collapsed, "待连接", pending_len, rows));
     }
 
     // 4. 离线 N
     if !offline.is_empty() {
-        container = container.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .when(collapsed, |d| d.items_center())
-                .when(!collapsed, |d| {
-                    d.child(section_header_label(p, "离线", Some(offline.len())))
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .children(offline.into_iter().map(|dev| {
-                            render_offline_row(
-                                p,
-                                state,
-                                state_entity.clone(),
-                                rename_input.clone(),
-                                dev,
-                                collapsed,
-                                Rc::clone(&on_exec_command),
-                                Rc::clone(&ctx_menu_pos),
-                            )
-                        })),
-                ),
-        );
+        let offline_len = offline.len();
+        let rows = col_gap(3.0).children(offline.into_iter().map(|dev| {
+            render_offline_row(
+                p,
+                state,
+                state_entity.clone(),
+                rename_input.clone(),
+                dev,
+                collapsed,
+                Rc::clone(&on_exec_command),
+                Rc::clone(&ctx_menu_pos),
+            )
+        }));
+        container = container.child(device_group(p, collapsed, "离线", offline_len, rows));
     }
 
     // Empty hint
@@ -256,16 +226,11 @@ fn render_home_sidebar(
                 .flex_col()
                 .gap(px(4.0))
                 .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text2)
+                    txt_style(12.0, FontWeight::MEDIUM, p.text2)
                         .child("等待设备连接"),
                 )
                 .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(p.text3)
+                    txt_plain_style(11.0, p.text3)
                         .child("插入 USB 或点击左下角「+」扫码配对"),
                 ),
         );
@@ -284,17 +249,25 @@ fn render_local_host_row(
     let is_selected = state.local_host_selected;
     let hover_bg = if is_selected { p.well } else { p.hover };
     let st_sel = state_entity.clone();
-    let st_video = state_entity.clone();
-    let st_input = state_entity.clone();
-    let st_audio = state_entity;
-    let cmd_video = Rc::clone(&on_exec_command);
-    let cmd_input = Rc::clone(&on_exec_command);
-    let cmd_audio = on_exec_command;
+    let on_select = move |_: &gpui::ClickEvent, _w: &mut Window, cx: &mut App| {
+        st_sel.update(cx, |s, cx| {
+            s.local_host_selected = true;
+            s.selected_device_id = None;
+            s.selected_display_id = s
+                .topology
+                .displays()
+                .iter()
+                .find(|d| d.is_primary)
+                .map(|d| d.id);
+            cx.notify();
+        });
+    };
     let host_platform = if cfg!(target_os = "macos") {
         ClientPlatform::MacOS
     } else {
         ClientPlatform::Windows
     };
+    let host_glyph = platform_glyph(host_platform, true, false, 20.0, p, p.surface);
 
     if collapsed {
         return div()
@@ -312,27 +285,8 @@ fn render_local_host_row(
             .justify_center()
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
-            .on_click(move |_, _w, cx| {
-                st_sel.update(cx, |s, cx| {
-                    s.local_host_selected = true;
-                    s.selected_device_id = None;
-                    s.selected_display_id = s
-                        .topology
-                        .displays()
-                        .iter()
-                        .find(|d| d.is_primary)
-                        .map(|d| d.id);
-                    cx.notify();
-                });
-            })
-            .child(platform_glyph(
-                host_platform,
-                true,
-                false,
-                20.0,
-                p,
-                p.surface,
-            ))
+            .on_click(on_select)
+            .child(host_glyph)
             .into_any_element();
     }
 
@@ -352,27 +306,8 @@ fn render_local_host_row(
         .gap(px(9.0))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
-        .on_click(move |_, _w, cx| {
-            st_sel.update(cx, |s, cx| {
-                s.local_host_selected = true;
-                s.selected_device_id = None;
-                s.selected_display_id = s
-                    .topology
-                    .displays()
-                    .iter()
-                    .find(|d| d.is_primary)
-                    .map(|d| d.id);
-                cx.notify();
-            });
-        })
-        .child(platform_glyph(
-            host_platform,
-            true,
-            false,
-            20.0,
-            p,
-            p.surface,
-        ))
+        .on_click(on_select)
+        .child(host_glyph)
         .child(
             div()
                 .flex_1()
@@ -382,105 +317,88 @@ fn render_local_host_row(
                 .gap(px(4.0))
                 .overflow_hidden()
                 .child(
-                    div()
-                        .min_w_0()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text)
+                    txt_style(13.0, FontWeight::SEMIBOLD, p.text).min_w_0()
                         .truncate()
                         .child(state.host_name.clone()),
                 )
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
+                    flex_row(5.0)
                         .child(cap_micro_btn(
-                            p,
-                            "host-cap-video",
-                            "display",
-                            state.video_enabled,
-                            p.cap_display,
-                            move |_, cx| {
-                                let c = Rc::clone(&cmd_video);
-                                st_video.update(cx, |s, cx| {
-                                    s.video_enabled = !s.video_enabled;
-                                    c(
-                                        "capture.set_video_enabled",
-                                        if s.video_enabled {
-                                            r#"{"enabled":true}"#
-                                        } else {
-                                            r#"{"enabled":false}"#
-                                        },
-                                    );
-                                    cx.notify();
-                                });
-                            },
-                        ))
+                                p,
+                                "host-cap-video",
+                                "display",
+                                state.video_enabled,
+                                p.cap_display,
+                                flag_toggle_handler(
+                                    state_entity.clone(),
+                                    Rc::clone(&on_exec_command),
+                                    "capture.set_video_enabled",
+                                    "enabled",
+                                    |s| &mut s.video_enabled,
+                                    None,
+                                ),
+                            ))
                         .child(cap_micro_btn(
-                            p,
-                            "host-cap-touch",
-                            "touch",
-                            state.input_enabled,
-                            p.cap_touch,
-                            move |_, cx| {
-                                let c = Rc::clone(&cmd_input);
-                                st_input.update(cx, |s, cx| {
-                                    s.input_enabled = !s.input_enabled;
-                                    c(
-                                        "capture.set_input_enabled",
-                                        if s.input_enabled {
-                                            r#"{"enabled":true}"#
-                                        } else {
-                                            r#"{"enabled":false}"#
-                                        },
-                                    );
-                                    cx.notify();
-                                });
-                            },
-                        ))
+                                p,
+                                "host-cap-touch",
+                                "touch",
+                                state.input_enabled,
+                                p.cap_touch,
+                                flag_toggle_handler(
+                                    state_entity.clone(),
+                                    Rc::clone(&on_exec_command),
+                                    "capture.set_input_enabled",
+                                    "enabled",
+                                    |s| &mut s.input_enabled,
+                                    None,
+                                ),
+                            ))
                         .child(cap_micro_btn(
                             p,
                             "host-cap-audio",
-                            if state.audio_mute_host {
-                                "audio-off"
-                            } else {
-                                "audio"
-                            },
+                            if state.audio_mute_host { "audio-off" } else { "audio" },
                             !state.audio_mute_host,
-                            if state.audio_mute_host {
-                                p.warning
-                            } else {
-                                p.cap_audio
-                            },
-                            move |_, cx| {
-                                let c = Rc::clone(&cmd_audio);
-                                st_audio.update(cx, |s, cx| {
-                                    s.audio_mute_host = !s.audio_mute_host;
-                                    c(
-                                        "audio.set_mute_host",
-                                        if s.audio_mute_host {
-                                            r#"{"muted":true}"#
-                                        } else {
-                                            r#"{"muted":false}"#
-                                        },
-                                    );
-                                    cx.notify();
-                                });
-                            },
+                            if state.audio_mute_host { p.warning } else { p.cap_audio },
+                            flag_toggle_handler(
+                                state_entity,
+                                on_exec_command,
+                                "audio.set_mute_host",
+                                "muted",
+                                |s| &mut s.audio_mute_host,
+                                None,
+                            ),
                         )),
                 ),
         )
         .child(
-            div()
-                .flex_shrink_0()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text3)
+            txt_style(10.5, FontWeight::MEDIUM, p.text3).flex_shrink_0()
                 .whitespace_nowrap()
                 .child("本机"),
         )
         .into_any_element()
+}
+
+fn device_session_flag_toggle(
+    st: Entity<AppState>,
+    cmd: BackendCommandCallback,
+    dev_id: String,
+    link_id: Option<u64>,
+    command: &'static str,
+    field: fn(&mut DeviceCard) -> &mut bool,
+) -> impl Fn(&mut Window, &mut App) {
+    move |_, cx| {
+        st.update(cx, |s, cx| {
+            if let Some(d) = s.devices.iter_mut().find(|d| d.id == dev_id) {
+                let slot = field(d);
+                *slot = !*slot;
+                let enabled = *slot;
+                if let Some(lid) = link_id {
+                    cmd(command, &format!(r#"{{"link_id":{lid},"enabled":{enabled}}}"#));
+                }
+            }
+            cx.notify();
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -501,6 +419,14 @@ fn render_online_row(
     let id_rclick = dev.id.clone();
     let st_click = state_entity.clone();
     let st_rclick = state_entity.clone();
+    let on_select = move |_: &gpui::ClickEvent, _w: &mut Window, cx: &mut App| {
+        st_click.update(cx, |s, cx| {
+            s.local_host_selected = false;
+            s.selected_device_id = Some(id_click.clone());
+            cx.notify();
+        });
+    };
+    let dev_glyph = platform_glyph(dev.platform, true, false, 20.0, p, p.surface);
 
     if collapsed {
         return div()
@@ -519,13 +445,7 @@ fn render_online_row(
             .relative()
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
-            .on_click(move |_, _w, cx| {
-                st_click.update(cx, |s, cx| {
-                    s.local_host_selected = false;
-                    s.selected_device_id = Some(id_click.clone());
-                    cx.notify();
-                });
-            })
+            .on_click(on_select)
             .on_mouse_down(MouseButton::Right, move |ev, _w, cx| {
                 cx.stop_propagation();
                 *ctx_menu_pos.borrow_mut() = Some(ev.position);
@@ -534,14 +454,7 @@ fn render_online_row(
                     cx.notify();
                 });
             })
-            .child(platform_glyph(
-                dev.platform,
-                true,
-                false,
-                20.0,
-                p,
-                p.surface,
-            ))
+            .child(dev_glyph)
             .child(
                 div()
                     .absolute()
@@ -599,10 +512,7 @@ fn render_online_row(
         p.success
     };
 
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
+    col_gap(4.0)
         .child(
             div()
                 .id(SharedString::from(format!("online-{}", dev.id)))
@@ -620,13 +530,7 @@ fn render_online_row(
                 .gap(px(9.0))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
-                .on_click(move |_, _w, cx| {
-                    st_click.update(cx, |s, cx| {
-                        s.local_host_selected = false;
-                        s.selected_device_id = Some(id_click.clone());
-                        cx.notify();
-                    });
-                })
+                .on_click(on_select)
                 .on_mouse_down(MouseButton::Right, move |ev, _w, cx| {
                     cx.stop_propagation();
                     *ctx_menu_pos.borrow_mut() = Some(ev.position);
@@ -637,14 +541,7 @@ fn render_online_row(
                         cx.notify();
                     });
                 })
-                .child(platform_glyph(
-                    dev.platform,
-                    true,
-                    false,
-                    20.0,
-                    p,
-                    p.surface,
-                ))
+                .child(dev_glyph)
                 .child(
                     div()
                         .flex_1()
@@ -674,50 +571,30 @@ fn render_online_row(
                                 .gap(px(5.0))
                                 .overflow_hidden()
                                 .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if dev.pending_work_mode.is_some() {
+                                    txt_style(10.5, FontWeight::MEDIUM, if dev.pending_work_mode.is_some() {
                                             p.accent_deep
                                         } else {
                                             p.text3
-                                        })
+                                        }).min_w_0().truncate()
                                         .child(mode_label),
                                 ),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.5))
+                            flex_row(4.5)
                                 .child(cap_micro_btn(
                                     p,
                                     format!("cap-vid-{id_vid}"),
                                     "display",
                                     dev_vid_effective,
                                     p.cap_display,
-                                    move |_, cx| {
-                                        let c = Rc::clone(&cmd_vid);
-                                        st_vid.update(cx, |s, cx| {
-                                            if let Some(d) =
-                                                s.devices.iter_mut().find(|d| d.id == id_vid)
-                                            {
-                                                d.video_enabled = !d.video_enabled;
-                                                let enabled = d.video_enabled;
-                                                if let Some(lid) = link_id_vid {
-                                                    c(
-                                                        "session.set_video_enabled",
-                                                        &format!(
-                                                            r#"{{"link_id":{lid},"enabled":{enabled}}}"#
-                                                        ),
-                                                    );
-                                                }
-                                            }
-                                            cx.notify();
-                                        });
-                                    },
+                                    device_session_flag_toggle(
+                                        st_vid,
+                                        cmd_vid,
+                                        id_vid,
+                                        link_id_vid,
+                                        "session.set_video_enabled",
+                                        |d| &mut d.video_enabled,
+                                    ),
                                 ))
                                 .child(cap_micro_btn(
                                     p,
@@ -725,26 +602,14 @@ fn render_online_row(
                                     "touch",
                                     dev_tch_effective,
                                     p.cap_touch,
-                                    move |_, cx| {
-                                        let c = Rc::clone(&cmd_tch);
-                                        st_tch.update(cx, |s, cx| {
-                                            if let Some(d) =
-                                                s.devices.iter_mut().find(|d| d.id == id_tch)
-                                            {
-                                                d.input_enabled = !d.input_enabled;
-                                                let enabled = d.input_enabled;
-                                                if let Some(lid) = link_id_tch {
-                                                    c(
-                                                        "session.set_input_enabled",
-                                                        &format!(
-                                                            r#"{{"link_id":{lid},"enabled":{enabled}}}"#
-                                                        ),
-                                                    );
-                                                }
-                                            }
-                                            cx.notify();
-                                        });
-                                    },
+                                    device_session_flag_toggle(
+                                        st_tch,
+                                        cmd_tch,
+                                        id_tch,
+                                        link_id_tch,
+                                        "session.set_input_enabled",
+                                        |d| &mut d.input_enabled,
+                                    ),
                                 ))
                                 .child(cap_micro_btn(
                                     p,
@@ -866,11 +731,7 @@ fn render_online_row(
                                 .child(format!("{trailing_metric} · 切链路"))
                                 .into_any_element()
                         } else {
-                            div()
-                                .font_family(mono_font_family())
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text3)
+                            mono_txt_style(10.0, FontWeight::MEDIUM, p.text3)
                                 .whitespace_nowrap()
                                 .child(trailing_metric)
                                 .into_any_element()
@@ -903,6 +764,20 @@ fn render_pending_row(
     let hover_bg = p.hover;
     let mut well_soft = p.well;
     well_soft.a *= 0.55;
+    let on_conn = move |_: &gpui::ClickEvent, _w: &mut Window, cx: &mut App| {
+        if is_connecting {
+            return;
+        }
+        on_exec_command(
+            "device.connect_pending",
+            &format!(r#"{{"device_id":"{id_conn}"}}"#),
+        );
+        st_conn.update(cx, |s, cx| {
+            let _ = s.begin_connect_attempt(&id_conn);
+            cx.notify();
+        });
+    };
+    let pending_glyph = platform_glyph(dev.platform, false, false, 20.0, p, p.surface);
 
     if collapsed {
         return div()
@@ -916,27 +791,8 @@ fn render_pending_row(
             .justify_center()
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
-            .on_click(move |_, _w, cx| {
-                if is_connecting {
-                    return;
-                }
-                on_exec_command(
-                    "device.connect_pending",
-                    &format!(r#"{{"device_id":"{id_conn}"}}"#),
-                );
-                st_conn.update(cx, |s, cx| {
-                    let _ = s.begin_connect_attempt(&id_conn);
-                    cx.notify();
-                });
-            })
-            .child(platform_glyph(
-                dev.platform,
-                false,
-                false,
-                20.0,
-                p,
-                p.surface,
-            ))
+            .on_click(on_conn)
+            .child(pending_glyph)
             .into_any_element();
     }
 
@@ -949,14 +805,7 @@ fn render_pending_row(
         .flex()
         .items_center()
         .gap(px(9.0))
-        .child(platform_glyph(
-            dev.platform,
-            false,
-            false,
-            20.0,
-            p,
-            p.surface,
-        ))
+        .child(pending_glyph)
         .child(
             div()
                 .flex_1()
@@ -966,20 +815,13 @@ fn render_pending_row(
                 .gap(px(2.0))
                 .overflow_hidden()
                 .child(
-                    div()
-                        .min_w_0()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text)
+                    txt_style(12.5, FontWeight::MEDIUM, p.text).min_w_0()
                         .truncate()
                         .child(dev.name.clone()),
                 )
                 .child(
-                    div()
-                        .min_w_0()
+                    txt_plain_style(10.5, if is_connecting { p.accent_deep } else { p.text3 }).min_w_0()
                         .truncate()
-                        .text_size(px(10.5))
-                        .text_color(if is_connecting { p.accent_deep } else { p.text3 })
                         .child(
                             dev.in_flight_status
                                 .clone()
@@ -996,19 +838,7 @@ fn render_pending_row(
             )
             .flex_shrink_0()
             .when(is_connecting, |btn| btn.opacity(0.65))
-            .on_click(move |_, _w, cx| {
-                if is_connecting {
-                    return;
-                }
-                on_exec_command(
-                    "device.connect_pending",
-                    &format!(r#"{{"device_id":"{id_conn}"}}"#),
-                );
-                st_conn.update(cx, |s, cx| {
-                    let _ = s.begin_connect_attempt(&id_conn);
-                    cx.notify();
-                });
-            }),
+            .on_click(on_conn),
         )
         .into_any_element()
 }
@@ -1028,6 +858,15 @@ fn render_offline_row(
     let is_renaming = state.renaming_device_id.as_deref() == Some(dev.id.as_str());
     let id_rclick = dev.id.clone();
     let st_rclick = state_entity.clone();
+    let on_rclick = move |ev: &gpui::MouseDownEvent, _w: &mut Window, cx: &mut App| {
+        cx.stop_propagation();
+        *ctx_menu_pos.borrow_mut() = Some(ev.position);
+        st_rclick.update(cx, |s, cx| {
+            s.context_menu_device_id = Some(id_rclick.clone());
+            cx.notify();
+        });
+    };
+    let offline_glyph = platform_glyph(dev.platform, false, true, 20.0, p, p.surface);
 
     if collapsed {
         return div()
@@ -1040,22 +879,8 @@ fn render_offline_row(
             .justify_center()
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
-            .on_mouse_down(MouseButton::Right, move |ev, _w, cx| {
-                cx.stop_propagation();
-                *ctx_menu_pos.borrow_mut() = Some(ev.position);
-                st_rclick.update(cx, |s, cx| {
-                    s.context_menu_device_id = Some(id_rclick.clone());
-                    cx.notify();
-                });
-            })
-            .child(platform_glyph(
-                dev.platform,
-                false,
-                true,
-                20.0,
-                p,
-                p.surface,
-            ))
+            .on_mouse_down(MouseButton::Right, on_rclick)
+            .child(offline_glyph)
             .into_any_element();
     }
 
@@ -1065,10 +890,7 @@ fn render_offline_row(
         dev.last_seen_label.clone()
     };
 
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
+    col_gap(4.0)
         .child(
             div()
                 .id(SharedString::from(format!("offline-{}", dev.id)))
@@ -1081,22 +903,8 @@ fn render_offline_row(
                 .gap(px(9.0))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
-                .on_mouse_down(MouseButton::Right, move |ev, _w, cx| {
-                    cx.stop_propagation();
-                    *ctx_menu_pos.borrow_mut() = Some(ev.position);
-                    st_rclick.update(cx, |s, cx| {
-                        s.context_menu_device_id = Some(id_rclick.clone());
-                        cx.notify();
-                    });
-                })
-                .child(platform_glyph(
-                    dev.platform,
-                    false,
-                    true,
-                    20.0,
-                    p,
-                    p.surface,
-                ))
+                .on_mouse_down(MouseButton::Right, on_rclick)
+                .child(offline_glyph)
                 .child(
                     div()
                         .flex_1()
@@ -1106,20 +914,13 @@ fn render_offline_row(
                         .gap(px(2.0))
                         .overflow_hidden()
                         .child(
-                            div()
-                                .min_w_0()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text2)
+                            txt_style(12.5, FontWeight::MEDIUM, p.text2).min_w_0()
                                 .truncate()
                                 .child(dev.name.clone()),
                         )
                         .child(
-                            div()
-                                .min_w_0()
+                            txt_plain_style(10.5, if !dev.allowed { p.warning } else { p.text3 }).min_w_0()
                                 .truncate()
-                                .text_size(px(10.5))
-                                .text_color(if !dev.allowed { p.warning } else { p.text3 })
                                 .child(subtitle),
                         ),
                 )
@@ -1272,21 +1073,13 @@ fn render_add_sidebar(
         .flex_col()
         .gap(px(14.0))
         .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
+            col_gap(4.0)
                 .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text)
+                    txt_style(12.5, FontWeight::SEMIBOLD, p.text)
                         .child("局域网无线配对"),
                 )
                 .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(p.text3)
+                    txt_plain_style(11.0, p.text3)
                         .child("同一 Wi-Fi 下扫码或输入配对码即可连接"),
                 ),
         )
@@ -1321,10 +1114,7 @@ fn render_add_sidebar(
                 )
                 .into_any_element()
         } else {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
+            col_gap(12.0)
                 .child(
                     div()
                         .p(px(12.0))
@@ -1375,10 +1165,7 @@ fn render_add_sidebar(
                                         .child(tag),
                                 )
                                 .child(
-                                    div()
-                                        .font_family(mono_font_family())
-                                        .text_size(px(10.5))
-                                        .text_color(p.text)
+                                    mono_plain_style(10.5, p.text)
                                         .child(ip),
                                 )
                         }))
@@ -1404,22 +1191,13 @@ fn render_add_sidebar(
                         .flex_col()
                         .gap(px(8.0))
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
+                            flex_between(0.0, false)
                                 .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text3)
+                                    txt_style(11.0, FontWeight::MEDIUM, p.text3)
                                         .child("6 位配对码"),
                                 )
                                 .child(
-                                    div()
-                                        .font_family(mono_font_family())
-                                        .text_size(px(10.5))
-                                        .text_color(p.text3)
+                                    mono_plain_style(10.5, p.text3)
                                         .child(format!("{}s", state.lan_qr_remaining_s)),
                                 ),
                         )
@@ -1480,11 +1258,7 @@ fn info_row(p: &Palette, label: &'static str, value: String) -> impl IntoElement
         .justify_between()
         .gap(px(8.0))
         .child(
-            div()
-                .flex_shrink_0()
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text3)
+            txt_style(11.0, FontWeight::MEDIUM, p.text3).flex_shrink_0()
                 .whitespace_nowrap()
                 .child(label),
         )
@@ -1515,10 +1289,7 @@ fn render_settings_sidebar(
     let clear_input = search_input.clone();
     let st_clear = state_entity.clone();
 
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
+    col_gap(10.0)
         .child(
             // Capsule search box matching `settingsSidebarContent`
             div()
@@ -1606,6 +1377,27 @@ fn render_settings_sidebar(
         )
 }
 
+fn footer_nav_btn(
+    id: &'static str,
+    active_bg: Option<gpui::Hsla>,
+    hover_bg: gpui::Hsla,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    icon: impl IntoElement,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .size(px(30.0))
+        .rounded(px(9.0))
+        .bg(active_bg.unwrap_or_else(gpui::transparent_black))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(active_bg.unwrap_or(hover_bg)))
+        .on_click(on_click)
+        .child(icon)
+}
+
 fn render_sidebar_footer(
     p: &Palette,
     state: &AppState,
@@ -1622,21 +1414,11 @@ fn render_sidebar_footer(
     let st_set = state_entity.clone();
     let st_pow = state_entity;
 
-    let add_btn = div()
-        .id("footer-btn-add")
-        .size(px(30.0))
-        .rounded(px(9.0))
-        .bg(if in_add {
-            p.accent_soft
-        } else {
-            gpui::transparent_black()
-        })
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(move |s| s.bg(if in_add { p.accent_soft } else { hover_bg }))
-        .on_click(move |_, _w, cx| {
+    let add_btn = footer_nav_btn(
+        "footer-btn-add",
+        in_add.then_some(p.accent_soft),
+        hover_bg,
+        move |_, _w, cx| {
             st_add.update(cx, |s, cx| {
                 s.nav_mode = if s.nav_mode == NavMode::Add {
                     NavMode::Devices
@@ -1645,27 +1427,15 @@ fn render_sidebar_footer(
                 };
                 cx.notify();
             });
-        })
-        .child(plus_icon(
-            14.0,
-            if in_add { p.accent_deep } else { p.text2 },
-        ));
+        },
+        plus_icon(14.0, if in_add { p.accent_deep } else { p.text2 }),
+    );
 
-    let settings_btn = div()
-        .id("footer-btn-settings")
-        .size(px(30.0))
-        .rounded(px(9.0))
-        .bg(if in_settings {
-            p.accent_soft
-        } else {
-            gpui::transparent_black()
-        })
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(move |s| s.bg(if in_settings { p.accent_soft } else { hover_bg }))
-        .on_click(move |_, _w, cx| {
+    let settings_btn = footer_nav_btn(
+        "footer-btn-settings",
+        in_settings.then_some(p.accent_soft),
+        hover_bg,
+        move |_, _w, cx| {
             st_set.update(cx, |s, cx| {
                 if s.nav_mode == NavMode::Settings {
                     let _ = s.return_from_settings();
@@ -1674,36 +1444,19 @@ fn render_sidebar_footer(
                 }
                 cx.notify();
             });
-        })
-        .child(glyph(
-            "settings",
-            px(15.0),
-            if in_settings { p.accent_deep } else { p.text2 },
-        ));
+        },
+        glyph("settings", px(15.0), if in_settings { p.accent_deep } else { p.text2 }),
+    );
 
-    let power_btn = div()
-        .id("footer-btn-power")
-        .size(px(30.0))
-        .rounded(px(9.0))
-        .bg(if running {
-            p.success_soft
-        } else {
-            gpui::transparent_black()
-        })
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(move |s| s.bg(if running { p.success_soft } else { hover_bg }))
-        .on_click(move |_, _w, cx| {
+    let power_btn = footer_nav_btn(
+        "footer-btn-power",
+        running.then_some(p.success_soft),
+        hover_bg,
+        move |_, _w, cx| {
             let next = !running;
             on_exec_command(
                 "service.set_running",
-                if next {
-                    r#"{"enabled":true}"#
-                } else {
-                    r#"{"enabled":false}"#
-                },
+                if next { r#"{"enabled":true}"# } else { r#"{"enabled":false}"# },
             );
             st_pow.update(cx, |s, cx| {
                 s.service_running = next;
@@ -1714,12 +1467,9 @@ fn render_sidebar_footer(
                 });
                 cx.notify();
             });
-        })
-        .child(glyph(
-            "power",
-            px(14.5),
-            if running { p.success_text } else { p.text3 },
-        ));
+        },
+        glyph("power", px(14.5), if running { p.success_text } else { p.text3 }),
+    );
 
     if collapsed {
         div()
@@ -1748,10 +1498,7 @@ fn render_sidebar_footer(
             .child(power_btn)
             .child(div().flex_1())
             .child(
-                div()
-                    .font_family(mono_font_family())
-                    .text_size(px(11.0))
-                    .text_color(p.text3)
+                mono_plain_style(11.0, p.text3)
                     .child(format!("v{}", state.app_version)),
             )
             .into_any_element()

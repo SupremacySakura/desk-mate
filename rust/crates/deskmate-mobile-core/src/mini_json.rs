@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fmt::Write as _;
 
 pub const MAX_JSON_LENGTH: usize = 256 * 1024;
 pub const MAX_JSON_DEPTH: usize = 32;
@@ -563,4 +564,143 @@ pub fn opt_i64(map: &BTreeMap<String, JsonValue>, key: &str, fallback: i64) -> i
     map.get(key)
         .and_then(JsonValue::as_lenient_i64)
         .unwrap_or(fallback)
+}
+
+/// Builds a JSON object from key/value pairs while preserving sorted map semantics.
+pub fn object<const N: usize>(entries: [(&str, JsonValue); N]) -> JsonValue {
+    JsonValue::Object(
+        entries
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect(),
+    )
+}
+
+/// Compact, insertion-ordered JSON writer for fixed-order wire payloads.
+#[derive(Debug, Default)]
+pub struct JsonWriter {
+    buf: String,
+    depth_needs_comma: Vec<bool>,
+}
+
+impl JsonWriter {
+    #[must_use]
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: String::with_capacity(cap),
+            depth_needs_comma: Vec::with_capacity(4),
+        }
+    }
+
+    fn sep(&mut self) {
+        if let Some(needs_comma) = self.depth_needs_comma.last_mut() {
+            if *needs_comma {
+                self.buf.push(',');
+            }
+            *needs_comma = true;
+        }
+    }
+
+    pub fn begin_object(&mut self) {
+        self.sep();
+        self.buf.push('{');
+        self.depth_needs_comma.push(false);
+    }
+
+    pub fn end_object(&mut self) {
+        self.depth_needs_comma.pop();
+        self.buf.push('}');
+    }
+
+    pub fn begin_array(&mut self) {
+        self.sep();
+        self.buf.push('[');
+        self.depth_needs_comma.push(false);
+    }
+
+    pub fn end_array(&mut self) {
+        self.depth_needs_comma.pop();
+        self.buf.push(']');
+    }
+
+    pub fn key(&mut self, key: &str) {
+        self.sep();
+        push_json_string(&mut self.buf, key);
+        self.buf.push(':');
+        if let Some(needs_comma) = self.depth_needs_comma.last_mut() {
+            *needs_comma = false;
+        }
+    }
+
+    pub fn str(&mut self, key: &str, value: &str) {
+        self.key(key);
+        push_json_string(&mut self.buf, value);
+        self.mark_value_done();
+    }
+
+    pub fn bool(&mut self, key: &str, value: bool) {
+        self.key(key);
+        self.buf.push_str(if value { "true" } else { "false" });
+        self.mark_value_done();
+    }
+
+    pub fn u64(&mut self, key: &str, value: u64) {
+        self.key(key);
+        let _ = write!(&mut self.buf, "{value}");
+        self.mark_value_done();
+    }
+
+    pub fn i64(&mut self, key: &str, value: i64) {
+        self.key(key);
+        let _ = write!(&mut self.buf, "{value}");
+        self.mark_value_done();
+    }
+
+    pub fn f64(&mut self, key: &str, value: f64) {
+        self.key(key);
+        let finite = if value.is_finite() { value } else { 0.0 };
+        let _ = write!(&mut self.buf, "{finite:.2}");
+        self.mark_value_done();
+    }
+
+    pub fn null(&mut self, key: &str) {
+        self.key(key);
+        self.buf.push_str("null");
+        self.mark_value_done();
+    }
+
+    pub fn raw_u64(&mut self, value: u64) {
+        self.sep();
+        let _ = write!(&mut self.buf, "{value}");
+    }
+
+    pub fn raw_i64(&mut self, value: i64) {
+        self.sep();
+        let _ = write!(&mut self.buf, "{value}");
+    }
+
+    pub fn raw_str(&mut self, value: &str) {
+        self.sep();
+        push_json_string(&mut self.buf, value);
+    }
+
+    pub fn str_array(&mut self, key: &str, values: &[String]) {
+        self.key(key);
+        self.begin_array();
+        for value in values {
+            self.raw_str(value);
+        }
+        self.end_array();
+    }
+
+    fn mark_value_done(&mut self) {
+        if let Some(needs_comma) = self.depth_needs_comma.last_mut() {
+            *needs_comma = true;
+        }
+    }
+
+    #[must_use]
+    pub fn finish(self) -> String {
+        self.buf
+    }
 }

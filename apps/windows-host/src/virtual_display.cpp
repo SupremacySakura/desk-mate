@@ -2,6 +2,7 @@
 
 #include "deskmate/windows/capture_encoder.hpp"
 #include "deskmate/windows/display_path_planner.hpp"
+#include "host_util.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -369,20 +370,6 @@ std::wstring utf8_to_wide_local(const std::string& text) {
   return out;
 }
 
-std::string wide_to_utf8_local(const wchar_t* text) {
-  if (text == nullptr || text[0] == L'\0') {
-    return {};
-  }
-  const int needed =
-      WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
-  if (needed <= 1) {
-    return {};
-  }
-  std::string out(static_cast<std::size_t>(needed - 1), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, text, -1, out.data(), needed, nullptr,
-                      nullptr);
-  return out;
-}
 
 bool is_display_device_virtual(const wchar_t* device_name) {
   if (device_name == nullptr || device_name[0] == L'\0') {
@@ -394,9 +381,9 @@ bool is_display_device_virtual(const wchar_t* device_name) {
        ++idx) {
     if (_wcsicmp(adapter_dd.DeviceName, device_name) == 0) {
       if (is_virtual_display_adapter_name(
-              wide_to_utf8_local(adapter_dd.DeviceString)) ||
+              host_util::wide_to_utf8_cstr(adapter_dd.DeviceString)) ||
           is_virtual_display_adapter_name(
-              wide_to_utf8_local(adapter_dd.DeviceID))) {
+              host_util::wide_to_utf8_cstr(adapter_dd.DeviceID))) {
         return true;
       }
       break;
@@ -408,8 +395,8 @@ bool is_display_device_virtual(const wchar_t* device_name) {
   mon_dd.cb = sizeof(mon_dd);
   if (EnumDisplayDevicesW(device_name, 0, &mon_dd, 0)) {
     if (is_virtual_display_adapter_name(
-            wide_to_utf8_local(mon_dd.DeviceString)) ||
-        is_virtual_display_adapter_name(wide_to_utf8_local(mon_dd.DeviceID))) {
+            host_util::wide_to_utf8_cstr(mon_dd.DeviceString)) ||
+        is_virtual_display_adapter_name(host_util::wide_to_utf8_cstr(mon_dd.DeviceID))) {
       return true;
     }
   }
@@ -429,9 +416,9 @@ bool display_target_is_virtual(const DISPLAYCONFIG_PATH_INFO& path) {
   target_name.header.id = path.targetInfo.id;
   if (DisplayConfigGetDeviceInfo(&target_name.header) == ERROR_SUCCESS) {
     if (is_virtual_display_adapter_name(
-            wide_to_utf8_local(target_name.monitorFriendlyDeviceName)) ||
+            host_util::wide_to_utf8_cstr(target_name.monitorFriendlyDeviceName)) ||
         is_virtual_display_adapter_name(
-            wide_to_utf8_local(target_name.monitorDevicePath))) {
+            host_util::wide_to_utf8_cstr(target_name.monitorDevicePath))) {
       return true;
     }
   }
@@ -1152,6 +1139,71 @@ int apply_best_mode_for_monitor(
                std::to_string(mode_plan.refresh_hz) + "Hz]";
   }
   return static_cast<int>(mode_plan.refresh_hz);
+}
+#endif
+
+#ifdef _WIN32
+struct DisplayConfigSourceDpiScaleGet {
+  DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+  std::int32_t minScaleRel;
+  std::int32_t curScaleRel;
+  std::int32_t maxScaleRel;
+};
+struct DisplayConfigSourceDpiScaleSet {
+  DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+  std::int32_t scaleRel;
+};
+constexpr auto kGetDpiScaleType =
+    static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-3);
+constexpr auto kSetDpiScaleType =
+    static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-4);
+
+bool query_monitor_source_dpi_scale(
+    HMONITOR monitor, DisplayConfigSourceDpiScaleGet& scale_out,
+    LUID& source_adapter_id, UINT32& source_id, bool& query_failed) {
+  query_failed = false;
+  MONITORINFOEXW mi{};
+  mi.cbSize = sizeof(mi);
+  if (!GetMonitorInfoW(monitor, &mi)) {
+    return false;
+  }
+  UINT32 path_count = 0;
+  UINT32 mode_count = 0;
+  if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count,
+                                  &mode_count) != ERROR_SUCCESS ||
+      path_count == 0) {
+    return false;
+  }
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+  if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(),
+                         &mode_count, modes.data(), nullptr) != ERROR_SUCCESS) {
+    return false;
+  }
+  for (UINT32 i = 0; i < path_count; ++i) {
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name{};
+    src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+    src_name.header.size = sizeof(src_name);
+    src_name.header.adapterId = paths[i].sourceInfo.adapterId;
+    src_name.header.id = paths[i].sourceInfo.id;
+    if (DisplayConfigGetDeviceInfo(&src_name.header) != ERROR_SUCCESS ||
+        _wcsicmp(src_name.viewGdiDeviceName, mi.szDevice) != 0) {
+      continue;
+    }
+    scale_out = DisplayConfigSourceDpiScaleGet{};
+    scale_out.header.type = kGetDpiScaleType;
+    scale_out.header.size = sizeof(scale_out);
+    scale_out.header.adapterId = paths[i].sourceInfo.adapterId;
+    scale_out.header.id = paths[i].sourceInfo.id;
+    source_adapter_id = paths[i].sourceInfo.adapterId;
+    source_id = paths[i].sourceInfo.id;
+    if (DisplayConfigGetDeviceInfo(&scale_out.header) != ERROR_SUCCESS) {
+      query_failed = true;
+      return false;
+    }
+    return true;
+  }
+  return false;
 }
 #endif
 
@@ -2184,57 +2236,17 @@ std::optional<MonitorDpiScaleInfo> VirtualDisplayManager::query_dpi_scale(
   if (monitor_handle == 0) {
     return std::nullopt;
   }
-  MONITORINFOEXW mi{};
-  mi.cbSize = sizeof(mi);
-  if (!GetMonitorInfoW(reinterpret_cast<HMONITOR>(monitor_handle), &mi)) {
+  DisplayConfigSourceDpiScaleGet get_req{};
+  LUID source_adapter_id{};
+  UINT32 source_id = 0;
+  bool query_failed = false;
+  if (!query_monitor_source_dpi_scale(
+          reinterpret_cast<HMONITOR>(monitor_handle), get_req, source_adapter_id,
+          source_id, query_failed)) {
     return std::nullopt;
   }
-  UINT32 path_count = 0;
-  UINT32 mode_count = 0;
-  if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count,
-                                  &mode_count) != ERROR_SUCCESS ||
-      path_count == 0) {
-    return std::nullopt;
-  }
-  std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
-  std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
-  if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(),
-                         &mode_count, modes.data(), nullptr) != ERROR_SUCCESS) {
-    return std::nullopt;
-  }
-  struct DisplayConfigSourceDpiScaleGet {
-    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
-    std::int32_t minScaleRel;
-    std::int32_t curScaleRel;
-    std::int32_t maxScaleRel;
-  };
-  constexpr auto kGetDpiScaleType =
-      static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-3);
-  for (UINT32 i = 0; i < path_count; ++i) {
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name{};
-    src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-    src_name.header.size = sizeof(src_name);
-    src_name.header.adapterId = paths[i].sourceInfo.adapterId;
-    src_name.header.id = paths[i].sourceInfo.id;
-    if (DisplayConfigGetDeviceInfo(&src_name.header) != ERROR_SUCCESS) {
-      continue;
-    }
-    if (_wcsicmp(src_name.viewGdiDeviceName, mi.szDevice) != 0) {
-      continue;
-    }
-    DisplayConfigSourceDpiScaleGet get_req{};
-    get_req.header.type = kGetDpiScaleType;
-    get_req.header.size = sizeof(get_req);
-    get_req.header.adapterId = paths[i].sourceInfo.adapterId;
-    get_req.header.id = paths[i].sourceInfo.id;
-    if (DisplayConfigGetDeviceInfo(&get_req.header) != ERROR_SUCCESS) {
-      return std::nullopt;
-    }
-    return build_monitor_dpi_scale_info(get_req.minScaleRel,
-                                        get_req.curScaleRel,
-                                        get_req.maxScaleRel);
-  }
-  return std::nullopt;
+  return build_monitor_dpi_scale_info(get_req.minScaleRel, get_req.curScaleRel,
+                                      get_req.maxScaleRel);
 #else
   (void)monitor_handle;
   return std::nullopt;
@@ -2257,77 +2269,37 @@ bool VirtualDisplayManager::apply_dpi_scale_percent(
     log_out = "[已拒绝修改物理显示器 DPI 缩放]";
     return false;
   }
-  UINT32 path_count = 0;
-  UINT32 mode_count = 0;
-  if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count,
-                                  &mode_count) != ERROR_SUCCESS ||
-      path_count == 0) {
-    return false;
-  }
-  std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
-  std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
-  if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(),
-                         &mode_count, modes.data(), nullptr) != ERROR_SUCCESS) {
-    return false;
-  }
-
-  struct DisplayConfigSourceDpiScaleGet {
-    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
-    std::int32_t minScaleRel;
-    std::int32_t curScaleRel;
-    std::int32_t maxScaleRel;
-  };
-  struct DisplayConfigSourceDpiScaleSet {
-    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
-    std::int32_t scaleRel;
-  };
-  constexpr auto kGetDpiScaleType =
-      static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-3);
-  constexpr auto kSetDpiScaleType =
-      static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-4);
-
-  for (UINT32 i = 0; i < path_count; ++i) {
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name{};
-    src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-    src_name.header.size = sizeof(src_name);
-    src_name.header.adapterId = paths[i].sourceInfo.adapterId;
-    src_name.header.id = paths[i].sourceInfo.id;
-    if (DisplayConfigGetDeviceInfo(&src_name.header) != ERROR_SUCCESS) {
-      continue;
-    }
-    if (_wcsicmp(src_name.viewGdiDeviceName, mi.szDevice) != 0) {
-      continue;
-    }
-    DisplayConfigSourceDpiScaleGet get_req{};
-    get_req.header.type = kGetDpiScaleType;
-    get_req.header.size = sizeof(get_req);
-    get_req.header.adapterId = paths[i].sourceInfo.adapterId;
-    get_req.header.id = paths[i].sourceInfo.id;
-    if (DisplayConfigGetDeviceInfo(&get_req.header) != ERROR_SUCCESS) {
+  DisplayConfigSourceDpiScaleGet get_req{};
+  LUID source_adapter_id{};
+  UINT32 source_id = 0;
+  bool query_failed = false;
+  if (!query_monitor_source_dpi_scale(
+          reinterpret_cast<HMONITOR>(monitor_handle), get_req, source_adapter_id,
+          source_id, query_failed)) {
+    if (query_failed) {
       log_out = "[查询虚拟屏 DPI 档位失败]";
-      return false;
     }
-    const int target_rel = compute_dpi_relative_for_percent(
-        target_percent, get_req.minScaleRel, get_req.maxScaleRel);
-    const auto applied_info = build_monitor_dpi_scale_info(
-        get_req.minScaleRel, target_rel, get_req.maxScaleRel);
-    if (target_rel == get_req.curScaleRel) {
-      return true;
-    }
-    DisplayConfigSourceDpiScaleSet set_req{};
-    set_req.header.type = kSetDpiScaleType;
-    set_req.header.size = sizeof(set_req);
-    set_req.header.adapterId = paths[i].sourceInfo.adapterId;
-    set_req.header.id = paths[i].sourceInfo.id;
-    set_req.scaleRel = target_rel;
-    const LONG rc = DisplayConfigSetDeviceInfo(&set_req.header);
-    log_out = "DPI 缩放=" + std::to_string(applied_info.current_percent) +
-              "% (推荐 " + std::to_string(applied_info.recommended_percent) +
-              "%, rel=" + std::to_string(target_rel) +
-              ", rc=" + std::to_string(rc) + ")";
-    return rc == ERROR_SUCCESS;
+    return false;
   }
-  return false;
+  const int target_rel = compute_dpi_relative_for_percent(
+      target_percent, get_req.minScaleRel, get_req.maxScaleRel);
+  const auto applied_info = build_monitor_dpi_scale_info(
+      get_req.minScaleRel, target_rel, get_req.maxScaleRel);
+  if (target_rel == get_req.curScaleRel) {
+    return true;
+  }
+  DisplayConfigSourceDpiScaleSet set_req{};
+  set_req.header.type = kSetDpiScaleType;
+  set_req.header.size = sizeof(set_req);
+  set_req.header.adapterId = source_adapter_id;
+  set_req.header.id = source_id;
+  set_req.scaleRel = target_rel;
+  const LONG rc = DisplayConfigSetDeviceInfo(&set_req.header);
+  log_out = "DPI 缩放=" + std::to_string(applied_info.current_percent) +
+            "% (推荐 " + std::to_string(applied_info.recommended_percent) +
+            "%, rel=" + std::to_string(target_rel) +
+            ", rc=" + std::to_string(rc) + ")";
+  return rc == ERROR_SUCCESS;
 #else
   (void)monitor_handle;
   (void)target_percent;
@@ -2352,73 +2324,33 @@ bool VirtualDisplayManager::apply_dpi_scale_preset(
     log_out = "[已拒绝修改物理显示器 DPI 缩放]";
     return false;
   }
-  UINT32 path_count = 0;
-  UINT32 mode_count = 0;
-  if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count,
-                                  &mode_count) != ERROR_SUCCESS ||
-      path_count == 0) {
-    return false;
-  }
-  std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
-  std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
-  if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(),
-                         &mode_count, modes.data(), nullptr) != ERROR_SUCCESS) {
-    return false;
-  }
-
-  struct DisplayConfigSourceDpiScaleGet {
-    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
-    std::int32_t minScaleRel;
-    std::int32_t curScaleRel;
-    std::int32_t maxScaleRel;
-  };
-  struct DisplayConfigSourceDpiScaleSet {
-    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
-    std::int32_t scaleRel;
-  };
-  constexpr auto kGetDpiScaleType =
-      static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-3);
-  constexpr auto kSetDpiScaleType =
-      static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-4);
-
-  for (UINT32 i = 0; i < path_count; ++i) {
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name{};
-    src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-    src_name.header.size = sizeof(src_name);
-    src_name.header.adapterId = paths[i].sourceInfo.adapterId;
-    src_name.header.id = paths[i].sourceInfo.id;
-    if (DisplayConfigGetDeviceInfo(&src_name.header) != ERROR_SUCCESS) {
-      continue;
-    }
-    if (_wcsicmp(src_name.viewGdiDeviceName, mi.szDevice) != 0) {
-      continue;
-    }
-    DisplayConfigSourceDpiScaleGet get_req{};
-    get_req.header.type = kGetDpiScaleType;
-    get_req.header.size = sizeof(get_req);
-    get_req.header.adapterId = paths[i].sourceInfo.adapterId;
-    get_req.header.id = paths[i].sourceInfo.id;
-    if (DisplayConfigGetDeviceInfo(&get_req.header) != ERROR_SUCCESS) {
+  DisplayConfigSourceDpiScaleGet get_req{};
+  LUID source_adapter_id{};
+  UINT32 source_id = 0;
+  bool query_failed = false;
+  if (!query_monitor_source_dpi_scale(
+          reinterpret_cast<HMONITOR>(monitor_handle), get_req, source_adapter_id,
+          source_id, query_failed)) {
+    if (query_failed) {
       log_out = "[查询虚拟屏 DPI 档位失败]";
-      return false;
     }
-    const int target_rel = compute_dpi_relative_step(
-        preset, get_req.minScaleRel, get_req.maxScaleRel);
-    if (target_rel == get_req.curScaleRel) {
-      return true;
-    }
-    DisplayConfigSourceDpiScaleSet set_req{};
-    set_req.header.type = kSetDpiScaleType;
-    set_req.header.size = sizeof(set_req);
-    set_req.header.adapterId = paths[i].sourceInfo.adapterId;
-    set_req.header.id = paths[i].sourceInfo.id;
-    set_req.scaleRel = target_rel;
-    const LONG rc = DisplayConfigSetDeviceInfo(&set_req.header);
-    log_out = "DPI 缩放=" + display_scale_preset_label(preset) + " (rel=" +
-              std::to_string(target_rel) + ", rc=" + std::to_string(rc) + ")";
-    return rc == ERROR_SUCCESS;
+    return false;
   }
-  return false;
+  const int target_rel = compute_dpi_relative_step(
+      preset, get_req.minScaleRel, get_req.maxScaleRel);
+  if (target_rel == get_req.curScaleRel) {
+    return true;
+  }
+  DisplayConfigSourceDpiScaleSet set_req{};
+  set_req.header.type = kSetDpiScaleType;
+  set_req.header.size = sizeof(set_req);
+  set_req.header.adapterId = source_adapter_id;
+  set_req.header.id = source_id;
+  set_req.scaleRel = target_rel;
+  const LONG rc = DisplayConfigSetDeviceInfo(&set_req.header);
+  log_out = "DPI 缩放=" + display_scale_preset_label(preset) + " (rel=" +
+            std::to_string(target_rel) + ", rc=" + std::to_string(rc) + ")";
+  return rc == ERROR_SUCCESS;
 #else
   (void)monitor_handle;
   (void)preset;

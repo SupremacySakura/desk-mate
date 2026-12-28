@@ -42,17 +42,6 @@ final class MobileWorkspaceModel {
 
     private static final String ORDER_SERIAL_PREFIX = "v1|";
 
-    @FunctionalInterface
-    interface RustJsonInvoker {
-        String invoke(String op, String reqJson);
-    }
-
-    private static volatile RustJsonInvoker rustJsonInvoker;
-
-    static void setRustJsonInvoker(RustJsonInvoker invoker) {
-        rustJsonInvoker = invoker;
-    }
-
     private MobileWorkspaceModel() {}
 
     // =========================================================================
@@ -194,12 +183,12 @@ final class MobileWorkspaceModel {
         if (needle.isEmpty()) {
             return Collections.emptyList();
         }
-        final RustJsonInvoker invoker = rustJsonInvoker;
+        final BridgeJson.RustInvoker invoker = BridgeJson.rustInvoker();
         if (invoker != null) {
             final StringBuilder req = new StringBuilder(64);
             req.append("{\"query\":");
-            appendJsonString(req, query);
-            req.append(",\"isPhone\":").append(isPhone ? "true" : "false").append('}');
+            BridgeJson.appendJsonString(req, query);
+            req.append(",\"isPhone\":").append(isPhone).append('}');
             final String resp = invoker.invoke("mobile_workspace.search_work_modes", req.toString());
             final List<WorkModeSpec> rustModes = parseSearchWorkModesResponse(resp);
             if (rustModes != null) {
@@ -1190,11 +1179,11 @@ final class MobileWorkspaceModel {
         if (needle.isEmpty()) {
             return Collections.emptyList();
         }
-        final RustJsonInvoker invoker = rustJsonInvoker;
+        final BridgeJson.RustInvoker invoker = BridgeJson.rustInvoker();
         if (invoker != null) {
             final StringBuilder req = new StringBuilder(64);
             req.append("{\"query\":");
-            appendJsonString(req, query);
+            BridgeJson.appendJsonString(req, query);
             req.append('}');
             final String resp = invoker.invoke("mobile_workspace.search_settings", req.toString());
             final List<SettingsSearchHit> rustHits = parseSearchSettingsResponse(resp);
@@ -1580,16 +1569,9 @@ final class MobileWorkspaceModel {
     }
 
     private static List<WorkModeSpec> parseSearchWorkModesResponse(String resp) {
-        if (resp == null || resp.isEmpty()) {
-            return null;
-        }
         try {
-            final Object rootObj = new MiniJsonParser(resp).parse();
-            if (!(rootObj instanceof Map<?, ?> root) || !Boolean.TRUE.equals(root.get("ok"))) {
-                return null;
-            }
-            final Object dataObj = root.get("data");
-            if (!(dataObj instanceof List<?> list)) {
+            final List<?> list = BridgeJson.parseBridgeData(resp, true, List.class);
+            if (list == null) {
                 return null;
             }
             final List<WorkModeSpec> out = new ArrayList<>(list.size());
@@ -1612,16 +1594,9 @@ final class MobileWorkspaceModel {
     }
 
     private static List<SettingsSearchHit> parseSearchSettingsResponse(String resp) {
-        if (resp == null || resp.isEmpty()) {
-            return null;
-        }
         try {
-            final Object rootObj = new MiniJsonParser(resp).parse();
-            if (!(rootObj instanceof Map<?, ?> root) || !Boolean.TRUE.equals(root.get("ok"))) {
-                return null;
-            }
-            final Object dataObj = root.get("data");
-            if (!(dataObj instanceof Map<?, ?> data)) {
+            final Map<?, ?> data = BridgeJson.parseBridgeData(resp, true, Map.class);
+            if (data == null) {
                 return null;
             }
             final Object hitsObj = data.get("hits");
@@ -1633,16 +1608,16 @@ final class MobileWorkspaceModel {
                 if (!(entryObj instanceof Map<?, ?> entry)) {
                     continue;
                 }
-                final String itemId = stringField(entry, "itemId", "");
+                final String itemId = BridgeJson.optString(entry, "itemId", "");
                 if (itemId.isEmpty()) {
                     continue;
                 }
-                final SettingsGroup group = groupById(stringField(entry, "groupId", "general"));
-                final String title = stringField(entry, "title", itemId);
-                final String pathLabel = stringField(entry, "pathLabel", group.title + " → " + title);
-                final String scopeLabel = stringField(entry, "scopeLabel", "");
-                final String applyTiming = stringField(entry, "applyTiming", "");
-                final String permissionNote = stringField(entry, "permissionNote", "");
+                final SettingsGroup group = groupById(BridgeJson.optString(entry, "groupId", "general"));
+                final String title = BridgeJson.optString(entry, "title", itemId);
+                final String pathLabel = BridgeJson.optString(entry, "pathLabel", group.title + " → " + title);
+                final String scopeLabel = BridgeJson.optString(entry, "scopeLabel", "");
+                final String applyTiming = BridgeJson.optString(entry, "applyTiming", "");
+                final String permissionNote = BridgeJson.optString(entry, "permissionNote", "");
                 out.add(new SettingsSearchHit(
                     itemId, group, title, pathLabel, scopeLabel, applyTiming, permissionNote,
                     Collections.emptyList()));
@@ -1650,173 +1625,6 @@ final class MobileWorkspaceModel {
             return Collections.unmodifiableList(out);
         } catch (RuntimeException ignored) {
             return null;
-        }
-    }
-
-    private static String stringField(Map<?, ?> map, String key, String fallback) {
-        final Object v = map.get(key);
-        return v instanceof String ? (String) v : fallback;
-    }
-
-    private static void appendJsonString(StringBuilder sb, String value) {
-        sb.append('"');
-        for (int i = 0; i < value.length(); i++) {
-            final char c = value.charAt(i);
-            switch (c) {
-                case '"': sb.append("\\\""); break;
-                case '\\': sb.append("\\\\"); break;
-                case '\b': sb.append("\\b"); break;
-                case '\f': sb.append("\\f"); break;
-                case '\n': sb.append("\\n"); break;
-                case '\r': sb.append("\\r"); break;
-                case '\t': sb.append("\\t"); break;
-                default:
-                    if (c < 0x20) {
-                        sb.append(String.format(Locale.US, "\\u%04x", (int) c));
-                    } else {
-                        sb.append(c);
-                    }
-                    break;
-            }
-        }
-        sb.append('"');
-    }
-
-    private static final class MiniJsonParser {
-        private final String s;
-        private int pos;
-
-        MiniJsonParser(String s) {
-            this.s = s;
-        }
-
-        Object parse() {
-            skipWs();
-            final Object v = parseValue();
-            skipWs();
-            if (pos != s.length()) {
-                throw new IllegalArgumentException("trailing data at " + pos);
-            }
-            return v;
-        }
-
-        private Object parseValue() {
-            skipWs();
-            if (pos >= s.length()) {
-                throw new IllegalArgumentException("unexpected EOF");
-            }
-            final char c = s.charAt(pos);
-            if (c == '{') return parseObject();
-            if (c == '[') return parseArray();
-            if (c == '"') return parseString();
-            if (c == 't' && s.startsWith("true", pos)) { pos += 4; return Boolean.TRUE; }
-            if (c == 'f' && s.startsWith("false", pos)) { pos += 5; return Boolean.FALSE; }
-            if (c == 'n' && s.startsWith("null", pos)) { pos += 4; return null; }
-            if (c == '-' || (c >= '0' && c <= '9')) return parseNumber();
-            throw new IllegalArgumentException("unexpected char at " + pos);
-        }
-
-        private Map<String, Object> parseObject() {
-            expect('{');
-            final Map<String, Object> map = new LinkedHashMap<>();
-            skipWs();
-            if (peek('}')) { pos++; return map; }
-            while (true) {
-                skipWs();
-                final String key = parseString();
-                skipWs();
-                expect(':');
-                final Object val = parseValue();
-                map.put(key, val);
-                skipWs();
-                if (peek('}')) { pos++; return map; }
-                expect(',');
-            }
-        }
-
-        private List<Object> parseArray() {
-            expect('[');
-            final List<Object> list = new ArrayList<>();
-            skipWs();
-            if (peek(']')) { pos++; return list; }
-            while (true) {
-                list.add(parseValue());
-                skipWs();
-                if (peek(']')) { pos++; return list; }
-                expect(',');
-            }
-        }
-
-        private String parseString() {
-            expect('"');
-            final StringBuilder sb = new StringBuilder();
-            while (pos < s.length()) {
-                final char c = s.charAt(pos++);
-                if (c == '"') return sb.toString();
-                if (c == '\\') {
-                    if (pos >= s.length()) throw new IllegalArgumentException("unterminated escape");
-                    final char e = s.charAt(pos++);
-                    switch (e) {
-                        case '"': sb.append('"'); break;
-                        case '\\': sb.append('\\'); break;
-                        case '/': sb.append('/'); break;
-                        case 'b': sb.append('\b'); break;
-                        case 'f': sb.append('\f'); break;
-                        case 'n': sb.append('\n'); break;
-                        case 'r': sb.append('\r'); break;
-                        case 't': sb.append('\t'); break;
-                        case 'u':
-                            if (pos + 4 > s.length()) throw new IllegalArgumentException("bad unicode escape");
-                            sb.append((char) Integer.parseInt(s.substring(pos, pos + 4), 16));
-                            pos += 4;
-                            break;
-                        default:
-                            throw new IllegalArgumentException("unknown escape");
-                    }
-                } else {
-                    sb.append(c);
-                }
-            }
-            throw new IllegalArgumentException("unterminated string");
-        }
-
-        private Number parseNumber() {
-            final int start = pos;
-            if (peek('-')) pos++;
-            while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++;
-            boolean isFloat = false;
-            if (peek('.')) {
-                isFloat = true;
-                pos++;
-                while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++;
-            }
-            if (peek('e') || peek('E')) {
-                isFloat = true;
-                pos++;
-                if (peek('+') || peek('-')) pos++;
-                while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++;
-            }
-            final String raw = s.substring(start, pos);
-            return isFloat ? (Number) Double.parseDouble(raw) : (Number) Long.parseLong(raw);
-        }
-
-        private void skipWs() {
-            while (pos < s.length()) {
-                final char c = s.charAt(pos);
-                if (c == ' ' || c == '\t' || c == '\n' || c == '\r') pos++;
-                else break;
-            }
-        }
-
-        private boolean peek(char c) {
-            return pos < s.length() && s.charAt(pos) == c;
-        }
-
-        private void expect(char c) {
-            if (!peek(c)) {
-                throw new IllegalArgumentException("expected '" + c + "' at " + pos);
-            }
-            pos++;
         }
     }
 }

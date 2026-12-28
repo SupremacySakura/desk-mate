@@ -3,7 +3,6 @@ package dev.deskmate.client;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -1131,27 +1130,7 @@ public final class TouchBarCustomScenes {
         final ResolvedShortcut sc = resolveShortcutForHost(slot, isMacLayout);
         if (sc.hidUsage == 0) return "未绑定";
         final String keyLabel = TabletExpressKeys.keyShortLabel(sc.hidUsage, isMacLayout, false);
-        if (isMacLayout) {
-            final StringBuilder sb = new StringBuilder();
-            if ((sc.modMask & HID_MOD_CTRL) != 0) sb.append("⌃");
-            if ((sc.modMask & HID_MOD_ALT) != 0) sb.append("⌥");
-            if ((sc.modMask & HID_MOD_SHIFT) != 0) sb.append("⇧");
-            if ((sc.modMask & HID_MOD_META) != 0) sb.append("⌘");
-            sb.append(keyLabel);
-            return sb.toString();
-        }
-        final List<String> parts = new ArrayList<>(5);
-        if ((sc.modMask & HID_MOD_CTRL) != 0) parts.add("Ctrl");
-        if ((sc.modMask & HID_MOD_ALT) != 0) parts.add("Alt");
-        if ((sc.modMask & HID_MOD_SHIFT) != 0) parts.add("Shift");
-        if ((sc.modMask & HID_MOD_META) != 0) parts.add("Win");
-        parts.add(keyLabel);
-        final StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < parts.size(); i++) {
-            if (i > 0) sb.append('+');
-            sb.append(parts.get(i));
-        }
-        return sb.toString();
+        return TabletExpressKeys.formatShortcutCombo(sc.modMask, keyLabel, isMacLayout);
     }
 
     // -------------------------------------------------------------------------
@@ -1163,9 +1142,9 @@ public final class TouchBarCustomScenes {
         final StringBuilder sb = new StringBuilder(1024);
         sb.append("{\"schemaVersion\":").append(SCHEMA_VERSION);
         sb.append(",\"defaultSceneId\":");
-        appendJsonString(sb, safe.defaultSceneId);
+        BridgeJson.appendJsonString(sb, safe.defaultSceneId);
         sb.append(",\"pinnedSceneId\":");
-        appendJsonString(sb, safe.pinnedSceneId);
+        BridgeJson.appendJsonString(sb, safe.pinnedSceneId);
         sb.append(",\"preferAppSceneOverLyrics\":").append(safe.preferAppSceneOverLyrics);
         sb.append(",\"scenes\":[");
         for (int i = 0; i < safe.scenes.size(); i++) {
@@ -1178,15 +1157,15 @@ public final class TouchBarCustomScenes {
 
     private static void appendSceneJson(StringBuilder sb, TouchBarScene scene) {
         sb.append("{\"id\":");
-        appendJsonString(sb, scene.id);
+        BridgeJson.appendJsonString(sb, scene.id);
         sb.append(",\"name\":");
-        appendJsonString(sb, scene.name);
+        BridgeJson.appendJsonString(sb, scene.name);
         sb.append(",\"isBuiltIn\":").append(scene.isBuiltIn);
         sb.append(",\"autoSwitchEnabled\":").append(scene.autoSwitchEnabled);
         sb.append(",\"autoMatchAppIds\":[");
         for (int i = 0; i < scene.autoMatchAppIds.size(); i++) {
             if (i > 0) sb.append(',');
-            appendJsonString(sb, scene.autoMatchAppIds.get(i));
+            BridgeJson.appendJsonString(sb, scene.autoMatchAppIds.get(i));
         }
         sb.append("],\"autoMatchCategories\":[");
         for (int i = 0; i < scene.autoMatchCategories.size(); i++) {
@@ -1203,15 +1182,15 @@ public final class TouchBarCustomScenes {
 
     private static void appendSlotJson(StringBuilder sb, TouchBarSlot slot) {
         sb.append("{\"id\":");
-        appendJsonString(sb, slot.id);
+        BridgeJson.appendJsonString(sb, slot.id);
         sb.append(",\"label\":");
-        appendJsonString(sb, slot.label);
+        BridgeJson.appendJsonString(sb, slot.label);
         sb.append(",\"icon\":");
-        appendJsonString(sb, slot.icon);
+        BridgeJson.appendJsonString(sb, slot.icon);
         sb.append(",\"accentColor\":");
-        appendJsonString(sb, slot.accentColor);
+        BridgeJson.appendJsonString(sb, slot.accentColor);
         sb.append(",\"actionType\":");
-        appendJsonString(sb, slot.actionType);
+        BridgeJson.appendJsonString(sb, slot.actionType);
         sb.append(",\"usePrimaryMod\":").append(slot.usePrimaryMod);
         sb.append(",\"modMask\":").append(slot.modMask);
         sb.append(",\"hidUsage\":").append(slot.hidUsage);
@@ -1221,7 +1200,7 @@ public final class TouchBarCustomScenes {
         }
         sb.append(",\"systemActionKind\":").append(slot.systemActionKind);
         sb.append(",\"textSnippet\":");
-        appendJsonString(sb, slot.textSnippet);
+        BridgeJson.appendJsonString(sb, slot.textSnippet);
         sb.append(",\"autoPaste\":").append(slot.autoPaste);
         sb.append(",\"modifierUsage\":").append(slot.modifierUsage);
         sb.append('}');
@@ -1237,11 +1216,11 @@ public final class TouchBarCustomScenes {
                 if (rec == null || rec.appId.isEmpty()) continue;
                 if (sb.length() > 1) sb.append(',');
                 sb.append("{\"hostOs\":");
-                appendJsonString(sb, rec.hostOs);
+                BridgeJson.appendJsonString(sb, rec.hostOs);
                 sb.append(",\"appId\":");
-                appendJsonString(sb, rec.appId);
+                BridgeJson.appendJsonString(sb, rec.appId);
                 sb.append(",\"appName\":");
-                appendJsonString(sb, rec.appName);
+                BridgeJson.appendJsonString(sb, rec.appName);
                 sb.append(",\"appCategory\":").append(rec.appCategory);
                 sb.append(",\"lastSeenAt\":").append(rec.lastSeenAt);
                 sb.append('}');
@@ -1249,32 +1228,6 @@ public final class TouchBarCustomScenes {
         }
         sb.append(']');
         return sb.toString();
-    }
-
-    private static void appendJsonString(StringBuilder sb, String value) {
-        sb.append('"');
-        if (value != null) {
-            for (int i = 0; i < value.length(); i++) {
-                final char c = value.charAt(i);
-                switch (c) {
-                    case '"': sb.append("\\\""); break;
-                    case '\\': sb.append("\\\\"); break;
-                    case '\b': sb.append("\\b"); break;
-                    case '\f': sb.append("\\f"); break;
-                    case '\n': sb.append("\\n"); break;
-                    case '\r': sb.append("\\r"); break;
-                    case '\t': sb.append("\\t"); break;
-                    default:
-                        if (c < 0x20) {
-                            sb.append(String.format(Locale.US, "\\u%04x", (int) c));
-                        } else {
-                            sb.append(c);
-                        }
-                        break;
-                }
-            }
-        }
-        sb.append('"');
     }
 
     // -------------------------------------------------------------------------
@@ -1286,14 +1239,14 @@ public final class TouchBarCustomScenes {
             return createDefaultConfig();
         }
         try {
-            final Object root = new JsonReader(json).parse();
+            final Object root = BridgeJson.touchBar(json, MAX_JSON_LENGTH, MAX_JSON_DEPTH).parse();
             if (!(root instanceof Map<?, ?>)) {
                 return createDefaultConfig();
             }
             final Map<?, ?> map = (Map<?, ?>) root;
-            final String defaultSceneId = optString(map, "defaultSceneId", SCENE_ID_GENERAL);
-            final String pinnedSceneId = optString(map, "pinnedSceneId", "");
-            final boolean preferOverLyrics = optBoolean(map, "preferAppSceneOverLyrics", true);
+            final String defaultSceneId = BridgeJson.optString(map, "defaultSceneId", SCENE_ID_GENERAL);
+            final String pinnedSceneId = BridgeJson.optString(map, "pinnedSceneId", "");
+            final boolean preferOverLyrics = BridgeJson.optBoolean(map, "preferAppSceneOverLyrics", true);
             final Object scenesObj = map.get("scenes");
             if (!(scenesObj instanceof List<?>)) {
                 return createDefaultConfig();
@@ -1319,10 +1272,10 @@ public final class TouchBarCustomScenes {
     }
 
     private static TouchBarScene parseSceneMap(Map<?, ?> map, int index) {
-        final String id = sanitizeId(optString(map, "id", "scene_" + (index + 1)), "scene");
-        final String name = optString(map, "name", "场景 " + (index + 1));
-        final boolean isBuiltIn = optBoolean(map, "isBuiltIn", false);
-        final boolean autoSwitch = optBoolean(map, "autoSwitchEnabled", true);
+        final String id = sanitizeId(BridgeJson.optString(map, "id", "scene_" + (index + 1)), "scene");
+        final String name = BridgeJson.optString(map, "name", "场景 " + (index + 1));
+        final boolean isBuiltIn = BridgeJson.optBoolean(map, "isBuiltIn", false);
+        final boolean autoSwitch = BridgeJson.optBoolean(map, "autoSwitchEnabled", true);
 
         final List<String> appIds = new ArrayList<>();
         final Object rawApps = map.get("autoMatchAppIds");
@@ -1358,27 +1311,27 @@ public final class TouchBarCustomScenes {
     }
 
     private static TouchBarSlot parseSlotMap(Map<?, ?> map, String sceneId, int index) {
-        final String id = sanitizeId(optString(map, "id", sceneId + "_slot_" + (index + 1)), "slot");
-        final String label = optString(map, "label", "快捷");
-        final String icon = optString(map, "icon", "");
-        final String accent = optString(map, "accentColor", ACCENT_NEUTRAL);
-        final String actionType = optString(map, "actionType", ACTION_SHORTCUT);
-        final boolean usePrimary = optBoolean(map, "usePrimaryMod", false);
-        final int modMask = optInt(map, "modMask", 0);
-        final int hidUsage = optInt(map, "hidUsage", 0);
+        final String id = sanitizeId(BridgeJson.optString(map, "id", sceneId + "_slot_" + (index + 1)), "slot");
+        final String label = BridgeJson.optString(map, "label", "快捷");
+        final String icon = BridgeJson.optString(map, "icon", "");
+        final String accent = BridgeJson.optString(map, "accentColor", ACCENT_NEUTRAL);
+        final String actionType = BridgeJson.optString(map, "actionType", ACTION_SHORTCUT);
+        final boolean usePrimary = BridgeJson.optBoolean(map, "usePrimaryMod", false);
+        final int modMask = BridgeJson.optInt(map, "modMask", 0);
+        final int hidUsage = BridgeJson.optInt(map, "hidUsage", 0);
         WinOverride winOverride = null;
         final Object winObj = map.get("winOverride");
         if (winObj instanceof Map<?, ?>) {
             final Map<?, ?> wm = (Map<?, ?>) winObj;
-            final int wUsage = optInt(wm, "hidUsage", 0);
+            final int wUsage = BridgeJson.optInt(wm, "hidUsage", 0);
             if (wUsage > 0) {
-                winOverride = new WinOverride(optInt(wm, "modMask", 0), wUsage);
+                winOverride = new WinOverride(BridgeJson.optInt(wm, "modMask", 0), wUsage);
             }
         }
-        final int sysKind = optInt(map, "systemActionKind", TB_ACTION_TRIGGER_SCREENSHOT);
-        final String snippet = optString(map, "textSnippet", "");
-        final boolean autoPaste = optBoolean(map, "autoPaste", false);
-        final int modUsage = optInt(map, "modifierUsage", HID_KEY_LSHIFT);
+        final int sysKind = BridgeJson.optInt(map, "systemActionKind", TB_ACTION_TRIGGER_SCREENSHOT);
+        final String snippet = BridgeJson.optString(map, "textSnippet", "");
+        final boolean autoPaste = BridgeJson.optBoolean(map, "autoPaste", false);
+        final int modUsage = BridgeJson.optInt(map, "modifierUsage", HID_KEY_LSHIFT);
 
         return new TouchBarSlot(
             id, label, icon, accent, actionType,
@@ -1392,203 +1345,26 @@ public final class TouchBarCustomScenes {
             return out;
         }
         try {
-            final Object root = new JsonReader(json).parse();
+            final Object root = BridgeJson.touchBar(json, MAX_JSON_LENGTH, MAX_JSON_DEPTH).parse();
             if (!(root instanceof List<?>)) return out;
             final Set<String> seen = new HashSet<>();
             for (final Object item : (List<?>) root) {
                 if (out.size() >= MAX_RECENT_APPS) break;
                 if (!(item instanceof Map<?, ?>)) continue;
                 final Map<?, ?> map = (Map<?, ?>) item;
-                final String appId = optString(map, "appId", "").trim();
+                final String appId = BridgeJson.optString(map, "appId", "").trim();
                 if (appId.isEmpty()) continue;
-                final String hostOs = normalizeHostOs(optString(map, "hostOs", "unknown"));
+                final String hostOs = normalizeHostOs(BridgeJson.optString(map, "hostOs", "unknown"));
                 final String key = hostOs + "|" + appId.toLowerCase(Locale.ROOT);
                 if (!seen.add(key)) continue;
-                final String appName = optString(map, "appName", appId);
-                final int appCat = optInt(map, "appCategory", 0);
-                final long lastSeen = optLong(map, "lastSeenAt", 0L);
+                final String appName = BridgeJson.optString(map, "appName", appId);
+                final int appCat = BridgeJson.optInt(map, "appCategory", 0);
+                final long lastSeen = BridgeJson.optLong(map, "lastSeenAt", 0L);
                 out.add(new RecentAppRecord(hostOs, appId, appName, appCat, lastSeen));
             }
         } catch (Exception ignored) {
             return new ArrayList<>();
         }
         return out;
-    }
-
-    private static String optString(Map<?, ?> map, String key, String fallback) {
-        final Object v = map.get(key);
-        return v instanceof String ? (String) v : fallback;
-    }
-
-    private static boolean optBoolean(Map<?, ?> map, String key, boolean fallback) {
-        final Object v = map.get(key);
-        return v instanceof Boolean ? (Boolean) v : fallback;
-    }
-
-    private static int optInt(Map<?, ?> map, String key, int fallback) {
-        final Object v = map.get(key);
-        return v instanceof Number ? ((Number) v).intValue() : fallback;
-    }
-
-    private static long optLong(Map<?, ?> map, String key, long fallback) {
-        final Object v = map.get(key);
-        return v instanceof Number ? ((Number) v).longValue() : fallback;
-    }
-
-    private static final class JsonReader {
-        private final String src;
-        private final int len;
-        private int pos;
-
-        JsonReader(String src) {
-            this.src = src;
-            this.len = src.length();
-        }
-
-        Object parse() {
-            skipWs();
-            final Object val = readValue(0);
-            skipWs();
-            if (pos != len) {
-                throw new IllegalArgumentException("trailing characters");
-            }
-            return val;
-        }
-
-        private Object readValue(int depth) {
-            if (depth > MAX_JSON_DEPTH) {
-                throw new IllegalArgumentException("max depth exceeded");
-            }
-            skipWs();
-            if (pos >= len) throw new IllegalArgumentException("unexpected EOF");
-            final char c = src.charAt(pos);
-            if (c == '{') return readObject(depth + 1);
-            if (c == '[') return readArray(depth + 1);
-            if (c == '"') return readString();
-            if (c == 't') return readLiteral("true", Boolean.TRUE);
-            if (c == 'f') return readLiteral("false", Boolean.FALSE);
-            if (c == 'n') return readLiteral("null", null);
-            if (c == '-' || (c >= '0' && c <= '9')) return readNumber();
-            throw new IllegalArgumentException("unexpected char: " + c);
-        }
-
-        private Map<String, Object> readObject(int depth) {
-            pos++; // '{'
-            final Map<String, Object> map = new HashMap<>();
-            skipWs();
-            if (pos < len && src.charAt(pos) == '}') {
-                pos++;
-                return map;
-            }
-            while (true) {
-                skipWs();
-                if (pos >= len || src.charAt(pos) != '"') {
-                    throw new IllegalArgumentException("expected string key");
-                }
-                final String key = readString();
-                skipWs();
-                if (pos >= len || src.charAt(pos) != ':') {
-                    throw new IllegalArgumentException("expected ':'");
-                }
-                pos++;
-                final Object val = readValue(depth);
-                map.put(key, val);
-                skipWs();
-                if (pos >= len) throw new IllegalArgumentException("unterminated object");
-                final char sep = src.charAt(pos++);
-                if (sep == '}') return map;
-                if (sep != ',') throw new IllegalArgumentException("expected ',' or '}'");
-            }
-        }
-
-        private List<Object> readArray(int depth) {
-            pos++; // '['
-            final List<Object> list = new ArrayList<>();
-            skipWs();
-            if (pos < len && src.charAt(pos) == ']') {
-                pos++;
-                return list;
-            }
-            while (true) {
-                list.add(readValue(depth));
-                skipWs();
-                if (pos >= len) throw new IllegalArgumentException("unterminated array");
-                final char sep = src.charAt(pos++);
-                if (sep == ']') return list;
-                if (sep != ',') throw new IllegalArgumentException("expected ',' or ']'");
-            }
-        }
-
-        private String readString() {
-            pos++; // '"'
-            final StringBuilder sb = new StringBuilder();
-            while (pos < len) {
-                final char c = src.charAt(pos++);
-                if (c == '"') return sb.toString();
-                if (c == '\\') {
-                    if (pos >= len) throw new IllegalArgumentException("unterminated escape");
-                    final char esc = src.charAt(pos++);
-                    switch (esc) {
-                        case '"': sb.append('"'); break;
-                        case '\\': sb.append('\\'); break;
-                        case '/': sb.append('/'); break;
-                        case 'b': sb.append('\b'); break;
-                        case 'f': sb.append('\f'); break;
-                        case 'n': sb.append('\n'); break;
-                        case 'r': sb.append('\r'); break;
-                        case 't': sb.append('\t'); break;
-                        case 'u':
-                            if (pos + 4 > len) throw new IllegalArgumentException("short unicode escape");
-                            final int code = Integer.parseInt(src.substring(pos, pos + 4), 16);
-                            sb.append((char) code);
-                            pos += 4;
-                            break;
-                        default:
-                            throw new IllegalArgumentException("invalid escape: " + esc);
-                    }
-                } else {
-                    sb.append(c);
-                }
-            }
-            throw new IllegalArgumentException("unterminated string");
-        }
-
-        private Object readLiteral(String expected, Object value) {
-            if (!src.startsWith(expected, pos)) {
-                throw new IllegalArgumentException("invalid literal");
-            }
-            pos += expected.length();
-            return value;
-        }
-
-        private Number readNumber() {
-            final int start = pos;
-            if (pos < len && src.charAt(pos) == '-') pos++;
-            boolean isFloat = false;
-            while (pos < len) {
-                final char c = src.charAt(pos);
-                if (c >= '0' && c <= '9') {
-                    pos++;
-                } else if (c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-') {
-                    isFloat = true;
-                    pos++;
-                } else {
-                    break;
-                }
-            }
-            final String token = src.substring(start, pos);
-            return isFloat ? Double.valueOf(token) : Long.valueOf(token);
-        }
-
-        private void skipWs() {
-            while (pos < len) {
-                final char c = src.charAt(pos);
-                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-                    pos++;
-                } else {
-                    break;
-                }
-            }
-        }
     }
 }

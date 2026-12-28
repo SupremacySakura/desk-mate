@@ -510,51 +510,8 @@ final class LanClientPolicy {
      * Rejects hostnames, public IPv4, 0.0.0.0, broadcast, multicast, and IPv6.
      */
     static boolean isPrivateLanIpv4(String rawIp, boolean allowLoopback) {
-        if (rawIp == null) {
-            return false;
-        }
-        final String ip = rawIp.trim();
-        if (ip.isEmpty() || ip.length() > 15) {
-            return false;
-        }
-        final int[] octets = new int[4];
-        int part = 0;
-        int idx = 0;
-        final int len = ip.length();
-        while (idx < len && part < 4) {
-            int digits = 0;
-            int val = 0;
-            final int start = idx;
-            while (idx < len && ip.charAt(idx) != '.') {
-                final char c = ip.charAt(idx);
-                if (c < '0' || c > '9') {
-                    return false;
-                }
-                val = val * 10 + (c - '0');
-                digits++;
-                if (digits > 3 || val > 255) {
-                    return false;
-                }
-                idx++;
-            }
-            if (digits == 0) {
-                return false;
-            }
-            if (digits > 1 && ip.charAt(start) == '0') {
-                return false;
-            }
-            octets[part++] = val;
-            if (idx < len) {
-                if (ip.charAt(idx) != '.' || part >= 4) {
-                    return false;
-                }
-                idx++;
-                if (idx == len) {
-                    return false;
-                }
-            }
-        }
-        if (part != 4 || idx != len) {
+        final int[] octets = parseStrictIpv4Octets(rawIp);
+        if (octets == null) {
             return false;
         }
         final int a = octets[0];
@@ -578,6 +535,57 @@ final class LanClientPolicy {
             return true;
         }
         return false;
+    }
+
+    private static int[] parseStrictIpv4Octets(String rawIp) {
+        if (rawIp == null) {
+            return null;
+        }
+        final String ip = rawIp.trim();
+        if (ip.isEmpty() || ip.length() > 15) {
+            return null;
+        }
+        final int[] octets = new int[4];
+        int part = 0;
+        int idx = 0;
+        final int len = ip.length();
+        while (idx < len && part < 4) {
+            int digits = 0;
+            int val = 0;
+            final int start = idx;
+            while (idx < len && ip.charAt(idx) != '.') {
+                final char c = ip.charAt(idx);
+                if (c < '0' || c > '9') {
+                    return null;
+                }
+                val = val * 10 + (c - '0');
+                digits++;
+                if (digits > 3 || val > 255) {
+                    return null;
+                }
+                idx++;
+            }
+            if (digits == 0) {
+                return null;
+            }
+            if (digits > 1 && ip.charAt(start) == '0') {
+                return null;
+            }
+            octets[part++] = val;
+            if (idx < len) {
+                if (ip.charAt(idx) != '.' || part >= 4) {
+                    return null;
+                }
+                idx++;
+                if (idx == len) {
+                    return null;
+                }
+            }
+        }
+        if (part != 4 || idx != len) {
+            return null;
+        }
+        return octets;
     }
 
     /**
@@ -689,51 +697,8 @@ final class LanClientPolicy {
      * Strict numeric IPv4 check for RFC 6598 CGNAT / Tailscale range (100.64.0.0/10).
      */
     static boolean isCgnatTailscaleIpv4(String rawIp) {
-        if (rawIp == null) {
-            return false;
-        }
-        final String ip = rawIp.trim();
-        if (ip.isEmpty() || ip.length() > 15) {
-            return false;
-        }
-        final int[] octets = new int[4];
-        int part = 0;
-        int idx = 0;
-        final int len = ip.length();
-        while (idx < len && part < 4) {
-            int digits = 0;
-            int val = 0;
-            final int start = idx;
-            while (idx < len && ip.charAt(idx) != '.') {
-                final char c = ip.charAt(idx);
-                if (c < '0' || c > '9') {
-                    return false;
-                }
-                val = val * 10 + (c - '0');
-                digits++;
-                if (digits > 3 || val > 255) {
-                    return false;
-                }
-                idx++;
-            }
-            if (digits == 0) {
-                return false;
-            }
-            if (digits > 1 && ip.charAt(start) == '0') {
-                return false;
-            }
-            octets[part++] = val;
-            if (idx < len) {
-                if (ip.charAt(idx) != '.' || part >= 4) {
-                    return false;
-                }
-                idx++;
-                if (idx == len) {
-                    return false;
-                }
-            }
-        }
-        if (part != 4 || idx != len) {
+        final int[] octets = parseStrictIpv4Octets(rawIp);
+        if (octets == null) {
             return false;
         }
         return octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127;
@@ -1182,57 +1147,34 @@ final class LanClientPolicy {
             || "connect_timeout".equals(d);
     }
 
+    private static final String[][] TRANSPORT_LABEL_TABLE = {
+        { "USB 共享网络 (UDP+FEC)", "USB-IP UDP", "lan_usb_ip_udp_fec", "usb_ip_udp_fec" },
+        { "USB 共享网络 (TCP)", "USB-IP TCP", "lan_usb_ip_tcp", "usb_ip_tcp" },
+        { "USB 共享网络", "USB-IP", "lan_usb_ip", "usb_ip" },
+        { "局域网 UDP+FEC", "Wi-Fi UDP", "lan_udp", "lan_udp_fec" },
+        { "局域网 TCP", "Wi-Fi TCP", "lan_tcp" },
+        { "局域网", "Wi-Fi", "lan" },
+        { "局域网连接中", "Wi-Fi 连接中", "lan_connecting" },
+        { "USB 直连", "", "usb" }
+    };
+
+    private static String transportLabelAt(String transport, int column, String fallback) {
+        for (String[] row : TRANSPORT_LABEL_TABLE) {
+            for (int i = 2; i < row.length; i++) {
+                if (row[i].equals(transport)) {
+                    return row[column];
+                }
+            }
+        }
+        return fallback;
+    }
+
     static String formatTransportLabel(String transport) {
-        if ("lan_usb_ip_udp_fec".equals(transport) || "usb_ip_udp_fec".equals(transport)) {
-            return "USB 共享网络 (UDP+FEC)";
-        }
-        if ("lan_usb_ip_tcp".equals(transport) || "usb_ip_tcp".equals(transport)) {
-            return "USB 共享网络 (TCP)";
-        }
-        if ("lan_usb_ip".equals(transport) || "usb_ip".equals(transport)) {
-            return "USB 共享网络";
-        }
-        if ("lan_udp".equals(transport) || "lan_udp_fec".equals(transport)) {
-            return "局域网 UDP+FEC";
-        }
-        if ("lan_tcp".equals(transport)) {
-            return "局域网 TCP";
-        }
-        if ("lan".equals(transport)) {
-            return "局域网";
-        }
-        if ("lan_connecting".equals(transport)) {
-            return "局域网连接中";
-        }
-        if ("usb".equals(transport)) {
-            return "USB 直连";
-        }
-        return "未连接";
+        return transportLabelAt(transport, 0, "未连接");
     }
 
     static String formatHudTransportLabel(String transport) {
-        if ("lan_usb_ip_udp_fec".equals(transport) || "usb_ip_udp_fec".equals(transport)) {
-            return "USB-IP UDP";
-        }
-        if ("lan_usb_ip_tcp".equals(transport) || "usb_ip_tcp".equals(transport)) {
-            return "USB-IP TCP";
-        }
-        if ("lan_usb_ip".equals(transport) || "usb_ip".equals(transport)) {
-            return "USB-IP";
-        }
-        if ("lan_udp".equals(transport) || "lan_udp_fec".equals(transport)) {
-            return "Wi-Fi UDP";
-        }
-        if ("lan_tcp".equals(transport)) {
-            return "Wi-Fi TCP";
-        }
-        if ("lan".equals(transport)) {
-            return "Wi-Fi";
-        }
-        if ("lan_connecting".equals(transport)) {
-            return "Wi-Fi 连接中";
-        }
-        return "";
+        return transportLabelAt(transport, 1, "");
     }
 
     static int normalizeFecMode(int mode) {

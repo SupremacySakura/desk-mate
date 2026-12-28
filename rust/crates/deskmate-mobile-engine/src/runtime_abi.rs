@@ -349,84 +349,158 @@ unsafe fn utf8_from_raw<'a>(ptr: *const u8, len: usize) -> Option<&'a str> {
     std::str::from_utf8(slice).ok()
 }
 
+macro_rules! runtime_ref_unit_methods {
+    ($callback:ident) => {
+        $callback! {
+            set_viewport(width: u32, height: u32),
+            set_display_metrics(width: u32, height: u32, density: f32, refresh_hz: u32),
+            set_preferred_refresh_hz(refresh_hz: u32),
+            set_preferred_resolution(width: u32, height: u32),
+            set_touch_enabled(enabled: bool),
+            set_audio_playback_enabled(enabled: bool),
+            set_display_gesture_gate(gated: bool),
+            set_display_multi_finger_config(three_enabled: bool, four_enabled: bool),
+            set_client_hevc444_support(supported: bool),
+            request_stop(),
+            set_native_mic_local_muted(muted: bool),
+            stop_native_mic(),
+            report_mic_permission_denied(),
+        }
+    };
+}
+
+macro_rules! runtime_ref_ret_methods {
+    ($callback:ident) => {
+        $callback! {
+            reconnect_session() -> bool = false,
+            is_running() -> bool = false,
+            is_lan_running() -> bool = false,
+            set_display_trackpad_tuning(pointer_speed: f32, scroll_speed: f32) -> u32 = 0,
+            set_work_mode(mode: u8) -> bool = false,
+            set_stream_quality(preset: u8, max_bitrate_mbps: u16) -> bool = false,
+            set_color_profile(color_mode: u8) -> bool = false,
+            set_dynamic_range_mode(mode: u8) -> bool = false,
+            send_input(
+                kind: u8, pointer_id: u8, flags: u16, x: f32, y: f32, dx: f32, dy: f32, keycode: u32
+            ) -> bool = false,
+            send_pen_input(
+                phase: u8, flags: u16, x: f32, y: f32, pressure: f32, tilt_x: f32, tilt_y: f32, twist: f32
+            ) -> bool = false,
+            touch_single(action: i32, pointer_id: i32, x: f32, y: f32) -> usize = 0,
+            touchbar_subscribe(
+                feature_mask: u16, flags: u8, spectrum_hz: u8, spectrum_bands: u8
+            ) -> bool = false,
+            set_mic_capture_gate(active: bool, session_gen: u64, request_gen: u64) -> bool = false,
+            request_mic_hot_standby(enabled: bool) -> bool = false,
+            set_mic_muted(muted: bool) -> bool = false,
+            send_mic_control(
+                command: u8, flags: u8, sample_rate_hz: u32, channels: u8
+            ) -> bool = false,
+            start_native_mic(
+                sample_rate_hz: u32, channels: u8, aec_ns_enabled: bool, start_muted: bool
+            ) -> bool = false,
+            set_native_mic_aec_enabled(enabled: bool) -> bool = false,
+            get_native_mic_rms_level() -> f32 = 0.0,
+            is_native_mic_running() -> bool = false,
+            is_native_mic_aec_ns_enabled() -> bool = false,
+            native_mic_needs_reopen() -> bool = false,
+            request_idr() -> bool = false,
+        }
+    };
+}
+
+macro_rules! trait_ref_unit {
+    ($($name:ident($($arg:ident: $ty:ty),*)),* $(,)?) => {
+        $(fn $name(&self $(, $arg: $ty)*);)*
+    };
+}
+
+macro_rules! trait_ref_ret {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $default:expr),* $(,)?) => {
+        $(#[allow(clippy::too_many_arguments)] fn $name(&self $(, $arg: $ty)*) -> $ret;)*
+    };
+}
+
+macro_rules! impl_ref_unit {
+    ($($name:ident($($arg:ident: $ty:ty),*)),* $(,)?) => {
+        $(
+            fn $name(&self $(, $arg: $ty)*) {
+                MobileSessionRuntime::$name(self $(, $arg)*);
+            }
+        )*
+    };
+}
+
+macro_rules! impl_ref_ret {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $default:expr),* $(,)?) => {
+        $(
+            #[allow(clippy::too_many_arguments)]
+            fn $name(&self $(, $arg: $ty)*) -> $ret {
+                MobileSessionRuntime::$name(self $(, $arg)*)
+            }
+        )*
+    };
+}
+
+macro_rules! c_ref_unit {
+    ($($name:ident($($arg:ident: $ty:ty),*)),* $(,)?) => {
+        $(
+            unsafe extern "C" fn $name<T: MobileRuntimeHandle>(
+                handle: *const c_void $(, $arg: $ty)*
+            ) {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    if let Some(rt) = unsafe { handle.cast::<T>().as_ref() } {
+                        rt.$name($($arg),*);
+                    }
+                }));
+            }
+        )*
+    };
+}
+
+macro_rules! c_ref_ret {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $default:expr),* $(,)?) => {
+        $(
+            #[allow(clippy::too_many_arguments)]
+            unsafe extern "C" fn $name<T: MobileRuntimeHandle>(
+                handle: *const c_void $(, $arg: $ty)*
+            ) -> $ret {
+                catch_unwind(AssertUnwindSafe(|| {
+                    unsafe { handle.cast::<T>().as_ref() }
+                        .map_or($default, |rt| rt.$name($($arg),*))
+                }))
+                .unwrap_or($default)
+            }
+        )*
+    };
+}
+
 // --- MobileRuntimeHandle Trait ---
 
 pub trait MobileRuntimeHandle: Send + 'static {
     fn start_usb(&mut self, fd: c_int, config: DeviceSessionConfig) -> bool;
     fn start_lan(&mut self, options: LanConnectOptions) -> bool;
     fn stop_lan(&mut self);
-    fn reconnect_session(&self) -> bool;
-    fn request_stop(&self);
     fn stop(&mut self);
-    fn is_running(&self) -> bool;
-    fn is_lan_running(&self) -> bool;
     /// # Safety
     /// A non-null window must remain valid until detached or stopped.
     unsafe fn set_surface(&self, window: *mut c_void);
-    fn set_viewport(&self, width: u32, height: u32);
-    fn set_display_metrics(&self, width: u32, height: u32, density: f32, refresh_hz: u32);
     fn set_preferred_codec(&self, codec: &str);
-    fn set_preferred_refresh_hz(&self, refresh_hz: u32);
-    fn set_preferred_resolution(&self, width: u32, height: u32);
-    fn set_touch_enabled(&self, enabled: bool);
-    fn set_audio_playback_enabled(&self, enabled: bool);
-    fn set_display_trackpad_tuning(&self, pointer_speed: f32, scroll_speed: f32) -> u32;
-    fn set_display_gesture_gate(&self, gated: bool);
-    fn set_display_multi_finger_config(&self, three_enabled: bool, four_enabled: bool);
-    fn set_work_mode(&self, mode: u8) -> bool;
-    fn set_stream_quality(&self, preset: u8, max_bitrate_mbps: u16) -> bool;
-    fn set_color_profile(&self, color_mode: u8) -> bool;
-    fn set_dynamic_range_mode(&self, mode: u8) -> bool;
     fn set_client_hdr_capabilities(
         &self,
         supports_hevc_main10: bool,
         supports_hdr10_display: bool,
         hevc_hw_codec_name: &str,
     );
-    fn set_client_hevc444_support(&self, supported: bool);
     fn note_lifecycle(&self, event: &str);
     #[allow(clippy::too_many_arguments)]
-    fn send_input(
-        &self,
-        kind: u8,
-        pointer_id: u8,
-        flags: u16,
-        x: f32,
-        y: f32,
-        dx: f32,
-        dy: f32,
-        keycode: u32,
-    ) -> bool;
-    #[allow(clippy::too_many_arguments)]
-    fn send_pen_input(
-        &self,
-        phase: u8,
-        flags: u16,
-        x: f32,
-        y: f32,
-        pressure: f32,
-        tilt_x: f32,
-        tilt_y: f32,
-        twist: f32,
-    ) -> bool;
     fn send_text_input(&self, utf8: &str) -> bool;
-    fn touch_single(&self, action: i32, pointer_id: i32, x: f32, y: f32) -> usize;
     fn touch_frame(&self, samples: &[TouchSample], cancel: bool, canvas_touch: bool) -> usize;
-    fn touchbar_subscribe(
-        &self,
-        feature_mask: u16,
-        flags: u8,
-        spectrum_hz: u8,
-        spectrum_bands: u8,
-    ) -> bool;
     fn touchbar_action(&self, action_kind: u8, param_i32: i32, payload: &str) -> bool;
     fn touchbar_state_json(&self) -> String;
     fn send_clipboard_text(&self, utf8: &str) -> i32;
     fn set_clipboard_callback(&self, callback: Option<ClipboardCallback>);
     fn take_clipboard_text(&self) -> String;
-    fn set_mic_capture_gate(&self, active: bool, session_gen: u64, request_gen: u64) -> bool;
-    fn request_mic_hot_standby(&self, enabled: bool) -> bool;
-    fn set_mic_muted(&self, muted: bool) -> bool;
     fn send_uplink_mic_pcm(
         &self,
         pcm: &[u8],
@@ -434,24 +508,10 @@ pub trait MobileRuntimeHandle: Send + 'static {
         channels: u8,
         flags: u16,
     ) -> bool;
-    fn send_mic_control(&self, command: u8, flags: u8, sample_rate_hz: u32, channels: u8) -> bool;
-    fn start_native_mic(
-        &self,
-        sample_rate_hz: u32,
-        channels: u8,
-        aec_ns_enabled: bool,
-        start_muted: bool,
-    ) -> bool;
-    fn stop_native_mic(&self);
-    fn set_native_mic_local_muted(&self, muted: bool);
-    fn set_native_mic_aec_enabled(&self, enabled: bool) -> bool;
-    fn get_native_mic_rms_level(&self) -> f32;
-    fn is_native_mic_running(&self) -> bool;
-    fn is_native_mic_aec_ns_enabled(&self) -> bool;
-    fn native_mic_needs_reopen(&self) -> bool;
-    fn report_mic_permission_denied(&self);
-    fn request_idr(&self) -> bool;
     fn snapshot_json(&self) -> String;
+
+    runtime_ref_unit_methods!(trait_ref_unit);
+    runtime_ref_ret_methods!(trait_ref_ret);
 }
 
 impl<V, A, M> MobileRuntimeHandle for MobileSessionRuntime<V, A, M>
@@ -480,84 +540,16 @@ where
         MobileSessionRuntime::stop_lan(self);
     }
 
-    fn reconnect_session(&self) -> bool {
-        MobileSessionRuntime::reconnect_session(self)
-    }
-
-    fn request_stop(&self) {
-        MobileSessionRuntime::request_stop(self);
-    }
-
     fn stop(&mut self) {
         MobileSessionRuntime::stop(self);
-    }
-
-    fn is_running(&self) -> bool {
-        MobileSessionRuntime::is_running(self)
-    }
-
-    fn is_lan_running(&self) -> bool {
-        MobileSessionRuntime::is_lan_running(self)
     }
 
     unsafe fn set_surface(&self, window: *mut c_void) {
         unsafe { MobileSessionRuntime::set_surface(self, window) };
     }
 
-    fn set_viewport(&self, width: u32, height: u32) {
-        MobileSessionRuntime::set_viewport(self, width, height);
-    }
-
-    fn set_display_metrics(&self, width: u32, height: u32, density: f32, refresh_hz: u32) {
-        MobileSessionRuntime::set_display_metrics(self, width, height, density, refresh_hz);
-    }
-
     fn set_preferred_codec(&self, codec: &str) {
         MobileSessionRuntime::set_preferred_codec(self, codec);
-    }
-
-    fn set_preferred_refresh_hz(&self, refresh_hz: u32) {
-        MobileSessionRuntime::set_preferred_refresh_hz(self, refresh_hz);
-    }
-
-    fn set_preferred_resolution(&self, width: u32, height: u32) {
-        MobileSessionRuntime::set_preferred_resolution(self, width, height);
-    }
-
-    fn set_touch_enabled(&self, enabled: bool) {
-        MobileSessionRuntime::set_touch_enabled(self, enabled);
-    }
-
-    fn set_audio_playback_enabled(&self, enabled: bool) {
-        MobileSessionRuntime::set_audio_playback_enabled(self, enabled);
-    }
-
-    fn set_display_trackpad_tuning(&self, pointer_speed: f32, scroll_speed: f32) -> u32 {
-        MobileSessionRuntime::set_display_trackpad_tuning(self, pointer_speed, scroll_speed)
-    }
-
-    fn set_display_gesture_gate(&self, gated: bool) {
-        MobileSessionRuntime::set_display_gesture_gate(self, gated);
-    }
-
-    fn set_display_multi_finger_config(&self, three_enabled: bool, four_enabled: bool) {
-        MobileSessionRuntime::set_display_multi_finger_config(self, three_enabled, four_enabled);
-    }
-
-    fn set_work_mode(&self, mode: u8) -> bool {
-        MobileSessionRuntime::set_work_mode(self, mode)
-    }
-
-    fn set_stream_quality(&self, preset: u8, max_bitrate_mbps: u16) -> bool {
-        MobileSessionRuntime::set_stream_quality(self, preset, max_bitrate_mbps)
-    }
-
-    fn set_color_profile(&self, color_mode: u8) -> bool {
-        MobileSessionRuntime::set_color_profile(self, color_mode)
-    }
-
-    fn set_dynamic_range_mode(&self, mode: u8) -> bool {
-        MobileSessionRuntime::set_dynamic_range_mode(self, mode)
     }
 
     fn set_client_hdr_capabilities(
@@ -574,70 +566,16 @@ where
         );
     }
 
-    fn set_client_hevc444_support(&self, supported: bool) {
-        MobileSessionRuntime::set_client_hevc444_support(self, supported);
-    }
-
     fn note_lifecycle(&self, event: &str) {
         MobileSessionRuntime::note_lifecycle(self, event);
-    }
-
-    fn send_input(
-        &self,
-        kind: u8,
-        pointer_id: u8,
-        flags: u16,
-        x: f32,
-        y: f32,
-        dx: f32,
-        dy: f32,
-        keycode: u32,
-    ) -> bool {
-        MobileSessionRuntime::send_input(self, kind, pointer_id, flags, x, y, dx, dy, keycode)
-    }
-
-    fn send_pen_input(
-        &self,
-        phase: u8,
-        flags: u16,
-        x: f32,
-        y: f32,
-        pressure: f32,
-        tilt_x: f32,
-        tilt_y: f32,
-        twist: f32,
-    ) -> bool {
-        MobileSessionRuntime::send_pen_input(
-            self, phase, flags, x, y, pressure, tilt_x, tilt_y, twist,
-        )
     }
 
     fn send_text_input(&self, utf8: &str) -> bool {
         MobileSessionRuntime::send_text_input(self, utf8)
     }
 
-    fn touch_single(&self, action: i32, pointer_id: i32, x: f32, y: f32) -> usize {
-        MobileSessionRuntime::touch_single(self, action, pointer_id, x, y)
-    }
-
     fn touch_frame(&self, samples: &[TouchSample], cancel: bool, canvas_touch: bool) -> usize {
         MobileSessionRuntime::touch_frame_with_options(self, samples, cancel, canvas_touch)
-    }
-
-    fn touchbar_subscribe(
-        &self,
-        feature_mask: u16,
-        flags: u8,
-        spectrum_hz: u8,
-        spectrum_bands: u8,
-    ) -> bool {
-        MobileSessionRuntime::touchbar_subscribe(
-            self,
-            feature_mask,
-            flags,
-            spectrum_hz,
-            spectrum_bands,
-        )
     }
 
     fn touchbar_action(&self, action_kind: u8, param_i32: i32, payload: &str) -> bool {
@@ -660,18 +598,6 @@ where
         MobileSessionRuntime::take_clipboard_text(self)
     }
 
-    fn set_mic_capture_gate(&self, active: bool, session_gen: u64, request_gen: u64) -> bool {
-        MobileSessionRuntime::set_mic_capture_gate(self, active, session_gen, request_gen)
-    }
-
-    fn request_mic_hot_standby(&self, enabled: bool) -> bool {
-        MobileSessionRuntime::request_mic_hot_standby(self, enabled)
-    }
-
-    fn set_mic_muted(&self, muted: bool) -> bool {
-        MobileSessionRuntime::set_mic_muted(self, muted)
-    }
-
     fn send_uplink_mic_pcm(
         &self,
         pcm: &[u8],
@@ -682,65 +608,12 @@ where
         MobileSessionRuntime::send_uplink_mic_pcm(self, pcm, sample_rate_hz, channels, flags)
     }
 
-    fn send_mic_control(&self, command: u8, flags: u8, sample_rate_hz: u32, channels: u8) -> bool {
-        MobileSessionRuntime::send_mic_control(self, command, flags, sample_rate_hz, channels)
-    }
-
-    fn start_native_mic(
-        &self,
-        sample_rate_hz: u32,
-        channels: u8,
-        aec_ns_enabled: bool,
-        start_muted: bool,
-    ) -> bool {
-        MobileSessionRuntime::start_native_mic(
-            self,
-            sample_rate_hz,
-            channels,
-            aec_ns_enabled,
-            start_muted,
-        )
-    }
-
-    fn stop_native_mic(&self) {
-        MobileSessionRuntime::stop_native_mic(self);
-    }
-
-    fn set_native_mic_local_muted(&self, muted: bool) {
-        MobileSessionRuntime::set_native_mic_local_muted(self, muted);
-    }
-
-    fn set_native_mic_aec_enabled(&self, enabled: bool) -> bool {
-        MobileSessionRuntime::set_native_mic_aec_enabled(self, enabled)
-    }
-
-    fn get_native_mic_rms_level(&self) -> f32 {
-        MobileSessionRuntime::get_native_mic_rms_level(self)
-    }
-
-    fn is_native_mic_running(&self) -> bool {
-        MobileSessionRuntime::is_native_mic_running(self)
-    }
-
-    fn is_native_mic_aec_ns_enabled(&self) -> bool {
-        MobileSessionRuntime::is_native_mic_aec_ns_enabled(self)
-    }
-
-    fn native_mic_needs_reopen(&self) -> bool {
-        MobileSessionRuntime::native_mic_needs_reopen(self)
-    }
-
-    fn report_mic_permission_denied(&self) {
-        MobileSessionRuntime::report_mic_permission_denied(self);
-    }
-
-    fn request_idr(&self) -> bool {
-        MobileSessionRuntime::request_idr(self)
-    }
-
     fn snapshot_json(&self) -> String {
         MobileSessionRuntime::snapshot_json(self)
     }
+
+    runtime_ref_unit_methods!(impl_ref_unit);
+    runtime_ref_ret_methods!(impl_ref_ret);
 }
 
 // --- Versioned Panic-Safe C-ABI Table ---
@@ -917,6 +790,9 @@ impl MobileRuntimeApi {
 
 // --- C-ABI Trampolines ---
 
+runtime_ref_unit_methods!(c_ref_unit);
+runtime_ref_ret_methods!(c_ref_ret);
+
 unsafe extern "C" fn destroy<T: MobileRuntimeHandle>(handle: *mut c_void) {
     if !handle.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -983,41 +859,12 @@ unsafe extern "C" fn stop_lan<T: MobileRuntimeHandle>(handle: *mut c_void) {
     }));
 }
 
-unsafe extern "C" fn reconnect_session<T: MobileRuntimeHandle>(handle: *const c_void) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }.is_some_and(MobileRuntimeHandle::reconnect_session)
-    }))
-    .unwrap_or(false)
-}
-
-unsafe extern "C" fn request_stop<T: MobileRuntimeHandle>(handle: *const c_void) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(rt) = unsafe { handle.cast::<T>().as_ref() } {
-            rt.request_stop();
-        }
-    }));
-}
-
 unsafe extern "C" fn stop<T: MobileRuntimeHandle>(handle: *mut c_void) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if let Some(rt) = unsafe { handle.cast::<T>().as_mut() } {
             rt.stop();
         }
     }));
-}
-
-unsafe extern "C" fn is_running<T: MobileRuntimeHandle>(handle: *const c_void) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }.is_some_and(MobileRuntimeHandle::is_running)
-    }))
-    .unwrap_or(false)
-}
-
-unsafe extern "C" fn is_lan_running<T: MobileRuntimeHandle>(handle: *const c_void) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }.is_some_and(MobileRuntimeHandle::is_lan_running)
-    }))
-    .unwrap_or(false)
 }
 
 unsafe extern "C" fn set_surface<T: MobileRuntimeHandle>(
@@ -1031,32 +878,6 @@ unsafe extern "C" fn set_surface<T: MobileRuntimeHandle>(
     }));
 }
 
-unsafe extern "C" fn set_viewport<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    width: u32,
-    height: u32,
-) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(rt) = unsafe { handle.cast::<T>().as_ref() } {
-            rt.set_viewport(width, height);
-        }
-    }));
-}
-
-unsafe extern "C" fn set_display_metrics<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    width: u32,
-    height: u32,
-    density: f32,
-    refresh_hz: u32,
-) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(rt) = unsafe { handle.cast::<T>().as_ref() } {
-            rt.set_display_metrics(width, height, density, refresh_hz);
-        }
-    }));
-}
-
 unsafe extern "C" fn set_preferred_codec<T: MobileRuntimeHandle>(
     handle: *const c_void,
     codec: *const c_char,
@@ -1066,129 +887,6 @@ unsafe extern "C" fn set_preferred_codec<T: MobileRuntimeHandle>(
             rt.set_preferred_codec(&unsafe { cstr_to_string(codec) });
         }
     }));
-}
-
-unsafe extern "C" fn set_preferred_refresh_hz<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    refresh_hz: u32,
-) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(rt) = unsafe { handle.cast::<T>().as_ref() } {
-            rt.set_preferred_refresh_hz(refresh_hz);
-        }
-    }));
-}
-
-unsafe extern "C" fn set_preferred_resolution<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    width: u32,
-    height: u32,
-) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(rt) = unsafe { handle.cast::<T>().as_ref() } {
-            rt.set_preferred_resolution(width, height);
-        }
-    }));
-}
-
-unsafe extern "C" fn set_touch_enabled<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    enabled: bool,
-) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(rt) = unsafe { handle.cast::<T>().as_ref() } {
-            rt.set_touch_enabled(enabled);
-        }
-    }));
-}
-
-unsafe extern "C" fn set_audio_playback_enabled<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    enabled: bool,
-) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(rt) = unsafe { handle.cast::<T>().as_ref() } {
-            rt.set_audio_playback_enabled(enabled);
-        }
-    }));
-}
-
-unsafe extern "C" fn set_display_trackpad_tuning<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    pointer_speed: f32,
-    scroll_speed: f32,
-) -> u32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }.map_or(0, |rt| {
-            rt.set_display_trackpad_tuning(pointer_speed, scroll_speed)
-        })
-    }))
-    .unwrap_or(0)
-}
-
-unsafe extern "C" fn set_display_gesture_gate<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    gated: bool,
-) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(rt) = unsafe { handle.cast::<T>().as_ref() } {
-            rt.set_display_gesture_gate(gated);
-        }
-    }));
-}
-
-unsafe extern "C" fn set_display_multi_finger_config<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    three_enabled: bool,
-    four_enabled: bool,
-) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(rt) = unsafe { handle.cast::<T>().as_ref() } {
-            rt.set_display_multi_finger_config(three_enabled, four_enabled);
-        }
-    }));
-}
-
-unsafe extern "C" fn set_work_mode<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    mode: u8,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }.is_some_and(|rt| rt.set_work_mode(mode))
-    }))
-    .unwrap_or(false)
-}
-
-unsafe extern "C" fn set_stream_quality<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    preset: u8,
-    max_bitrate_mbps: u16,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }
-            .is_some_and(|rt| rt.set_stream_quality(preset, max_bitrate_mbps))
-    }))
-    .unwrap_or(false)
-}
-
-unsafe extern "C" fn set_color_profile<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    mode: u8,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }.is_some_and(|rt| rt.set_color_profile(mode))
-    }))
-    .unwrap_or(false)
-}
-
-unsafe extern "C" fn set_dynamic_range_mode<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    mode: u8,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }.is_some_and(|rt| rt.set_dynamic_range_mode(mode))
-    }))
-    .unwrap_or(false)
 }
 
 unsafe extern "C" fn set_client_hdr_capabilities<T: MobileRuntimeHandle>(
@@ -1205,17 +903,6 @@ unsafe extern "C" fn set_client_hdr_capabilities<T: MobileRuntimeHandle>(
     }));
 }
 
-unsafe extern "C" fn set_client_hevc444_support<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    supported: bool,
-) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(rt) = unsafe { handle.cast::<T>().as_ref() } {
-            rt.set_client_hevc444_support(supported);
-        }
-    }));
-}
-
 unsafe extern "C" fn note_lifecycle<T: MobileRuntimeHandle>(
     handle: *const c_void,
     event: *const c_char,
@@ -1225,43 +912,6 @@ unsafe extern "C" fn note_lifecycle<T: MobileRuntimeHandle>(
             rt.note_lifecycle(&unsafe { cstr_to_string(event) });
         }
     }));
-}
-
-unsafe extern "C" fn send_input<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    kind: u8,
-    pointer_id: u8,
-    flags: u16,
-    x: f32,
-    y: f32,
-    dx: f32,
-    dy: f32,
-    keycode: u32,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }
-            .is_some_and(|rt| rt.send_input(kind, pointer_id, flags, x, y, dx, dy, keycode))
-    }))
-    .unwrap_or(false)
-}
-
-unsafe extern "C" fn send_pen_input<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    phase: u8,
-    flags: u16,
-    x: f32,
-    y: f32,
-    pressure: f32,
-    tilt_x: f32,
-    tilt_y: f32,
-    twist: f32,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }.is_some_and(|rt| {
-            rt.send_pen_input(phase, flags, x, y, pressure, tilt_x, tilt_y, twist)
-        })
-    }))
-    .unwrap_or(false)
 }
 
 unsafe extern "C" fn send_text_input<T: MobileRuntimeHandle>(
@@ -1276,20 +926,6 @@ unsafe extern "C" fn send_text_input<T: MobileRuntimeHandle>(
         unsafe { handle.cast::<T>().as_ref() }.is_some_and(|rt| rt.send_text_input(text))
     }))
     .unwrap_or(false)
-}
-
-unsafe extern "C" fn touch_single<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    action: i32,
-    pointer_id: i32,
-    x: f32,
-    y: f32,
-) -> usize {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }
-            .map_or(0, |rt| rt.touch_single(action, pointer_id, x, y))
-    }))
-    .unwrap_or(0)
 }
 
 unsafe extern "C" fn touch_frame<T: MobileRuntimeHandle>(
@@ -1322,21 +958,6 @@ unsafe extern "C" fn touch_frame<T: MobileRuntimeHandle>(
         rt.touch_frame(&samples, cancel, canvas_touch)
     }))
     .unwrap_or(0)
-}
-
-unsafe extern "C" fn touchbar_subscribe<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    feature_mask: u16,
-    flags: u8,
-    spectrum_hz: u8,
-    spectrum_bands: u8,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }.is_some_and(|rt| {
-            rt.touchbar_subscribe(feature_mask, flags, spectrum_hz, spectrum_bands)
-        })
-    }))
-    .unwrap_or(false)
 }
 
 unsafe extern "C" fn touchbar_action<T: MobileRuntimeHandle>(
@@ -1424,39 +1045,6 @@ unsafe extern "C" fn take_clipboard_text<T: MobileRuntimeHandle>(
     .unwrap_or(0)
 }
 
-unsafe extern "C" fn set_mic_capture_gate<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    active: bool,
-    session_gen: u64,
-    request_gen: u64,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }
-            .is_some_and(|rt| rt.set_mic_capture_gate(active, session_gen, request_gen))
-    }))
-    .unwrap_or(false)
-}
-
-unsafe extern "C" fn request_mic_hot_standby<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    enabled: bool,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }.is_some_and(|rt| rt.request_mic_hot_standby(enabled))
-    }))
-    .unwrap_or(false)
-}
-
-unsafe extern "C" fn set_mic_muted<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    muted: bool,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }.is_some_and(|rt| rt.set_mic_muted(muted))
-    }))
-    .unwrap_or(false)
-}
-
 unsafe extern "C" fn send_uplink_mic_pcm<T: MobileRuntimeHandle>(
     handle: *const c_void,
     pcm: *const u8,
@@ -1472,118 +1060,6 @@ unsafe extern "C" fn send_uplink_mic_pcm<T: MobileRuntimeHandle>(
         let bytes = unsafe { std::slice::from_raw_parts(pcm, len) };
         unsafe { handle.cast::<T>().as_ref() }
             .is_some_and(|rt| rt.send_uplink_mic_pcm(bytes, sample_rate_hz, channels, flags))
-    }))
-    .unwrap_or(false)
-}
-
-unsafe extern "C" fn send_mic_control<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    command: u8,
-    flags: u8,
-    sample_rate_hz: u32,
-    channels: u8,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }
-            .is_some_and(|rt| rt.send_mic_control(command, flags, sample_rate_hz, channels))
-    }))
-    .unwrap_or(false)
-}
-
-unsafe extern "C" fn start_native_mic<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    sample_rate_hz: u32,
-    channels: u8,
-    aec_ns_enabled: bool,
-    start_muted: bool,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }.is_some_and(|rt| {
-            rt.start_native_mic(sample_rate_hz, channels, aec_ns_enabled, start_muted)
-        })
-    }))
-    .unwrap_or(false)
-}
-
-unsafe extern "C" fn stop_native_mic<T: MobileRuntimeHandle>(handle: *const c_void) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(rt) = unsafe { handle.cast::<T>().as_ref() } {
-            rt.stop_native_mic();
-        }
-    }));
-}
-
-unsafe extern "C" fn set_native_mic_local_muted<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    muted: bool,
-) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(rt) = unsafe { handle.cast::<T>().as_ref() } {
-            rt.set_native_mic_local_muted(muted);
-        }
-    }));
-}
-
-unsafe extern "C" fn set_native_mic_aec_enabled<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-    enabled: bool,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }
-            .is_some_and(|rt| rt.set_native_mic_aec_enabled(enabled))
-    }))
-    .unwrap_or(false)
-}
-
-unsafe extern "C" fn get_native_mic_rms_level<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-) -> f32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }
-            .map_or(0.0, MobileRuntimeHandle::get_native_mic_rms_level)
-    }))
-    .unwrap_or(0.0)
-}
-
-unsafe extern "C" fn is_native_mic_running<T: MobileRuntimeHandle>(handle: *const c_void) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }
-            .is_some_and(MobileRuntimeHandle::is_native_mic_running)
-    }))
-    .unwrap_or(false)
-}
-
-unsafe extern "C" fn is_native_mic_aec_ns_enabled<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }
-            .is_some_and(MobileRuntimeHandle::is_native_mic_aec_ns_enabled)
-    }))
-    .unwrap_or(false)
-}
-
-unsafe extern "C" fn native_mic_needs_reopen<T: MobileRuntimeHandle>(
-    handle: *const c_void,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }
-            .is_some_and(MobileRuntimeHandle::native_mic_needs_reopen)
-    }))
-    .unwrap_or(false)
-}
-
-unsafe extern "C" fn report_mic_permission_denied<T: MobileRuntimeHandle>(handle: *const c_void) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(rt) = unsafe { handle.cast::<T>().as_ref() } {
-            rt.report_mic_permission_denied();
-        }
-    }));
-}
-
-unsafe extern "C" fn request_idr<T: MobileRuntimeHandle>(handle: *const c_void) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        unsafe { handle.cast::<T>().as_ref() }.is_some_and(MobileRuntimeHandle::request_idr)
     }))
     .unwrap_or(false)
 }

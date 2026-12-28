@@ -56,6 +56,7 @@ TMP_CLASSES="$(mktemp -d)"
 trap 'rm -rf "$TMP_CLASSES"' EXIT
 
 MAIN_SOURCES=(
+  BridgeJson.java
   PressureCurve.java
   PenRoutingLogic.java
   TabletExpressKeys.java

@@ -1,4 +1,4 @@
-import { ShortcutModifierChip } from './ShortcutModifierChip';
+import { EditorCloseButton, EditorTabBar, ShortcutModifierChip } from './ShortcutModifierChip';
 import {
   backdropScrimTransition,
   modalScaleTransition,
@@ -846,47 +846,19 @@ export struct VibeCodingEditorModal {
             .fontColor(this.theme().text)
             .layoutWeight(1)
 
-          Button({ type: ButtonType.Normal }) {
-            StudioGlyph({ name: 'close', glyphSize: 16, color: this.theme().text2 })
-          }
-          .width(34)
-          .height(34)
-          .backgroundColor(this.theme().well)
-          .borderRadius(10)
-          .accessibilityText('关闭设置')
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-          .onClick(() => this.onClose())
+          EditorCloseButton({ onClose: () => this.onClose() })
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
 
-        // Segmented tabs
-        Row({ space: 4 }) {
-          Button('语音与热键', { type: ButtonType.Normal })
-            .height(32)
-            .layoutWeight(1)
-            .fontSize(12.5)
-            .fontWeight(this.tab === 'voice' ? FontWeight.Medium : FontWeight.Normal)
-            .fontColor(this.tab === 'voice' ? this.theme().onPrimary : this.theme().text2)
-            .backgroundColor(this.tab === 'voice' ? this.theme().primary : Color.Transparent)
-            .borderRadius(8)
-            .onClick(() => { this.tab = 'voice'; })
-
-          Button('预设与快捷动作', { type: ButtonType.Normal })
-            .height(32)
-            .layoutWeight(1)
-            .fontSize(12.5)
-            .fontWeight(this.tab === 'actions' ? FontWeight.Medium : FontWeight.Normal)
-            .fontColor(this.tab === 'actions' ? this.theme().onPrimary : this.theme().text2)
-            .backgroundColor(this.tab === 'actions' ? this.theme().primary : Color.Transparent)
-            .borderRadius(8)
-            .onClick(() => { this.tab = 'actions'; })
-        }
-        .width('100%')
-        .padding(3)
-        .backgroundColor(this.theme().well)
-        .border({ width: 0.7, color: this.theme().divider })
-        .borderRadius(10)
+        EditorTabBar({
+          options: [
+            { value: 'voice', label: '语音与热键' },
+            { value: 'actions', label: '预设与快捷动作' }
+          ],
+          selectedValue: this.tab,
+          onSelect: (val: string) => { this.tab = val as EditorTab; }
+        })
 
         Scroll() {
           if (this.tab === 'voice') {

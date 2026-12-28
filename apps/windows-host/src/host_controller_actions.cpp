@@ -1036,28 +1036,7 @@ void HostController::apply_display_layout(
   std::vector<TopologyDisplayItem> all_items;
   all_items.reserve(monitors_.size());
   for (const auto& m : monitors_) {
-    TopologyDisplayItem item;
-    item.id = m.display_id;
-    item.handle = m.handle;
-    item.device_name = m.name;
-    item.anchor_key = make_monitor_anchor_key(
-        m.primary, m.adapter_low, m.adapter_high, m.target_id, m.name);
-    item.x = static_cast<double>(m.left);
-    item.y = static_cast<double>(m.top);
-    item.width = static_cast<double>(m.width);
-    item.height = static_cast<double>(m.height);
-    item.is_primary = m.primary;
-    item.is_virtual = m.is_virtual;
-    for (const auto& [id, ch] : channels_) {
-      (void)id;
-      if (ch->monitor_handle == m.handle ||
-          (!ch->monitor_device_name.empty() &&
-           ch->monitor_device_name == m.name)) {
-        item.is_deskmate_virtual = true;
-        break;
-      }
-    }
-    all_items.push_back(std::move(item));
+    all_items.push_back(make_topology_item_locked(m, true));
   }
 
   const MonitorInfo* primary = nullptr;
@@ -1128,6 +1107,34 @@ void HostController::apply_display_layout(
              std::to_string(apply_result.unchanged_count) + ")");
 }
 
+TopologyDisplayItem HostController::make_topology_item_locked(
+    const MonitorInfo& m, bool include_deskmate_flag) {
+  TopologyDisplayItem item;
+  item.id = m.display_id;
+  item.handle = m.handle;
+  item.device_name = m.name;
+  item.anchor_key = make_monitor_anchor_key(
+      m.primary, m.adapter_low, m.adapter_high, m.target_id, m.name);
+  item.x = static_cast<double>(m.left);
+  item.y = static_cast<double>(m.top);
+  item.width = static_cast<double>(m.width);
+  item.height = static_cast<double>(m.height);
+  item.is_primary = m.primary;
+  item.is_virtual = m.is_virtual;
+  if (include_deskmate_flag) {
+    for (const auto& [id, ch] : channels_) {
+      (void)id;
+      if (ch->monitor_handle == m.handle ||
+          (!ch->monitor_device_name.empty() &&
+           ch->monitor_device_name == m.name)) {
+        item.is_deskmate_virtual = true;
+        break;
+      }
+    }
+  }
+  return item;
+}
+
 void HostController::refresh_displays() {
   invalidate_vdd_status();
   auto monitors = enumerate_monitors();
@@ -1156,28 +1163,7 @@ void HostController::refresh_displays() {
       }
       all_items.reserve(monitors_.size());
       for (const auto& m : monitors_) {
-        TopologyDisplayItem item;
-        item.id = m.display_id;
-        item.handle = m.handle;
-        item.device_name = m.name;
-        item.anchor_key = make_monitor_anchor_key(
-            m.primary, m.adapter_low, m.adapter_high, m.target_id, m.name);
-        item.x = static_cast<double>(m.left);
-        item.y = static_cast<double>(m.top);
-        item.width = static_cast<double>(m.width);
-        item.height = static_cast<double>(m.height);
-        item.is_primary = m.primary;
-        item.is_virtual = m.is_virtual;
-        for (const auto& [cid, cch] : channels_) {
-          (void)cid;
-          if (cch->monitor_handle == m.handle ||
-              (!cch->monitor_device_name.empty() &&
-               cch->monitor_device_name == m.name)) {
-            item.is_deskmate_virtual = true;
-            break;
-          }
-        }
-        all_items.push_back(std::move(item));
+        all_items.push_back(make_topology_item_locked(m, true));
       }
     };
 

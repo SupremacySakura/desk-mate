@@ -155,22 +155,6 @@ pub struct DiscoveredLanHost {
     pub advertised_usb_ips: Vec<String>,
 }
 
-fn json_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 fn extract_json_string(json: &str, key: &str) -> Option<String> {
     let pattern = format!("\"{key}\":\"");
     let start = json.find(&pattern)? + pattern.len();
@@ -438,9 +422,9 @@ impl LanDiscoveryResponder {
         let mut out = format!(
             "{}{{\"v\":2,\"os\":\"{}\",\"name\":\"{}\",\"fp\":\"{}\",\"port\":{}",
             K_LAN_DISCOVERY_RESPONSE_PREFIX,
-            json_escape(&self.os_tag),
-            json_escape(&self.host_name),
-            json_escape(&self.fingerprint),
+            crate::lan_service::json_escape_str(&self.os_tag),
+            crate::lan_service::json_escape_str(&self.host_name),
+            crate::lan_service::json_escape_str(&self.fingerprint),
             self.tcp_port
         );
         if !self.usb_ips.is_empty() {
@@ -450,7 +434,7 @@ impl LanDiscoveryResponder {
                     out.push(',');
                 }
                 out.push('"');
-                out.push_str(&json_escape(ip));
+                out.push_str(&crate::lan_service::json_escape_str(ip));
                 out.push('"');
             }
             out.push(']');

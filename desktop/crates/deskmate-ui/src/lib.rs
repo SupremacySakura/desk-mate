@@ -2,6 +2,7 @@ pub mod add_device_pane;
 pub mod context_menu;
 pub mod main_window;
 pub mod perf_panel;
+pub(crate) mod row_kit;
 pub mod settings_pane;
 pub mod sidebar;
 pub mod text_input;

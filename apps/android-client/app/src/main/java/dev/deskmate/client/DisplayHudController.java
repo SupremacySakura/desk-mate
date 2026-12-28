@@ -942,14 +942,7 @@ final class DisplayHudController {
         strip.setOrientation(LinearLayout.HORIZONTAL);
         strip.setGravity(Gravity.CENTER_VERTICAL);
 
-        hudSafetyMicBadge = new LinearLayout(context);
-        hudSafetyMicBadge.setOrientation(LinearLayout.HORIZONTAL);
-        hudSafetyMicBadge.setGravity(Gravity.CENTER_VERTICAL);
-        hudSafetyMicBadge.setClickable(true);
-        hudSafetyMicBadge.setFocusable(true);
-        hudSafetyMicBadge.setPadding(dp(9f), dp(4f), dp(9f), dp(4f));
-        hudSafetyMicBadge.setBackground(StudioDrawables.pill(
-            context, 0xCC123023, 0x8022C55E, 0.8f));
+        hudSafetyMicBadge = buildSafetyBadgeShell(0xCC123023, 0x8022C55E);
         hudSafetyMicDot = new View(context);
         hudSafetyMicDot.setBackground(StudioDrawables.circleDot(0xFF22C55E));
         final LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(dp(6.5f), dp(6.5f));
@@ -968,14 +961,8 @@ final class DisplayHudController {
         strip.addView(hudSafetyMicBadge, withRightMargin(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, dp(6f)));
 
-        hudSafetyPenBadge = new LinearLayout(context);
-        hudSafetyPenBadge.setOrientation(LinearLayout.HORIZONTAL);
-        hudSafetyPenBadge.setGravity(Gravity.CENTER_VERTICAL);
-        hudSafetyPenBadge.setClickable(true);
-        hudSafetyPenBadge.setFocusable(true);
-        hudSafetyPenBadge.setPadding(dp(9f), dp(4f), dp(9f), dp(4f));
-        hudSafetyPenBadge.setBackground(StudioDrawables.pill(
-            context, StudioDrawables.COLOR_HUD_BG, StudioDrawables.COLOR_HUD_BORDER, 0.8f));
+        hudSafetyPenBadge = buildSafetyBadgeShell(
+            StudioDrawables.COLOR_HUD_BG, StudioDrawables.COLOR_HUD_BORDER);
         final ImageView penIv = UiIcons.decorativeImage(
             context, R.drawable.ic_quiet_edit, StudioDrawables.COLOR_HUD_INK, 12f);
         final LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(dp(12f), dp(12f));
@@ -994,14 +981,7 @@ final class DisplayHudController {
         strip.addView(hudSafetyPenBadge, withRightMargin(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, dp(6f)));
 
-        hudSafetyRetryBadge = new LinearLayout(context);
-        hudSafetyRetryBadge.setOrientation(LinearLayout.HORIZONTAL);
-        hudSafetyRetryBadge.setGravity(Gravity.CENTER_VERTICAL);
-        hudSafetyRetryBadge.setClickable(true);
-        hudSafetyRetryBadge.setFocusable(true);
-        hudSafetyRetryBadge.setPadding(dp(9f), dp(4f), dp(9f), dp(4f));
-        hudSafetyRetryBadge.setBackground(StudioDrawables.pill(
-            context, 0xD9451A03, 0x99F59E0B, 0.8f));
+        hudSafetyRetryBadge = buildSafetyBadgeShell(0xD9451A03, 0x99F59E0B);
         final ImageView warnIv = UiIcons.decorativeImage(
             context, R.drawable.ic_quiet_warning, 0xFFFCD34D, 12f);
         final LinearLayout.LayoutParams wLp = new LinearLayout.LayoutParams(dp(12f), dp(12f));
@@ -1020,6 +1000,17 @@ final class DisplayHudController {
         strip.addView(hudSafetyRetryBadge, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         return strip;
+    }
+
+    private LinearLayout buildSafetyBadgeShell(int bgColor, int borderColor) {
+        final LinearLayout badge = new LinearLayout(context);
+        badge.setOrientation(LinearLayout.HORIZONTAL);
+        badge.setGravity(Gravity.CENTER_VERTICAL);
+        badge.setClickable(true);
+        badge.setFocusable(true);
+        badge.setPadding(dp(9f), dp(4f), dp(9f), dp(4f));
+        badge.setBackground(StudioDrawables.pill(context, bgColor, borderColor, 0.8f));
+        return badge;
     }
 
     private void updateSafetyBadges() {

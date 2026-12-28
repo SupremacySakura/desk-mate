@@ -576,28 +576,15 @@ impl ModeOrderController {
 
     /// Serializes to the unified JSON schema.
     pub fn serialize(&self) -> String {
-        let mut out = String::with_capacity(160);
-        out.push_str("{\"version\":");
-        out.push_str(&MODE_ORDER_SCHEMA_VERSION.to_string());
-        out.push_str(",\"isPhone\":");
-        out.push_str(if self.is_phone { "true" } else { "false" });
-        out.push_str(",\"customLocked\":");
-        out.push_str(if self.user_customized {
-            "true"
-        } else {
-            "false"
-        });
-        out.push_str(",\"gridLayout\":");
-        out.push_str(if self.grid_layout { "true" } else { "false" });
-        out.push_str(",\"order\":[");
-        for (i, id) in self.order.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            mini_json::push_json_string(&mut out, id);
-        }
-        out.push_str("]}");
-        out
+        let mut w = mini_json::JsonWriter::with_capacity(160);
+        w.begin_object();
+        w.i64("version", i64::from(MODE_ORDER_SCHEMA_VERSION));
+        w.bool("isPhone", self.is_phone);
+        w.bool("customLocked", self.user_customized);
+        w.bool("gridLayout", self.grid_layout);
+        w.str_array("order", &self.order);
+        w.end_object();
+        w.finish()
     }
 
     /// Restores from either unified JSON or legacy Android `v1|custom=...|grid=...|...`.

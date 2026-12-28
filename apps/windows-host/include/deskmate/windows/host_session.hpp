@@ -182,6 +182,7 @@ class SessionLink final : public LinkSession {
   void start_new_session(std::uint32_t video_stream_id,
                          std::uint32_t config_id);
   void observe_config_first_frame_locked();
+  void clear_stream_queues_for_reset();
 
   static constexpr std::size_t kMaxPendingVideoFrames = 16;
   static constexpr std::size_t kMaxPendingAudioFrames = 6;

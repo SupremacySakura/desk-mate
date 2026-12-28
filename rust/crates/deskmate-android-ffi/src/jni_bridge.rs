@@ -254,6 +254,21 @@ fn set_surface(runtime: &AndroidRuntime, window: Option<WindowRef>) {
     }
 }
 
+macro_rules! jni_handle_fn {
+    ($name:ident ( $($arg:ident : $ty:ty),* $(,)? ) -> $ret:ty | $engine:ident | $body:block) => {
+        #[no_mangle]
+        #[allow(clippy::too_many_arguments)]
+        extern "system" fn $name(
+            _env: JNIEnv<'_>,
+            _class: JClass<'_>,
+            handle: jlong,
+            $($arg: $ty),*
+        ) -> $ret {
+            with_handle(handle, |$engine| $body)
+        }
+    };
+}
+
 #[no_mangle]
 extern "system" fn Java_dev_deskmate_client_NativeBridge_create(
     _env: JNIEnv<'_>,
@@ -657,18 +672,12 @@ extern "system" fn Java_dev_deskmate_client_NativeBridge_setClientHdrCapabilitie
     });
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_setClientHevc444Support(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    enabled: jboolean,
-) {
-    with_handle(handle, |engine| {
-        engine
-            .runtime
-            .set_client_hevc444_support(enabled != JNI_FALSE);
-    });
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_setClientHevc444Support(
+        enabled: jboolean,
+    ) -> () |engine| {
+        engine.runtime.set_client_hevc444_support(enabled != JNI_FALSE);
+    }
 }
 
 #[no_mangle]
@@ -935,24 +944,16 @@ extern "system" fn Java_dev_deskmate_client_NativeBridge_touchBarStateJson(
     java_string(&env, if snapshot.is_empty() { "{}" } else { &snapshot })
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_isRunning(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-) -> jboolean {
-    with_handle(handle, |engine| to_jni_bool(engine.runtime.is_running()))
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_isRunning() -> jboolean |engine| {
+        to_jni_bool(engine.runtime.is_running())
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_reconnectSession(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-) -> jboolean {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_reconnectSession() -> jboolean |engine| {
         to_jni_bool(engine.runtime.reconnect_session())
-    })
+    }
 }
 
 #[no_mangle]
@@ -966,199 +967,140 @@ extern "system" fn Java_dev_deskmate_client_NativeBridge_requestStop(
     }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_stop(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-) {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_stop() -> () |engine| {
         engine.pinned_lan = false;
         engine.runtime.stop();
-    });
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_stopLan(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-) {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_stopLan() -> () |engine| {
         engine.pinned_lan = false;
         engine.runtime.stop_lan();
-    });
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_setViewport(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    width: jint,
-    height: jint,
-) {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_setViewport(
+        width: jint,
+        height: jint,
+    ) -> () |engine| {
         engine
             .runtime
             .set_viewport(width.max(0) as u32, height.max(0) as u32);
-    });
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_setDisplayMetrics(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    width: jint,
-    height: jint,
-    refresh: jint,
-) {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_setDisplayMetrics(
+        width: jint,
+        height: jint,
+        refresh: jint,
+    ) -> () |engine| {
         engine.runtime.set_display_metrics(
             width.max(0) as u32,
             height.max(0) as u32,
             1.0,
             refresh.max(0) as u32,
         );
-    });
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_setPreferredRefreshHz(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    refresh: jint,
-) {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_setPreferredRefreshHz(refresh: jint) -> () |engine| {
         engine
             .runtime
             .set_preferred_refresh_hz(refresh.max(0) as u32);
-    });
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_setPreferredResolution(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    width: jint,
-    height: jint,
-) {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_setPreferredResolution(
+        width: jint,
+        height: jint,
+    ) -> () |engine| {
         engine
             .runtime
             .set_preferred_resolution(width.max(0) as u32, height.max(0) as u32);
-    });
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_setTouchEnabled(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    enabled: jboolean,
-) {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_setTouchEnabled(enabled: jboolean) -> () |engine| {
         engine.runtime.set_touch_enabled(enabled != JNI_FALSE);
-    });
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_setAudioPlaybackEnabled(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    enabled: jboolean,
-) {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_setAudioPlaybackEnabled(
+        enabled: jboolean,
+    ) -> () |engine| {
         engine
             .runtime
             .set_audio_playback_enabled(enabled != JNI_FALSE);
-    });
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_setDisplayTrackpadTuning(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    pointer: jfloat,
-    scroll: jfloat,
-) {
-    with_handle(handle, |engine| {
-        engine.runtime.set_display_trackpad_tuning(pointer, scroll);
-    });
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_setDisplayTrackpadTuning(
+        pointer: jfloat,
+        scroll: jfloat,
+    ) -> () |engine| {
+        engine
+            .runtime
+            .set_display_trackpad_tuning(pointer, scroll);
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_setWorkMode(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    mode: jint,
-) -> jboolean {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_setWorkMode(
+        mode: jint,
+    ) -> jboolean |engine| {
         to_jni_bool(engine.runtime.set_work_mode(mode as u8))
-    })
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_setStreamQuality(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    preset: jint,
-    max_bitrate: jint,
-) -> jboolean {
-    with_handle(handle, |engine| {
-        to_jni_bool(engine.runtime.set_stream_quality(
-            preset as u8,
-            max_bitrate.clamp(0, i32::from(u16::MAX)) as u16,
-        ))
-    })
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_setStreamQuality(
+        preset: jint,
+        max_bitrate: jint,
+    ) -> jboolean |engine| {
+        to_jni_bool(
+            engine
+                .runtime
+                .set_stream_quality(preset as u8, max_bitrate.clamp(0, i32::from(u16::MAX)) as u16),
+        )
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_setColorProfile(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    mode: jint,
-) -> jboolean {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_setColorProfile(
+        mode: jint,
+    ) -> jboolean |engine| {
         to_jni_bool(engine.runtime.set_color_profile(mode as u8))
-    })
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_setDynamicRangeMode(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    mode: jint,
-) -> jboolean {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_setDynamicRangeMode(
+        mode: jint,
+    ) -> jboolean |engine| {
         to_jni_bool(engine.runtime.set_dynamic_range_mode(mode as u8))
-    })
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_sendInput(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    kind: jint,
-    id: jint,
-    flags: jint,
-    x: jfloat,
-    y: jfloat,
-    dx: jfloat,
-    dy: jfloat,
-    keycode: jint,
-) -> jboolean {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_sendInput(
+        kind: jint,
+        id: jint,
+        flags: jint,
+        x: jfloat,
+        y: jfloat,
+        dx: jfloat,
+        dy: jfloat,
+        keycode: jint,
+    ) -> jboolean |engine| {
         to_jni_bool(engine.runtime.send_input(
             kind as u8,
             id as u8,
@@ -1169,24 +1111,20 @@ extern "system" fn Java_dev_deskmate_client_NativeBridge_sendInput(
             dy,
             keycode as u32,
         ))
-    })
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_sendPenInput(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    phase: jint,
-    flags: jint,
-    x: jfloat,
-    y: jfloat,
-    pressure: jfloat,
-    tilt_x: jfloat,
-    tilt_y: jfloat,
-    twist: jfloat,
-) -> jboolean {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_sendPenInput(
+        phase: jint,
+        flags: jint,
+        x: jfloat,
+        y: jfloat,
+        pressure: jfloat,
+        tilt_x: jfloat,
+        tilt_y: jfloat,
+        twist: jfloat,
+    ) -> jboolean |engine| {
         to_jni_bool(engine.runtime.send_pen_input(
             phase as u8,
             flags as u16,
@@ -1197,205 +1135,146 @@ extern "system" fn Java_dev_deskmate_client_NativeBridge_sendPenInput(
             tilt_y,
             twist,
         ))
-    })
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_touchBarSubscribe(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    mask: jint,
-    flags: jint,
-    hz: jint,
-    bands: jint,
-) -> jboolean {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_touchBarSubscribe(
+        mask: jint,
+        flags: jint,
+        hz: jint,
+        bands: jint,
+    ) -> jboolean |engine| {
         to_jni_bool(engine.runtime.touchbar_subscribe(
             mask as u16,
             flags as u8,
             hz as u8,
             bands as u8,
         ))
-    })
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_setMicCaptureGate(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    enabled: jboolean,
-    session: jlong,
-    request: jlong,
-) -> jboolean {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_setMicCaptureGate(
+        enabled: jboolean,
+        session: jlong,
+        request: jlong,
+    ) -> jboolean |engine| {
         to_jni_bool(engine.runtime.set_mic_capture_gate(
             enabled != JNI_FALSE,
             session.max(0) as u64,
             request.max(0) as u64,
         ))
-    })
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_requestMicHotStandby(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    enabled: jboolean,
-) -> jboolean {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_requestMicHotStandby(
+        enabled: jboolean,
+    ) -> jboolean |engine| {
         to_jni_bool(engine.runtime.request_mic_hot_standby(enabled != JNI_FALSE))
-    })
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_setMicMuted(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    muted: jboolean,
-) -> jboolean {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_setMicMuted(
+        muted: jboolean,
+    ) -> jboolean |engine| {
         to_jni_bool(engine.runtime.set_mic_muted(muted != JNI_FALSE))
-    })
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_sendMicControl(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    command: jint,
-    flags: jint,
-    rate: jint,
-    channels: jint,
-) -> jboolean {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_sendMicControl(
+        command: jint,
+        flags: jint,
+        rate: jint,
+        channels: jint,
+    ) -> jboolean |engine| {
         to_jni_bool(engine.runtime.send_mic_control(
             command as u8,
             flags as u8,
             rate.max(0) as u32,
             channels.clamp(0, 2) as u8,
         ))
-    })
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_startNativeMicCapture(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    rate: jint,
-    channels: jint,
-    aec: jboolean,
-    muted: jboolean,
-) -> jboolean {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_startNativeMicCapture(
+        rate: jint,
+        channels: jint,
+        aec: jboolean,
+        muted: jboolean,
+    ) -> jboolean |engine| {
         to_jni_bool(engine.runtime.start_native_mic(
             rate.max(8000) as u32,
             channels.clamp(1, 2) as u8,
             aec != JNI_FALSE,
             muted != JNI_FALSE,
         ))
-    })
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_stopNativeMicCapture(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-) {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_stopNativeMicCapture() -> () |engine| {
         engine.runtime.stop_native_mic();
-    });
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_setNativeMicLocalMuted(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    muted: jboolean,
-) {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_setNativeMicLocalMuted(
+        muted: jboolean,
+    ) -> () |engine| {
         engine
             .runtime
             .set_native_mic_local_muted(muted != JNI_FALSE);
-    });
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_getNativeMicRmsLevel(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-) -> jfloat {
-    with_handle(handle, |engine| engine.runtime.get_native_mic_rms_level())
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_getNativeMicRmsLevel() -> jfloat |engine| {
+        engine.runtime.get_native_mic_rms_level()
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_setNativeMicAecEnabled(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    enabled: jboolean,
-) -> jboolean {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_setNativeMicAecEnabled(
+        enabled: jboolean,
+    ) -> jboolean |engine| {
         to_jni_bool(
             engine
                 .runtime
                 .set_native_mic_aec_enabled(enabled != JNI_FALSE),
         )
-    })
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_isNativeMicRunning(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-) -> jboolean {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_isNativeMicRunning() -> jboolean |engine| {
         to_jni_bool(engine.runtime.is_native_mic_running())
-    })
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_isNativeMicAecNsEnabled(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-) -> jboolean {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_isNativeMicAecNsEnabled() -> jboolean |engine| {
         to_jni_bool(engine.runtime.is_native_mic_aec_ns_enabled())
-    })
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_nativeMicNeedsReopen(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-) -> jboolean {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_nativeMicNeedsReopen() -> jboolean |engine| {
         to_jni_bool(engine.runtime.native_mic_needs_reopen())
-    })
+    }
 }
 
-#[no_mangle]
-extern "system" fn Java_dev_deskmate_client_NativeBridge_touch(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    action: jint,
-    id: jint,
-    x: jfloat,
-    y: jfloat,
-) {
-    with_handle(handle, |engine| {
+jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_touch(
+        action: jint,
+        id: jint,
+        x: jfloat,
+        y: jfloat,
+    ) -> () |engine| {
         engine.runtime.touch_single(action, id, x, y);
-    });
+    }
 }

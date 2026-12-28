@@ -3,7 +3,7 @@ use deskmate_app::{
     OfflineInstallGuidance, QrAvailability, OFFICIAL_RELEASES_URL,
 };
 use deskmate_ui_kit::{
-    glyph, mono_font_family, primary_button, secondary_button, segment_bar, segment_option,
+    glyph, primary_button, secondary_button, segment_bar, segment_option,
     status_badge, Palette, Radii, Tone,
 };
 use gpui::{
@@ -11,6 +11,7 @@ use gpui::{
 };
 use qrcode::{Color as QrColor, QrCode};
 use std::rc::Rc;
+use crate::row_kit::{flex_row, mono_plain_style, txt_plain_style, txt_style};
 
 /// Computes a valid pairing payload URI for QR code generation and clipboard copy.
 /// Returns `None` when LAN is disabled/stopped, IP is unspecified (`0.0.0.0` / `::`), PIN is empty,
@@ -224,10 +225,7 @@ fn render_pairing_section(
                 .px(px(20.0))
                 .child(glyph("warning", px(20.0), p.warning))
                 .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text2)
+                    txt_style(12.0, FontWeight::MEDIUM, p.text2)
                         .text_center()
                         .child(reason),
                 )
@@ -241,19 +239,12 @@ fn render_pairing_section(
                 .items_center()
                 .gap(px(4.0))
                 .child(
-                    div()
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text)
+                    txt_style(14.0, FontWeight::SEMIBOLD, p.text)
                         .text_center()
                         .child(model.instruction_label),
                 )
                 .child(
-                    div()
-                        .w_full()
-                        .font_family(mono_font_family())
-                        .text_size(px(11.5))
-                        .text_color(p.text3)
+                    mono_plain_style(11.5, p.text3).w_full()
                         .text_center()
                         .child(format!("{address_text} · 接入 USB 数据线可免配对直连")),
                 ),
@@ -401,27 +392,17 @@ fn render_download_section(
                 .items_center()
                 .gap(px(4.0))
                 .child(
-                    div()
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text)
+                    txt_style(14.0, FontWeight::SEMIBOLD, p.text)
                         .text_center()
                         .child(model.instruction_label),
                 )
                 .child(
-                    div()
-                        .w_full()
-                        .text_size(px(12.0))
-                        .text_color(p.text2)
+                    txt_plain_style(12.0, p.text2).w_full()
                         .text_center()
                         .child(platform.install_channel_note()),
                 )
                 .child(
-                    div()
-                        .w_full()
-                        .font_family(mono_font_family())
-                        .text_size(px(11.0))
-                        .text_color(p.text3)
+                    mono_plain_style(11.0, p.text3).w_full()
                         .text_center()
                         .child(url),
                 ),
@@ -475,29 +456,19 @@ fn render_download_section(
                 .flex_col()
                 .gap(px(6.0))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
+                    flex_row(6.0)
                         .child(glyph("usb", px(13.0), p.text2))
                         .child(
-                            div()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text)
+                            txt_style(12.0, FontWeight::SEMIBOLD, p.text)
                                 .child(offline.title),
                         ),
                 )
                 .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(p.text2)
+                    txt_plain_style(11.5, p.text2)
                         .child(offline.summary),
                 )
                 .children(offline.steps.into_iter().enumerate().map(|(idx, step)| {
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(p.text3)
+                    txt_plain_style(11.5, p.text3)
                         .child(format!("{}. {step}", idx + 1))
                 })),
         )

@@ -2,6 +2,7 @@
 
 #include "deskmate/platform/aoa.hpp"
 #include "deskmate/platform/update_crypto.hpp"
+#include "host_util.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -51,20 +52,6 @@ std::string trim_ascii(std::string s) {
     s.pop_back();
   }
   return s;
-}
-std::string wide_to_utf8_local(const wchar_t* text) {
-  if (text == nullptr || text[0] == L'\0') {
-    return {};
-  }
-  const int needed =
-      WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
-  if (needed <= 1) {
-    return {};
-  }
-  std::string out(static_cast<std::size_t>(needed - 1), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, text, -1, out.data(), needed, nullptr,
-                      nullptr);
-  return out;
 }
 
 std::wstring utf8_to_wide_local(const std::string& text) {
@@ -122,7 +109,7 @@ std::string query_service_display_name(const std::string& service_name) {
       auto* cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buf.data());
       if (QueryServiceConfigW(svc, cfg, needed, &needed) &&
           cfg->lpDisplayName != nullptr) {
-        disp = wide_to_utf8_local(cfg->lpDisplayName);
+        disp = host_util::wide_to_utf8_cstr(cfg->lpDisplayName);
       }
     }
     CloseServiceHandle(svc);
@@ -176,7 +163,7 @@ std::string query_process_image_path(DWORD pid) {
   DWORD size = static_cast<DWORD>(std::size(path_buf));
   std::string out;
   if (QueryFullProcessImageNameW(proc, 0, path_buf, &size) && size > 0) {
-    out = wide_to_utf8_local(path_buf);
+    out = host_util::wide_to_utf8_cstr(path_buf);
   }
   CloseHandle(proc);
   return out;
@@ -447,7 +434,7 @@ std::vector<UsbConflictInfo> scan_usb_conflicts() {
     pe.dwSize = sizeof(pe);
     if (Process32FirstW(snap, &pe)) {
       do {
-        const std::string name = wide_to_utf8_local(pe.szExeFile);
+        const std::string name = host_util::wide_to_utf8_cstr(pe.szExeFile);
         auto classified = classify_usb_conflict_process(name);
         if (!classified.has_value()) {
           continue;
@@ -493,9 +480,9 @@ std::vector<UsbConflictInfo> scan_usb_conflicts() {
             reinterpret_cast<const ENUM_SERVICE_STATUS_PROCESSW*>(buf.data());
         for (DWORD i = 0; i < services_returned; ++i) {
           const std::string svc_name =
-              wide_to_utf8_local(entries[i].lpServiceName);
+              host_util::wide_to_utf8_cstr(entries[i].lpServiceName);
           const std::string disp_name =
-              wide_to_utf8_local(entries[i].lpDisplayName);
+              host_util::wide_to_utf8_cstr(entries[i].lpDisplayName);
           auto classified = classify_usb_conflict_service(svc_name, disp_name);
           if (!classified.has_value()) {
             continue;
@@ -710,7 +697,7 @@ std::string find_wdi_bind_helper_path() {
   };
   for (const auto& p : candidates) {
     if (std::filesystem::is_regular_file(p, ec)) {
-      return wide_to_utf8_local(p.wstring().c_str());
+      return host_util::wide_to_utf8_cstr(p.wstring().c_str());
     }
   }
 #endif
@@ -857,7 +844,7 @@ std::string find_bundled_usbdk_installer_path() {
     }
     const auto exact = dir / L"UsbDk_1.0.22_x64.msi";
     if (std::filesystem::is_regular_file(exact, ec)) {
-      return wide_to_utf8_local(exact.wstring().c_str());
+      return host_util::wide_to_utf8_cstr(exact.wstring().c_str());
     }
   }
 #endif
@@ -1311,17 +1298,7 @@ std::string make_aoa_cooldown_key(std::uint16_t vendor_id,
                                   std::string_view serial,
                                   std::string_view port_path,
                                   std::uint8_t bus, std::uint8_t address) {
-  auto trim_view = [](std::string_view sv) {
-    while (!sv.empty() &&
-           std::isspace(static_cast<unsigned char>(sv.front())) != 0) {
-      sv.remove_prefix(1);
-    }
-    while (!sv.empty() &&
-           std::isspace(static_cast<unsigned char>(sv.back())) != 0) {
-      sv.remove_suffix(1);
-    }
-    return sv;
-  };
+  constexpr auto trim_view = host_util::trim_sv;
   char vp[16]{};
   std::snprintf(vp, sizeof(vp), "%04x:%04x", vendor_id, product_id);
   const std::string_view trimmed_serial = trim_view(serial);
@@ -1628,17 +1605,7 @@ void AoaCooldownTracker::clear() {
 
 namespace {
 
-std::string_view trim_sv(std::string_view sv) {
-  while (!sv.empty() &&
-         std::isspace(static_cast<unsigned char>(sv.front())) != 0) {
-    sv.remove_prefix(1);
-  }
-  while (!sv.empty() &&
-         std::isspace(static_cast<unsigned char>(sv.back())) != 0) {
-    sv.remove_suffix(1);
-  }
-  return sv;
-}
+using host_util::trim_sv;
 
 std::string normalize_firewall_path(std::string_view path) {
   path = trim_sv(path);
@@ -1660,7 +1627,7 @@ std::string normalize_firewall_path(std::string_view path) {
         const DWORD written =
             ExpandEnvironmentStringsW(wide.c_str(), buf.data(), needed);
         if (written > 0 && written <= needed) {
-          expanded_utf8 = wide_to_utf8_local(buf.c_str());
+          expanded_utf8 = host_util::wide_to_utf8_cstr(buf.c_str());
           path = expanded_utf8;
         }
       }
@@ -1957,7 +1924,7 @@ LanFirewallPublicCoverage query_public_lan_firewall_coverage(
       nullptr, exe_buf, static_cast<DWORD>(std::size(exe_buf)));
   const std::string current_exe =
       (exe_len > 0 && exe_len < std::size(exe_buf))
-          ? wide_to_utf8_local(exe_buf)
+          ? host_util::wide_to_utf8_cstr(exe_buf)
           : std::string{};
 
   HKEY rules_key = nullptr;
@@ -2003,7 +1970,7 @@ LanFirewallPublicCoverage query_public_lan_firewall_coverage(
         val.pop_back();
       }
       if (!val.empty()) {
-        rules.push_back(wide_to_utf8_local(val.c_str()));
+        rules.push_back(host_util::wide_to_utf8_cstr(val.c_str()));
       }
     }
   }

@@ -338,14 +338,7 @@ export class InputShareConsentController {
     this.lastEventAtMs = nowMs;
 
     if (choice === ConsentChoice.DENY) {
-      this.activeAuthGeneration = 0;
-      this.persistedLongTerm = false;
-      this.lastEffectiveChoice = ConsentChoice.DENY;
-      this.phase = Phase.REVOKED_OR_STOPPED;
-      this.stopReason = StopReason.CONSENT_CANCELLED;
-      this.mustSendStopControl = false;
-      this.explanation = '已拒绝控制请求';
-      return this.phase;
+      return this.rejectPrompt(StopReason.CONSENT_CANCELLED, '已拒绝控制请求');
     }
 
     if (choice === ConsentChoice.ALLOW_ONCE) {
@@ -386,57 +379,50 @@ export class InputShareConsentController {
     return this.phase;
   }
 
+  private rejectPrompt(reason: StopReason, text: string): Phase {
+    this.activeAuthGeneration = 0;
+    this.persistedLongTerm = false;
+    this.lastEffectiveChoice = ConsentChoice.DENY;
+    this.phase = Phase.REVOKED_OR_STOPPED;
+    this.stopReason = reason;
+    this.mustSendStopControl = false;
+    this.explanation = text;
+    return this.phase;
+  }
+
   onPromptTimeout(nowMs: number): Phase {
     if (this.phase !== Phase.PROMPTING_CONSENT) {
       return this.phase;
     }
     this.lastEventAtMs = nowMs;
-    this.activeAuthGeneration = 0;
-    this.persistedLongTerm = false;
-    this.lastEffectiveChoice = ConsentChoice.DENY;
-    this.phase = Phase.REVOKED_OR_STOPPED;
-    this.stopReason = StopReason.CONSENT_TIMED_OUT;
-    this.mustSendStopControl = false;
-    this.explanation = '授权请求已超时，未授予控制权';
-    return this.phase;
+    return this.rejectPrompt(StopReason.CONSENT_TIMED_OUT, '授权请求已超时，未授予控制权');
   }
 
   onPromptDismissed(): Phase {
     if (this.phase !== Phase.PROMPTING_CONSENT) {
       return this.phase;
     }
-    this.activeAuthGeneration = 0;
-    this.persistedLongTerm = false;
-    this.lastEffectiveChoice = ConsentChoice.DENY;
-    this.phase = Phase.REVOKED_OR_STOPPED;
-    this.stopReason = StopReason.CONSENT_CANCELLED;
-    this.mustSendStopControl = false;
-    this.explanation = '已取消授权请求，未授予控制权';
-    return this.phase;
+    return this.rejectPrompt(StopReason.CONSENT_CANCELLED, '已取消授权请求，未授予控制权');
+  }
+
+  private transitionFocus(authGeneration: number, active: boolean): boolean {
+    if (this.phase !== Phase.STANDBY_READY && this.phase !== Phase.ACTIVELY_CONTROLLING) {
+      return false;
+    }
+    if (authGeneration <= 0 || authGeneration !== this.activeAuthGeneration) {
+      return false;
+    }
+    this.phase = active ? Phase.ACTIVELY_CONTROLLING : Phase.STANDBY_READY;
+    this.explanation = active ? STATUS_ACTIVELY_CONTROLLING : STATUS_STANDBY_READY;
+    return true;
   }
 
   onHostFocusEntered(authGeneration: number): boolean {
-    if (this.phase !== Phase.STANDBY_READY && this.phase !== Phase.ACTIVELY_CONTROLLING) {
-      return false;
-    }
-    if (authGeneration <= 0 || authGeneration !== this.activeAuthGeneration) {
-      return false;
-    }
-    this.phase = Phase.ACTIVELY_CONTROLLING;
-    this.explanation = STATUS_ACTIVELY_CONTROLLING;
-    return true;
+    return this.transitionFocus(authGeneration, true);
   }
 
   onHostFocusLeft(authGeneration: number): boolean {
-    if (this.phase !== Phase.STANDBY_READY && this.phase !== Phase.ACTIVELY_CONTROLLING) {
-      return false;
-    }
-    if (authGeneration <= 0 || authGeneration !== this.activeAuthGeneration) {
-      return false;
-    }
-    this.phase = Phase.STANDBY_READY;
-    this.explanation = STATUS_STANDBY_READY;
-    return true;
+    return this.transitionFocus(authGeneration, false);
   }
 
   onUserTapStop(): void {

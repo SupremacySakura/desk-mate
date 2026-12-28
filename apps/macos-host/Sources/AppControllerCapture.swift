@@ -131,15 +131,11 @@ extension AppController {
         if newMode == 2 {
             return
         }
-        channel.captureRecoveryTask?.cancel()
-        channel.captureRecoveryTask = nil
-        channel.destroyDisplayTask?.cancel()
-        channel.destroyDisplayTask = nil
+        channel.cancelCaptureRecoveryTask()
+        channel.cancelDestroyDisplayTask()
         await channel.waitForCaptureStartToFinish()
-        channel.captureRecoveryTask?.cancel()
-        channel.captureRecoveryTask = nil
-        channel.destroyDisplayTask?.cancel()
-        channel.destroyDisplayTask = nil
+        channel.cancelCaptureRecoveryTask()
+        channel.cancelDestroyDisplayTask()
         channel.captureStarting = true
         var needsRestart = false
         defer {
@@ -152,40 +148,18 @@ extension AppController {
             }
         }
         if newMode == 4 {
-            let oldPipeline = channel.capture
-            channel.capture = nil
-            channel.activeCaptureFrameRate = 0
-            if let oldPipeline {
-                await oldPipeline.stop()
-            }
-            if let oldSession = channel.displaySession {
-                if oldSession.info.createdByUs {
-                    await captureWindowSnapbackBeforeDestroy(for: channel, session: oldSession, wasExtended: previousMode == 1)
-                }
-                channel.displaySession = nil
-                if oldSession.info.createdByUs {
-                    await DisplayConfigCoordinator.shared.run { oldSession.destroy() }
-                    await rearrangeAllVirtualDisplays()
-                }
-            }
+            await stopAndClearCapturePipeline(for: channel)
+            await destroyAutoVirtualDisplayIfOwned(
+                for: channel,
+                previousMode: previousMode
+            )
             sendTabletTargetInfo(for: channel)
         } else if newMode == 3 {
-            let oldPipeline = channel.capture
-            channel.capture = nil
-            channel.activeCaptureFrameRate = 0
-            if let oldPipeline {
-                await oldPipeline.stop()
-            }
-            if let oldSession = channel.displaySession {
-                if oldSession.info.createdByUs {
-                    await captureWindowSnapbackBeforeDestroy(for: channel, session: oldSession, wasExtended: previousMode == 1)
-                }
-                channel.displaySession = nil
-                if oldSession.info.createdByUs {
-                    await DisplayConfigCoordinator.shared.run { oldSession.destroy() }
-                    await rearrangeAllVirtualDisplays()
-                }
-            }
+            await stopAndClearCapturePipeline(for: channel)
+            await destroyAutoVirtualDisplayIfOwned(
+                for: channel,
+                previousMode: previousMode
+            )
             if let mirrorTarget = resolveMirrorPhysicalDisplay(for: channel),
                let handle = bridgeHandle, channel.linkID > 0 {
                 let dims = handle.withBridge { ptr -> (Int, Int) in
@@ -213,12 +187,7 @@ extension AppController {
             }
             needsRestart = true
         } else if newMode == 1 && (previousMode == 3 || previousMode == 4 || (autoVirtualDisplay && channel.displaySession?.info.createdByUs == false)) {
-            let oldPipeline = channel.capture
-            channel.capture = nil
-            channel.activeCaptureFrameRate = 0
-            if let oldPipeline {
-                await oldPipeline.stop()
-            }
+            await stopAndClearCapturePipeline(for: channel)
             channel.displaySession = nil
             if let handle = bridgeHandle, channel.linkID > 0,
                channel.extendedNativeWidth > 0 && channel.extendedNativeHeight > 0 {
@@ -305,12 +274,7 @@ extension AppController {
     func restartCapture(for channel: DeviceChannel) async {
         guard !channel.captureStarting else { return }
         channel.captureStarting = true
-        let oldPipeline = channel.capture
-        channel.capture = nil
-        channel.activeCaptureFrameRate = 0
-        if let oldPipeline {
-            await oldPipeline.stop()
-        }
+        await stopAndClearCapturePipeline(for: channel)
         channel.captureStarting = false
         await startCaptureIfNeeded(for: channel)
     }
@@ -453,14 +417,32 @@ extension AppController {
     }
 
     @MainActor
+    private func markCapturePausedIfSuspended(_ channel: DeviceChannel) -> Bool {
+        guard powerPolicy.isCaptureSuspended else { return false }
+        if channel.captureWanted && videoEnabled && !channel.removedFromBridge {
+            channel.capturePausedForSystemState = true
+        }
+        return true
+    }
+
+    private func latchMain10FallbackIfNeeded(
+        channel: DeviceChannel,
+        pixelFormat: StreamPixelFormat,
+        triggered: Bool,
+        startDynamicRange: DynamicRangeMode
+    ) {
+        if triggered && pixelFormat == .nv12 &&
+            (channel.requestedDynamicRangeMode != .sdr8Bit || startDynamicRange != .sdr8Bit) &&
+            !channel.unknownDynamicRangeFallback {
+            channel.runtimeMain10FallbackLatched = true
+        }
+    }
+
+    @MainActor
     func startCaptureIfNeeded(for channel: DeviceChannel) async {
-        channel.destroyDisplayTask?.cancel()
-        channel.destroyDisplayTask = nil
+        channel.cancelDestroyDisplayTask()
         refreshPermissions()
-        if powerPolicy.isCaptureSuspended {
-            if channel.captureWanted && videoEnabled && !channel.removedFromBridge {
-                channel.capturePausedForSystemState = true
-            }
+        if markCapturePausedIfSuspended(channel) {
             return
         }
         guard channel.captureWanted, videoEnabled, channel.videoEnabled, channel.capture == nil,
@@ -485,10 +467,7 @@ extension AppController {
                 channel.captureStopTask = nil
             }
         }
-        if powerPolicy.isCaptureSuspended {
-            if channel.captureWanted && videoEnabled && !channel.removedFromBridge {
-                channel.capturePausedForSystemState = true
-            }
+        if markCapturePausedIfSuspended(channel) {
             return
         }
         guard channel.captureWanted, videoEnabled, channel.videoEnabled, channel.capture == nil,
@@ -730,27 +709,17 @@ extension AppController {
                     channel.resolvedColorConfig = appliedConfig
                     channel.effectiveColorSpace = appliedConfig.effectiveColorSpace
                     channel.activeCapturePixelFormat = appliedConfig.pixelFormat
-                    if runtimeMain10Fallback && appliedConfig.pixelFormat == .nv12 &&
-                       (channel.requestedDynamicRangeMode != .sdr8Bit || initialCaptureDynamicRangeMode != .sdr8Bit) &&
-                       !channel.unknownDynamicRangeFallback {
-                        channel.runtimeMain10FallbackLatched = true
-                    }
+                    latchMain10FallbackIfNeeded(
+                        channel: channel,
+                        pixelFormat: appliedConfig.pixelFormat,
+                        triggered: runtimeMain10Fallback,
+                        startDynamicRange: initialCaptureDynamicRangeMode
+                    )
                     if channel.linkID > 0 {
                         _ = self.withBridge { bridge in
                             let ackRevision = appliedRevision > 0 ? appliedRevision : channel.lastColorProfileRevision
                             self.sendColorProfileAck(appliedConfig, revision: ackRevision, for: channel, bridge: bridge)
-                            let canDowngradeToNv12 =
-                                channel.lastColorProfileRevision > 0 || channel.runtimeMain10FallbackLatched
-                            if appliedConfig.pixelFormat == .nv12 &&
-                               canDowngradeToNv12 &&
-                               dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue &&
-                               dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {
-                                _ = dm_bridge_request_pixel_format_for_link(
-                                    bridge,
-                                    channel.linkID,
-                                    StreamPixelFormat.nv12.rawValue
-                                )
-                            }
+                            self.requestNv12DowngradeIfNeeded(for: channel, bridge: bridge, appliedConfig: appliedConfig)
                         }
                     }
                     self.syncWindow()
@@ -778,10 +747,7 @@ extension AppController {
                         NSLog("DeskMate: [link %llu] suppressing capture failure while system capture is suspended: %@",
                               channel.linkID, message)
                         channel.capturePausedForSystemState = true
-                        channel.captureRecoveryTask?.cancel()
-                        channel.captureRecoveryTask = nil
-                        channel.captureRetryCount = 0
-                        channel.captureError = nil
+                        channel.cancelCaptureRecoveryTask(resetRetry: true)
                         self.stopCapture(for: channel, destroyAutoDisplay: false)
                         return
                     }
@@ -802,10 +768,7 @@ extension AppController {
                 if channel.captureWanted && videoEnabled && channel.videoEnabled && !channel.removedFromBridge {
                     channel.capturePausedForSystemState = true
                 }
-                channel.captureRecoveryTask?.cancel()
-                channel.captureRecoveryTask = nil
-                channel.captureRetryCount = 0
-                channel.captureError = nil
+                channel.cancelCaptureRecoveryTask(resetRetry: true)
                 return
             }
             guard channel.captureWanted, videoEnabled, channel.videoEnabled, !channel.removedFromBridge else {
@@ -827,8 +790,7 @@ extension AppController {
                 return
             }
             let appliedConfig = pipeline.activeColorConfig
-            channel.captureRecoveryTask?.cancel()
-            channel.captureRecoveryTask = nil
+            channel.cancelCaptureRecoveryTask()
             channel.captureRetryCount = 0
             channel.capturePausedForSystemState = false
             channel.capture = pipeline
@@ -837,11 +799,12 @@ extension AppController {
             channel.activeCaptureFrameRate = captureFrameRate
             channel.activeCapturePixelFormat = appliedConfig.pixelFormat
             channel.captureError = nil
-            if pipeline.didTriggerRuntimeMain10Fallback() && appliedConfig.pixelFormat == .nv12 &&
-               (channel.requestedDynamicRangeMode != .sdr8Bit || initialCaptureDynamicRangeMode != .sdr8Bit) &&
-               !channel.unknownDynamicRangeFallback {
-                channel.runtimeMain10FallbackLatched = true
-            }
+            latchMain10FallbackIfNeeded(
+                channel: channel,
+                pixelFormat: appliedConfig.pixelFormat,
+                triggered: pipeline.didTriggerRuntimeMain10Fallback(),
+                startDynamicRange: initialCaptureDynamicRangeMode
+            )
             if channel.linkID > 0 {
                 _ = withBridge { bridge in
                     var livePresetRaw: Int32 = 0
@@ -894,18 +857,7 @@ extension AppController {
                     if syncPlan.shouldSendInitialAck {
                         sendColorProfileAck(appliedConfig, revision: channel.lastColorProfileRevision, for: channel, bridge: bridge)
                     }
-                    let canDowngradeToNv12 =
-                        channel.lastColorProfileRevision > 0 || channel.runtimeMain10FallbackLatched
-                    if appliedConfig.pixelFormat == .nv12 &&
-                       canDowngradeToNv12 &&
-                       dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue &&
-                       dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {
-                        _ = dm_bridge_request_pixel_format_for_link(
-                            bridge,
-                            channel.linkID,
-                            StreamPixelFormat.nv12.rawValue
-                        )
-                    }
+                    requestNv12DowngradeIfNeeded(for: channel, bridge: bridge, appliedConfig: appliedConfig)
                 }
             }
             if syncPlan.qualityChanged {
@@ -945,10 +897,7 @@ extension AppController {
         } catch {
             if powerPolicy.isCaptureSuspended {
                 channel.capturePausedForSystemState = true
-                channel.captureRecoveryTask?.cancel()
-                channel.captureRecoveryTask = nil
-                channel.captureRetryCount = 0
-                channel.captureError = nil
+                channel.cancelCaptureRecoveryTask(resetRetry: true)
                 return
             }
             let reason = "capture start failed: \(error)"
@@ -1085,10 +1034,8 @@ extension AppController {
         channel.capture = nil
         channel.activeCaptureFrameRate = 0
         channel.liveFps = 0
-        channel.destroyDisplayTask?.cancel()
-        channel.destroyDisplayTask = nil
-        channel.captureRecoveryTask?.cancel()
-        channel.captureRecoveryTask = nil
+        channel.cancelDestroyDisplayTask()
+        channel.cancelCaptureRecoveryTask()
         channel.captureRetryCount = 0
         let destroyNow = destroyAutoDisplay && immediate
         let previousStopTask = channel.captureStopTask
@@ -1155,5 +1102,49 @@ extension AppController {
         if submitRc == -2, !frame.keyframe {
             sourcePipeline.requestKeyframeForBacklog(expectedEncoderToken: expectedEncoderToken)
         }
+    }
+
+    private func stopAndClearCapturePipeline(for channel: DeviceChannel) async {
+        let oldPipeline = channel.capture
+        channel.capture = nil
+        channel.activeCaptureFrameRate = 0
+        if let oldPipeline {
+            await oldPipeline.stop()
+        }
+    }
+
+    private func destroyAutoVirtualDisplayIfOwned(
+        for channel: DeviceChannel,
+        previousMode: Int32
+    ) async {
+        guard let oldSession = channel.displaySession else { return }
+        if oldSession.info.createdByUs {
+            await captureWindowSnapbackBeforeDestroy(
+                for: channel,
+                session: oldSession,
+                wasExtended: previousMode == 1
+            )
+        }
+        channel.displaySession = nil
+        if oldSession.info.createdByUs {
+            await DisplayConfigCoordinator.shared.run { oldSession.destroy() }
+            await rearrangeAllVirtualDisplays()
+        }
+    }
+
+    private func requestNv12DowngradeIfNeeded(
+        for channel: DeviceChannel,
+        bridge: OpaquePointer,
+        appliedConfig: ResolvedStreamColorConfig
+    ) {
+        guard appliedConfig.pixelFormat == .nv12,
+              channel.lastColorProfileRevision > 0 || channel.runtimeMain10FallbackLatched,
+              dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue,
+              dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 else { return }
+        _ = dm_bridge_request_pixel_format_for_link(
+            bridge,
+            channel.linkID,
+            StreamPixelFormat.nv12.rawValue
+        )
     }
 }

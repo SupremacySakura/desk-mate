@@ -114,17 +114,21 @@ export interface ClientFaultAttribution {
   detail: string;
 }
 
+function makeFault(
+  kind: ClientFaultKind,
+  isWarning: boolean,
+  badgeText: string,
+  title: string,
+  detail: string
+): ClientFaultAttribution {
+  return { kind, isWarning, badgeText, title, detail };
+}
+
 export function classifyClientConnectionFault(
   signals: ClientDiagnosticSignals
 ): ClientFaultAttribution {
   if (signals.frameReady || signals.sessionStage === 'streaming') {
-    return {
-      kind: 'none',
-      isWarning: false,
-      badgeText: '',
-      title: '',
-      detail: ''
-    };
+    return makeFault('none', false, '', '', '');
   }
 
   const msgLower: string = signals.linkMessage.toLowerCase();
@@ -137,124 +141,46 @@ export function classifyClientConnectionFault(
       msgLower.includes('system_sleep') ||
       errLower.includes('system_sleep'))
   ) {
-    return {
-      kind: 'host_sleep_recovery',
-      isWarning: false,
-      badgeText: '主机休眠',
-      title: '电脑已进入休眠或锁屏',
-      detail: '电脑唤醒后将自动重连并恢复画面，无需拔插 USB 数据线。'
-    };
+    return makeFault('host_sleep_recovery', false, '主机休眠', '电脑已进入休眠或锁屏', '电脑唤醒后将自动重连并恢复画面，无需拔插 USB 数据线。');
   }
 
   if (signals.linkState === 'error') {
     if (msgLower.includes('permission') || msgLower.includes('授权')) {
-      return {
-        kind: 'device_auth_pending',
-        isWarning: true,
-        badgeText: '待授权',
-        title: '需要 USB 配件授权',
-        detail: '请点按「重试连接」，并在系统提示弹窗中勾选允许访问 USB 配件。'
-      };
+      return makeFault('device_auth_pending', true, '待授权', '需要 USB 配件授权', '请点按「重试连接」，并在系统提示弹窗中勾选允许访问 USB 配件。');
     }
     if (msgLower.includes('busy') || msgLower.includes('claim') || msgLower.includes('occupied')) {
-      return {
-        kind: 'port_occupied_or_busy',
-        isWarning: true,
-        badgeText: '端口占用',
-        title: 'USB 配件接口暂时被占用',
-        detail:
-          '请检查电脑端是否有 hdc、adb 或手机助手占用 USB 通道，关闭冲突进程后重试；Windows 端请确认已绑定 WinUSB。'
-      };
+      return makeFault('port_occupied_or_busy', true, '端口占用', 'USB 配件接口暂时被占用', '请检查电脑端是否有 hdc、adb 或手机助手占用 USB 通道，关闭冲突进程后重试；Windows 端请确认已绑定 WinUSB。');
     }
-    return {
-      kind: 'cable_or_host_unready',
-      isWarning: true,
-      badgeText: '连接异常',
-      title: '暂未建立 USB 扩展连接',
-      detail:
-        '请确认电脑端已启动「桌伴副屏」（Windows 若提示缺驱动请一键绑定 WinUSB），并使用支持数据传输的 USB 数据线重试。'
-    };
+    return makeFault('cable_or_host_unready', true, '连接异常', '暂未建立 USB 扩展连接', '请确认电脑端已启动「桌伴副屏」（Windows 若提示缺驱动请一键绑定 WinUSB），并使用支持数据传输的 USB 数据线重试。');
   }
 
   if (signals.linkState === 'authorizing') {
     if (signals.authorizingElapsedMs >= 8000) {
       const sec: number = Math.floor(signals.authorizingElapsedMs / 1000);
-      return {
-        kind: 'device_auth_pending',
-        isWarning: true,
-        badgeText: '待授权',
-        title: '请在系统弹窗中点击「允许访问」',
-        detail:
-          `已等待 USB 配件权限确认 ${sec} 秒；请确认解锁设备并在系统授权框中点击「允许」。`
-      };
+      return makeFault('device_auth_pending', true, '待授权', '请在系统弹窗中点击「允许访问」', `已等待 USB 配件权限确认 ${sec} 秒；请确认解锁设备并在系统授权框中点击「允许」。`);
     }
-    return {
-      kind: 'device_auth_pending',
-      isWarning: false,
-      badgeText: '待授权',
-      title: '正在等待 USB 配件授权',
-      detail: '请在系统提示弹窗中点击允许，建立高速 USB 配件通信通道。'
-    };
+    return makeFault('device_auth_pending', false, '待授权', '正在等待 USB 配件授权', '请在系统提示弹窗中点击允许，建立高速 USB 配件通信通道。');
   }
 
   if (signals.disconnected) {
     if (signals.userDisconnected) {
-      return {
-        kind: 'none',
-        isWarning: false,
-        badgeText: '已断开',
-        title: '连接已断开',
-        detail: '已手动断开 USB 会话。无需拔插数据线，点击「重新连接」即可恢复。'
-      };
+      return makeFault('none', false, '已断开', '连接已断开', '已手动断开 USB 会话。无需拔插数据线，点击「重新连接」即可恢复。');
     }
     if (signals.peerDisconnected) {
-      return {
-        kind: 'none',
-        isWarning: false,
-        badgeText: '已断开',
-        title: '连接已断开',
-        detail: '电脑端已主动断开连接。无需拔插数据线，点击「重新连接」即可直接恢复。'
-      };
+      return makeFault('none', false, '已断开', '连接已断开', '电脑端已主动断开连接。无需拔插数据线，点击「重新连接」即可直接恢复。');
     }
     if (failLower === 'hello_timeout' || errLower.includes('hello')) {
-      return {
-        kind: 'device_auth_pending',
-        isWarning: true,
-        badgeText: '握手超时',
-        title: '桌面端握手响应超时',
-        detail:
-          'USB 配件已连接但尚未收到电脑端响应。请确认电脑端「桌伴副屏」处于监听状态；Windows 若持续卡住，请排查 adb/hdc 占用或绑定 WinUSB。'
-      };
+      return makeFault('device_auth_pending', true, '握手超时', '桌面端握手响应超时', 'USB 配件已连接但尚未收到电脑端响应。请确认电脑端「桌伴副屏」处于监听状态；Windows 若持续卡住，请排查 adb/hdc 占用或绑定 WinUSB。');
     }
-    return {
-      kind: 'cable_or_host_unready',
-      isWarning: true,
-      badgeText: '连接中断',
-      title: '有线投屏会话已中断',
-      detail:
-        '与电脑端的 USB 会话意外中断（如电脑休眠、拔线或进程占用）。请检查线缆或点击「重新连接」恢复。'
-    };
+    return makeFault('cable_or_host_unready', true, '连接中断', '有线投屏会话已中断', '与电脑端的 USB 会话意外中断（如电脑休眠、拔线或进程占用）。请检查线缆或点击「重新连接」恢复。');
   }
 
   if (signals.linkState === 'searching' && signals.searchingElapsedMs >= 6000) {
     const sec: number = Math.floor(signals.searchingElapsedMs / 1000);
-    return {
-      kind: 'cable_or_host_unready',
-      isWarning: false,
-      badgeText: '待就绪',
-      title: '暂未检测到电脑端数据通道',
-      detail:
-        `已等待 ${sec} 秒仍未收到桌面端握手。请确认：① 电脑端「桌伴副屏」已启动；② 使用非仅充电的 USB 数据线；③ 未被 hdc / adb / 手机助手独占接口（Windows 需绑定 WinUSB）。`
-    };
+    return makeFault('cable_or_host_unready', false, '待就绪', '暂未检测到电脑端数据通道', `已等待 ${sec} 秒仍未收到桌面端握手。请确认：① 电脑端「桌伴副屏」已启动；② 使用非仅充电的 USB 数据线；③ 未被 hdc / adb / 手机助手独占接口（Windows 需绑定 WinUSB）。`);
   }
 
-  return {
-    kind: 'none',
-    isWarning: false,
-    badgeText: '',
-    title: '',
-    detail: ''
-  };
+  return makeFault('none', false, '', '', '');
 }
 
 function formatMetricNumber(value: number | undefined, digits: number): string {

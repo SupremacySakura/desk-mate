@@ -32,7 +32,6 @@ import {
   SafeAreaInsets
 } from '../deskmate/DeviceLayout';
 import {
-  APP_DISPLAY_NAME,
   FALLBACK_BUNDLE_NAME,
   FALLBACK_VERSION_CODE,
   FALLBACK_VERSION_NAME
@@ -158,7 +157,6 @@ import {
 } from '../deskmate/PressureCurve';
 import { PressureCurveModal } from '../components/PressureCurveModal';
 import { SettingsView } from '../components/SettingsView';
-import { StudioGlyph } from '../components/StudioGlyph';
 import {
   HID_FLAG_RELEASE_ALL,
   KEY_KIND,
@@ -949,29 +947,6 @@ struct Index {
     }
     const parsed: EngineSnapshot | undefined = this.parseEngine();
     return parsed !== undefined && parsed.failure === 'peer_disconnected';
-  }
-
-  private isCalmDisconnect(): boolean {
-    return this.isPeerDisconnected() || this.isUserDisconnected();
-  }
-
-  private shortStatusLabel(): string {
-    if (this.frameReady) {
-      return '推流中';
-    }
-    if (this.isDisconnected()) {
-      return this.isCalmDisconnect() ? '已断开' : '连接中断';
-    }
-    if (this.link.state === 'connected') {
-      return '协商中';
-    }
-    if (this.link.state === 'authorizing') {
-      return '待授权';
-    }
-    if (this.link.state === 'error') {
-      return '异常';
-    }
-    return '待机';
   }
 
   private hasPendingReconnectChange(): boolean {
@@ -3187,10 +3162,6 @@ struct Index {
     this.showToast('已断开 USB 会话，点击重新连接即可恢复');
   }
 
-  private handleSelectRecentHost(host: HostDeviceItem): void {
-    this.showToast(`${host.name} 当前离线，请使用 USB-C 数据线连接电脑`);
-  }
-
   private handleRemoveRecentHost(host: HostDeviceItem): void {
     try {
       this.getUIContext().getPromptAction().showDialog({
@@ -4152,80 +4123,6 @@ struct Index {
     return '连接数据线即可扩展';
   }
 
-  private statusDetail(): string {
-    const fault: ClientFaultAttribution = this.currentFaultAttribution();
-    if (fault.detail.length > 0) {
-      return fault.detail;
-    }
-    if (this.link.state === 'connected') {
-      if (this.frameReady) {
-        return '已建立低延迟有线扩展桌面，可随时进入全屏画面与反向触控。';
-      }
-      return 'USB 已连接，正在协商编码格式与虚拟显示器首帧画面。';
-    }
-    if (this.isPhone) {
-      return '连接电脑后将自动匹配手机比例创建虚拟扩展屏，出画后自动切换横屏，支持低延迟画面与反向触控。';
-    }
-    return '连接电脑后将自动匹配平板比例创建虚拟扩展屏，支持低延迟画面与反向触控。';
-  }
-
-  private badgeFgColor(): Resource {
-    if (this.frameReady) {
-      return $r('app.color.dm_accent');
-    }
-    if (this.isDisconnected()) {
-      return this.isCalmDisconnect() ? $r('app.color.dm_ink_secondary') : $r('app.color.dm_warning');
-    }
-    if (this.link.state === 'connected') {
-      return $r('app.color.dm_positive');
-    }
-    if (this.link.state === 'authorizing') {
-      return $r('app.color.dm_warning');
-    }
-    if (this.link.state === 'error') {
-      return $r('app.color.dm_danger');
-    }
-    return $r('app.color.dm_ink_secondary');
-  }
-
-  private badgeBgColor(): Resource {
-    if (this.frameReady) {
-      return $r('app.color.dm_accent_soft');
-    }
-    if (this.isDisconnected()) {
-      return this.isCalmDisconnect() ? $r('app.color.dm_subtle') : $r('app.color.dm_warning_soft');
-    }
-    if (this.link.state === 'connected') {
-      return $r('app.color.dm_positive_soft');
-    }
-    if (this.link.state === 'authorizing') {
-      return $r('app.color.dm_warning_soft');
-    }
-    if (this.link.state === 'error') {
-      return $r('app.color.dm_danger_soft');
-    }
-    return $r('app.color.dm_subtle');
-  }
-
-  private statusDotColor(): Resource {
-    if (this.frameReady) {
-      return $r('app.color.dm_accent');
-    }
-    if (this.isDisconnected()) {
-      return this.isCalmDisconnect() ? $r('app.color.dm_ink_muted') : $r('app.color.dm_warning');
-    }
-    if (this.link.state === 'connected') {
-      return $r('app.color.dm_positive');
-    }
-    if (this.link.state === 'authorizing') {
-      return $r('app.color.dm_warning');
-    }
-    if (this.link.state === 'error') {
-      return $r('app.color.dm_danger');
-    }
-    return $r('app.color.dm_ink_muted');
-  }
-
   private diagnosticRows(): Array<DiagnosticRow> {
     const parsed: EngineSnapshot | undefined = this.parseEngine();
     const resTargetLabel: string =
@@ -4405,47 +4302,6 @@ struct Index {
       { label: '性能计数', value: countersText },
       { label: '恢复与重连', value: recoveryText }
     );
-  }
-
-  private subpageTitle(): string {
-    if (this.page === 'settings') {
-      return '系统设置';
-    }
-    if (this.page === 'diagnostics') {
-      return '连接诊断';
-    }
-    if (this.page === 'about') {
-      return '关于与隐私';
-    }
-    return APP_DISPLAY_NAME;
-  }
-
-  @Builder
-  private topActionIconButton(
-    glyphName: string,
-    active: boolean,
-    accessibilityLabel: string,
-    onTap: () => void
-  ) {
-    Button({ type: ButtonType.Normal }) {
-      StudioGlyph({
-        name: glyphName,
-        glyphSize: 17,
-        color: active ? $r('app.color.dm_accent') : $r('app.color.dm_ink_secondary')
-      })
-    }
-    .width(34)
-    .height(34)
-    .backgroundColor(active ? $r('app.color.dm_accent_soft') : $r('app.color.dm_surface'))
-    .border({
-      width: 0.8,
-      color: active ? $r('app.color.dm_accent_border') : $r('app.color.dm_hairline')
-    })
-    .borderRadius(10)
-    .flexShrink(0)
-    .accessibilityText(accessibilityLabel)
-    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-    .onClick(onTap)
   }
 
   @Builder
