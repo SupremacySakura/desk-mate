@@ -1,17 +1,17 @@
 {
 	"schema": 1,
 	"source": "fallback",
-	"version": "2.4.0",
-	"tag": "v2.4.0",
-	"publishedAt": "2026-12-26T15:00:00Z",
-	"releaseUrl": "https://github.com/SupremacySakura/desk-mate/releases/tag/v2.4.0",
-	"downloadBase": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.4.0",
-	"notes": "DeskMate v2.4.0 将 macOS 与 Windows 桌面工作台统一迁至 Rust + GPUI，新增四端 Vibe Coding 无线语音对讲与 AI 控制台模式，升级 5 ms 低延迟音频与局域网独立 UDP 音频通道，并完成桌面端定时自动更新与双链路仲裁优化。",
+	"version": "2.5.0",
+	"tag": "v2.5.0",
+	"publishedAt": "2026-12-28T01:45:00Z",
+	"releaseUrl": "https://github.com/SupremacySakura/desk-mate/releases/tag/v2.5.0",
+	"downloadBase": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.0",
+	"notes": "DeskMate v2.5.0 将四端共享核心与移动运行时统一迁至纯 Rust 单栈，重构四端六组设置与单项搜索、单设备偏好与脱敏诊断报告，升级 5 档性能偏好与 7 类分阶段性能归因，并为 Vibe Coding 新增嵌入式触控板及全端三指/四指手势统一。",
 	"highlights": [
-		"macOS 与 Windows 双桌面端正式工作台统一迁至 Rust + GPUI，引入零依赖 Rust 共享核心 desktop-core 与 UsbNetHelper-rs",
-		"四端新增 Vibe Coding 模式（按住说话无线麦克风 + 3 套可编辑 8 槽位 AI 控制台，支持双桌面端自动切换/还原默认麦克风）",
-		"四端低延迟音频链路升级（5 ms 采集切片、局域网独立 'DA' 加密 UDP 前向冗余通道与自适应抖动缓冲）",
-		"桌面端升级定时自动更新触达策略，优化 USB/LAN 双链路握手身份核对与仲裁稳定性"
+		"四端核心协议、LAN UDP/FEC 与移动会话运行时全面迁至纯 Rust 单栈，移除旧 C++ 共享层",
+		"四端升级六组设置与搜索直达、全局/单设备偏好分离与白名单本地脱敏诊断报告（预览即导出）",
+		"双桌面端新增 5 档性能偏好、智能空闲阶梯补帧与 7 类分阶段性能归因监测",
+		"Vibe Coding 新增嵌入式触控板与实体左右键，统一全端三指/四指手势与三指轻点中键，优化移动端 USB/LAN 双通道共存切换"
 	],
 	"mirrors": [
 		{
@@ -36,8 +36,8 @@
 			"os": "macOS 15.0+ · arm64",
 			"available": true,
 			"primary": {
-				"file": "DeskMate-v2.4.0-macos-arm64.dmg",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.4.0/DeskMate-v2.4.0-macos-arm64.dmg",
+				"file": "DeskMate-v2.5.0-macos-arm64.dmg",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.0/DeskMate-v2.5.0-macos-arm64.dmg",
 				"size": 0,
 				"sha256": null,
 				"format": "DMG",
@@ -45,8 +45,8 @@
 			},
 			"extras": [
 				{
-					"file": "DeskMate-v2.4.0-macos-arm64.zip",
-					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.4.0/DeskMate-v2.4.0-macos-arm64.zip",
+					"file": "DeskMate-v2.5.0-macos-arm64.zip",
+					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.0/DeskMate-v2.5.0-macos-arm64.zip",
 					"size": 0,
 					"sha256": null,
 					"format": "ZIP（应用内自动更新包）",
@@ -69,8 +69,8 @@
 			"os": "Windows 10 / 11 · x64",
 			"available": true,
 			"primary": {
-				"file": "DeskMate-v2.4.0-windows-x64-setup.exe",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.4.0/DeskMate-v2.4.0-windows-x64-setup.exe",
+				"file": "DeskMate-v2.5.0-windows-x64-setup.exe",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.0/DeskMate-v2.5.0-windows-x64-setup.exe",
 				"size": 0,
 				"sha256": null,
 				"format": "EXE",
@@ -79,8 +79,8 @@
 			},
 			"extras": [
 				{
-					"file": "DeskMate-v2.4.0-windows-x64.zip",
-					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.4.0/DeskMate-v2.4.0-windows-x64.zip",
+					"file": "DeskMate-v2.5.0-windows-x64.zip",
+					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.0/DeskMate-v2.5.0-windows-x64.zip",
 					"size": 0,
 					"sha256": null,
 					"format": "ZIP",
@@ -95,8 +95,8 @@
 			"os": "Android 8.0+（minSdk 26）",
 			"available": true,
 			"primary": {
-				"file": "DeskMate-v2.4.0-android.apk",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.4.0/DeskMate-v2.4.0-android.apk",
+				"file": "DeskMate-v2.5.0-android.apk",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.0/DeskMate-v2.5.0-android.apk",
 				"size": 0,
 				"sha256": null,
 				"format": "APK",
@@ -110,8 +110,8 @@
 			"os": "HarmonyOS NEXT（compatibleSdkVersion 6.1.1(24)）",
 			"available": true,
 			"primary": {
-				"file": "DeskMate-v2.4.0-harmonyos-unsigned.hap",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.4.0/DeskMate-v2.4.0-harmonyos-unsigned.hap",
+				"file": "DeskMate-v2.5.0-harmonyos-unsigned.hap",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.0/DeskMate-v2.5.0-harmonyos-unsigned.hap",
 				"size": 0,
 				"sha256": null,
 				"format": "HAP（未签名）",

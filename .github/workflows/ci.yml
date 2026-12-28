@@ -227,7 +227,7 @@ jobs:
           set -euo pipefail
           SDK_ROOT="${ANDROID_SDK_ROOT}"
           BUILD_TOOLS="$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -1)"
-          APK="dist/android/DeskMate-v2.4.0-android-debug.apk"
+          APK="dist/android/DeskMate-v2.5.0-android-debug.apk"
           test -f "$APK"
           echo "==> zipalign -c -P 16"
           "$BUILD_TOOLS/zipalign" -c -P 16 4 "$APK"
@@ -240,7 +240,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: deskmate-android-apk
-          path: dist/android/DeskMate-v2.4.0-android-debug.apk
+          path: dist/android/DeskMate-v2.5.0-android-debug.apk
           retention-days: 7
 
   windows-host:
