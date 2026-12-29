@@ -639,6 +639,82 @@ function makeHealth(overrides) {
   check(!dt.isVisible(), "workmode_rejected", "clears on rejection");
 }
 
+// 5A. B5-02: Cumulative OHOS counters vs resetting decoder counters on reopen
+{
+  // (a) Mode switch with cumulative OHOS counters: stays masked when decoderOpens increments
+  // while keyframesRendered remains equal to baseline; clears once keyframesRendered advances.
+  const dtCum = new DisplayTransitionState();
+  dtCum.onSessionSample(true, true, 'streaming', 1, 5, 1, 2, 900, makeHealth({ workMode: 1, framesRendered: 20 }));
+  dtCum.beginModeSwitch(DisplayTransitionState.WORK_MODE_MIRROR, 5, 1, 2, 1000);
+  check(dtCum.isVisible(), "b5_02_cum_mode", "visible after beginModeSwitch");
+  dtCum.onSessionSample(true, true, 'streaming', 3, 5, 2, 3, 1100, makeHealth({ workMode: 3, framesRendered: 20 }));
+  check(dtCum.isVisible(), "b5_02_cum_mode", "must stay masked when reopened decoder has not rendered a new keyframe (5 == 5)");
+  dtCum.onSessionSample(true, true, 'streaming', 3, 6, 2, 3, 1200, makeHealth({ workMode: 3, framesRendered: 21 }));
+  check(!dtCum.isVisible(), "b5_02_cum_mode", "clears once cumulative keyframe counter advances (6 > 5)");
+
+  // (b) Orientation switch with cumulative counters
+  dtCum.beginOrientationSwitch(true, 6, 2, 2000);
+  dtCum.onSessionSample(true, true, 'streaming', 3, 6, 3, 3, 2100, makeHealth({ workMode: 3, framesRendered: 21 }));
+  check(dtCum.isVisible(), "b5_02_cum_orient", "must stay masked until new keyframe after reopen");
+  dtCum.onSessionSample(true, true, 'streaming', 3, 7, 3, 3, 2200, makeHealth({ workMode: 3, framesRendered: 22 }));
+  check(!dtCum.isVisible(), "b5_02_cum_orient", "clears once cumulative keyframe counter advances (7 > 6)");
+
+  // (c) Reconfigure & stall recovery with cumulative counters
+  const dtRec = new DisplayTransitionState();
+  dtRec.onSessionSample(true, true, 'streaming', 1, 5, 1, 1, 1000, makeHealth({ framesRendered: 50 }));
+  dtRec.onSessionSample(true, true, 'reconfiguring', 1, 5, 1, 1, 1050, makeHealth({ framesRendered: 50 }));
+  check(dtRec.isVisible(), "b5_02_cum_reconf", "visible during reconfiguring");
+  dtRec.onSessionSample(true, true, 'streaming', 1, 5, 2, 1, 1100, makeHealth({ framesRendered: 50 }));
+  check(dtRec.isVisible(), "b5_02_cum_reconf", "must stay masked when decoder reopened but cumulative counters unchanged");
+  dtRec.onSessionSample(true, true, 'streaming', 1, 6, 2, 1, 1200, makeHealth({ framesRendered: 51 }));
+  check(!dtRec.isVisible(), "b5_02_cum_reconf", "clears once cumulative counters advance");
+
+  const dtStall = new DisplayTransitionState();
+  dtStall.onSessionSample(true, true, 'streaming', 1, 5, 1, 1, 1000, makeHealth({ framesReceived: 50, framesRendered: 50 }));
+  dtStall.onSessionSample(true, true, 'streaming', 1, 5, 1, 1, 2500, makeHealth({
+    framesReceived: 55, framesRendered: 50, waitingForKeyframe: true
+  }));
+  check(dtStall.isVisible() && dtStall.getReason() === 'stall_recovery', "b5_02_cum_stall", "stall overlay visible");
+  dtStall.onSessionSample(true, true, 'streaming', 1, 5, 2, 1, 2600, makeHealth({
+    framesReceived: 55, framesRendered: 50, waitingForKeyframe: false
+  }));
+  check(dtStall.isVisible(), "b5_02_cum_stall", "must stay masked when reopened decoder still reports cumulative framesRendered=50");
+  dtStall.onSessionSample(true, true, 'streaming', 1, 6, 2, 1, 2700, makeHealth({
+    framesReceived: 56, framesRendered: 51, waitingForKeyframe: false
+  }));
+  check(!dtStall.isVisible(), "b5_02_cum_stall", "clears once framesRendered advances past baseline");
+
+  // (d) Surface generation change with cumulative counters (hidden & visible paths)
+  const dtSurf = new DisplayTransitionState();
+  dtSurf.onSurfaceGenerationChanged(1, 1000);
+  dtSurf.onSessionSample(true, true, 'streaming', 1, 5, 1, 1, 1100, makeHealth({ framesRendered: 20 }), 1);
+  check(!dtSurf.isVisible(), "b5_02_cum_surface", "hidden after gen 1 frame");
+  dtSurf.onSurfaceGenerationChanged(2, 1200);
+  dtSurf.onSessionSample(true, true, 'streaming', 1, 5, 2, 1, 1300, makeHealth({ framesRendered: 20 }), 2);
+  check(dtSurf.isVisible(), "b5_02_cum_surface", "must stay masked after surface change when reopened decoder counters stay at baseline");
+  dtSurf.onSessionSample(true, true, 'streaming', 1, 5, 2, 1, 1400, makeHealth({ framesRendered: 20 }), 2);
+  check(dtSurf.isVisible(), "b5_02_cum_surface", "still masked while visible with unchanged cumulative counters");
+  dtSurf.onSessionSample(true, true, 'streaming', 1, 6, 2, 1, 1500, makeHealth({ framesRendered: 21 }), 2);
+  check(!dtSurf.isVisible(), "b5_02_cum_surface", "clears once counters advance after surface change");
+
+  // (e) Resetting decoder counters: baseline=5 -> reopen -> 0 [masked] -> 1 [cleared]
+  const dtReset = new DisplayTransitionState();
+  dtReset.onSessionSample(true, true, 'streaming', 1, 5, 1, 2, 900, makeHealth({ workMode: 1, framesRendered: 20 }));
+  dtReset.beginModeSwitch(DisplayTransitionState.WORK_MODE_MIRROR, 5, 1, 2, 1000);
+  dtReset.onSessionSample(true, true, 'streaming', 3, 0, 2, 3, 1100, makeHealth({ workMode: 3, framesRendered: 0 }));
+  check(dtReset.isVisible(), "b5_02_reset_mode", "stays masked when reset counter is 0");
+  dtReset.onSessionSample(true, true, 'streaming', 3, 1, 2, 3, 1200, makeHealth({ workMode: 3, framesRendered: 1 }));
+  check(!dtReset.isVisible(), "b5_02_reset_mode", "clears when reset counter advances from 0 to 1 (1 > 0 && 1 < 5)");
+
+  // (f) Baseline == 0 edge case: 0 [masked] -> 1 [cleared]
+  const dtZero = new DisplayTransitionState();
+  dtZero.beginModeSwitch(DisplayTransitionState.WORK_MODE_MIRROR, 0, 1, 0, 1000);
+  dtZero.onSessionSample(true, true, 'streaming', 3, 0, 2, 1, 1100, makeHealth({ workMode: 3, framesRendered: 0 }));
+  check(dtZero.isVisible(), "b5_02_zero_baseline", "stays masked when baseline=0 and current=0");
+  dtZero.onSessionSample(true, true, 'streaming', 3, 1, 2, 1, 1200, makeHealth({ workMode: 3, framesRendered: 1 }));
+  check(!dtZero.isVisible(), "b5_02_zero_baseline", "clears when baseline=0 and current=1");
+}
+
 // 5B. Surface generation invalidation (4 -> 5), readiness labels, non-video modes (2, 4, 5), and static black screen
 {
   const dt = new DisplayTransitionState();

@@ -1,4 +1,6 @@
 use std::ffi::c_void;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, RwLock};
 
 use deskmate_mobile_engine::audio_abi::{AudioApi, AudioSnapshot, AudioState, NativeAudioOutput};
 #[cfg(unix)]
@@ -8,7 +10,7 @@ use deskmate_mobile_engine::mic_lifecycle::MicCaptureHooks;
 use deskmate_mobile_engine::video_recovery_policy::DecoderJitterSnapshot;
 use deskmate_mobile_engine::{
     AudioOutputBackend, MicCapturerBackend, MobileRuntimeApi, MobileSessionRuntime, PcmCallback,
-    VideoDecoderBackend, VideoDecoderConfig, VideoProgress,
+    RuntimeStopHandle, VideoDecoderBackend, VideoDecoderConfig, VideoProgress,
 };
 #[cfg(unix)]
 use deskmate_mobile_engine::{FdByteIo, MobileEngine};
@@ -30,6 +32,58 @@ pub extern "C" fn dm_android_audio_v1() -> *const AudioApi {
 }
 
 pub type AndroidRuntime = MobileSessionRuntime<VideoDecoder, AudioPlayer, MicCapturer>;
+
+/// Lock-free-path wrapper around an [`Arc<AndroidRuntime>`] used by the JNI bridge.
+///
+/// Normal calls (`snapshot`, `touchFrame`, `sendInput`, `setSurface`, etc.) clone
+/// the `Arc` under a brief read lock and drop the lock before calling into the
+/// runtime, so high-frequency UI calls never block behind `stop()`, `stopLan()`,
+/// or `startLanWithOptions()`. `destroy()` calls `stop_handle.request_stop()`
+/// lock-free first and then removes the `Arc` under a brief write lock.
+pub struct AndroidHandleSlot {
+    pub stop_handle: RuntimeStopHandle,
+    runtime: RwLock<Option<Arc<AndroidRuntime>>>,
+    pub supports_main10: AtomicBool,
+    pub pinned_lan: AtomicBool,
+}
+
+impl AndroidHandleSlot {
+    #[must_use]
+    pub fn new(runtime: AndroidRuntime) -> Self {
+        let stop_handle = runtime.stop_handle();
+        Self {
+            stop_handle,
+            runtime: RwLock::new(Some(Arc::new(runtime))),
+            supports_main10: AtomicBool::new(false),
+            pinned_lan: AtomicBool::new(false),
+        }
+    }
+
+    #[must_use]
+    pub fn clone_runtime(&self) -> Option<Arc<AndroidRuntime>> {
+        self.runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+    }
+
+    #[must_use]
+    pub fn take_runtime(&self) -> Option<Arc<AndroidRuntime>> {
+        self.stop_handle.request_stop();
+        self.runtime
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    pub fn with_runtime<T: Default>(&self, f: impl FnOnce(&AndroidRuntime) -> T) -> T {
+        let Some(rt) = self.clone_runtime() else {
+            return T::default();
+        };
+        f(&rt)
+    }
+}
 
 #[must_use]
 pub fn create_android_runtime() -> AndroidRuntime {

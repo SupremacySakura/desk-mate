@@ -70,8 +70,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check HarmonyOS workspace and settings navigation
-        run: python3 apps/harmonyos-client/tests/run_mobile_workspace_arkts_test.py
+      - name: Set up Node.js for HarmonyOS ArkTS contract tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run all HarmonyOS ArkTS contract tests
+        run: |
+          set -euo pipefail
+          count=0
+          for script in apps/harmonyos-client/tests/run_*.py; do
+            echo "==> $script"
+            python3 "$script"
+            count=$((count + 1))
+          done
+          echo "Ran $count HarmonyOS contract test scripts"
+          test "$count" -ge 8
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -230,9 +244,11 @@ jobs:
           set -euo pipefail
           SDK_ROOT="${ANDROID_SDK_ROOT}"
           BUILD_TOOLS="$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -1)"
-          APK="dist/android/DeskMate-v2.5.2-android-debug.apk"
-          test -f "$APK"
-          echo "==> zipalign -c -P 16"
+          shopt -s nullglob
+          APKS=(dist/android/DeskMate-v*-android-debug.apk)
+          test "${#APKS[@]}" -eq 1
+          APK="${APKS[0]}"
+          echo "==> zipalign -c -P 16 ($APK)"
           "$BUILD_TOOLS/zipalign" -c -P 16 4 "$APK"
           echo "==> apksigner verify"
           "$BUILD_TOOLS/apksigner" verify --verbose "$APK"
@@ -243,7 +259,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: deskmate-android-apk
-          path: dist/android/DeskMate-v2.5.2-android-debug.apk
+          path: dist/android/DeskMate-v*-android-debug.apk
           retention-days: 7
 
   windows-host:

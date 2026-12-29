@@ -28,6 +28,7 @@ use crate::sys::{
 };
 
 const LOG_TAG: &CStr = c"DeskMateAudio";
+const REOPEN_COOLDOWN_NS: i64 = 250_000_000;
 
 /// Telemetry snapshot returned by [`AudioPlayer::diagnostics`].
 #[derive(Debug, Clone, PartialEq)]
@@ -200,6 +201,7 @@ pub struct AudioPlayer {
     buffer_capacity_frames: i32,
     actual_mode: String,
     needs_reopen: Arc<AtomicBool>,
+    last_reopen_attempt_ns: i64,
 }
 
 impl Default for AudioPlayer {
@@ -230,6 +232,7 @@ impl AudioPlayer {
             buffer_capacity_frames: 0,
             actual_mode: "未启用".to_string(),
             needs_reopen: Arc::new(AtomicBool::new(false)),
+            last_reopen_attempt_ns: 0,
         }
     }
 
@@ -266,6 +269,13 @@ impl AudioPlayer {
     }
 
     pub fn open(&mut self, sample_rate_hz: u32, channels: u8) -> bool {
+        let is_reopen = self.needs_reopen()
+            && self.sample_rate_hz == sample_rate_hz
+            && self.channels == channels;
+        self.open_inner(sample_rate_hz, channels, is_reopen)
+    }
+
+    fn open_inner(&mut self, sample_rate_hz: u32, channels: u8, is_reopen: bool) -> bool {
         if sample_rate_hz == 0 || channels == 0 {
             return false;
         }
@@ -276,7 +286,12 @@ impl AudioPlayer {
         {
             return true;
         }
-        self.close();
+        self.close_inner(!is_reopen);
+        if is_reopen {
+            self.sample_rate_hz = sample_rate_hz;
+            self.channels = channels;
+            self.needs_reopen.store(true, Ordering::Release);
+        }
 
         let mut ring = self
             .idle_ring
@@ -366,14 +381,19 @@ impl AudioPlayer {
             unsafe {
                 let _ = sys::AAudioStream_close(stream);
             }
-            self.sample_rate_hz = 0;
-            self.channels = 0;
+            if is_reopen {
+                self.needs_reopen.store(true, Ordering::Release);
+            } else {
+                self.sample_rate_hz = 0;
+                self.channels = 0;
+            }
             // SAFETY: `AAudioStream_close` has completed; reclaim raw context uniquely.
             let mut ctx_box = unsafe { Box::from_raw(ctx) };
             self.idle_ring = Some(ctx_box.take_ring());
             return false;
         }
 
+        self.last_reopen_attempt_ns = 0;
         let actual_sharing = unsafe { sys::AAudioStream_getSharingMode(stream) };
         let actual_perf = unsafe { sys::AAudioStream_getPerformanceMode(stream) };
         self.actual_exclusive = actual_sharing == AAUDIO_SHARING_MODE_EXCLUSIVE;
@@ -413,9 +433,15 @@ impl AudioPlayer {
             return;
         }
         if self.needs_reopen() && self.sample_rate_hz > 0 && self.channels > 0 {
-            let sr = self.sample_rate_hz;
-            let ch = self.channels;
-            let _ = self.open(sr, ch);
+            let now_ns = sys::monotonic_now_ns();
+            if self.last_reopen_attempt_ns == 0
+                || now_ns.saturating_sub(self.last_reopen_attempt_ns) >= REOPEN_COOLDOWN_NS
+            {
+                self.last_reopen_attempt_ns = now_ns.max(1);
+                let sr = self.sample_rate_hz;
+                let ch = self.channels;
+                let _ = self.open_inner(sr, ch, true);
+            }
         }
         if let Some(active) = &self.active {
             // SAFETY: `active.ctx` is live while `active` exists; only `producer` is touched here.
@@ -437,6 +463,10 @@ impl AudioPlayer {
     }
 
     pub fn close(&mut self) {
+        self.close_inner(true);
+    }
+
+    fn close_inner(&mut self, clear_desired_format: bool) {
         if let Some(active) = self.active.take() {
             // Stop and close the AAudio stream strictly BEFORE touching or dropping
             // `CallbackContext` so no callback can ever race with teardown.
@@ -453,15 +483,18 @@ impl AudioPlayer {
         } else if let Some(ring) = &mut self.idle_ring {
             ring.reset();
         }
-        self.sample_rate_hz = 0;
-        self.channels = 0;
+        if clear_desired_format {
+            self.sample_rate_hz = 0;
+            self.channels = 0;
+            self.needs_reopen.store(false, Ordering::Release);
+            self.last_reopen_attempt_ns = 0;
+        }
         self.actual_exclusive = false;
         self.actual_low_latency = false;
         self.frames_per_burst = 0;
         self.buffer_size_frames = 0;
         self.buffer_capacity_frames = 0;
         self.actual_mode = "未启用".to_string();
-        self.needs_reopen.store(false, Ordering::Release);
     }
 
     #[must_use]

@@ -254,7 +254,7 @@ fn mobile_session_config_uses_20s_stage_and_10s_initial_idr_timeouts() {
 
 #[test]
 fn mobile_session_config_encoders_follow_preferred_codec() {
-    let mut rt = make_runtime();
+    let rt = make_runtime();
     rt.set_preferred_codec("auto");
     assert_eq!(
         rt.build_session_config(android_base())
@@ -568,7 +568,7 @@ fn usb_test_config() -> DeviceSessionConfig {
 #[test]
 fn usb_streaming_rejects_non_preempt_lan_and_usb_ip_preempts_cleanly() {
     let (host_fd, device_fd) = socket_helpers::make_socketpair();
-    let mut rt = make_runtime();
+    let rt = make_runtime();
     let recorded = Arc::new(Mutex::new(Vec::new()));
     rt.set_lan_connector(Some(Arc::new(RecordingLanConnector {
         configs: recorded,
@@ -632,7 +632,7 @@ fn usb_streaming_rejects_non_preempt_lan_and_usb_ip_preempts_cleanly() {
 fn non_streaming_usb_is_preempted_without_allow_flag_and_usb_preempts_lan() {
     // USB fd without host handshake traffic stays in handshake (not streaming).
     let (host_fd, device_fd) = socket_helpers::make_socketpair();
-    let mut rt = make_runtime();
+    let rt = make_runtime();
     rt.set_lan_connector(Some(Arc::new(RecordingLanConnector {
         configs: Arc::new(Mutex::new(Vec::new())),
         block_connect_until_cancel: false,
@@ -663,7 +663,7 @@ fn non_streaming_usb_is_preempted_without_allow_flag_and_usb_preempts_lan() {
 
 #[test]
 fn stop_lan_cancels_inflight_connect_and_leaves_idle_state() {
-    let mut rt = make_runtime();
+    let rt = make_runtime();
     rt.set_lan_connector(Some(Arc::new(RecordingLanConnector {
         configs: Arc::new(Mutex::new(Vec::new())),
         block_connect_until_cancel: true,
@@ -683,7 +683,7 @@ fn stop_lan_cancels_inflight_connect_and_leaves_idle_state() {
 
 #[test]
 fn clipboard_callback_can_reenter_runtime_without_lock_deadlock() {
-    let mut rt = make_runtime();
+    let rt = make_runtime();
     rt.set_lan_connector(Some(Arc::new(RecordingLanConnector {
         configs: Arc::new(Mutex::new(Vec::new())),
         block_connect_until_cancel: false,
@@ -815,7 +815,7 @@ fn canonical_lan_transport_tags_and_unexpected_disconnect_state() {
         (true, true, "lan_usb_ip_udp_fec"),
     ];
     for (is_usb_ip, udp_active, expected_tag) in cases {
-        let mut rt = make_runtime();
+        let rt = make_runtime();
         let seen = Arc::new(Mutex::new(Vec::new()));
         rt.set_lan_connector(Some(Arc::new(ConfigurableLanConnector {
             is_usb_ip,
@@ -845,7 +845,7 @@ fn canonical_lan_transport_tags_and_unexpected_disconnect_state() {
     }
 
     // Unexpected drop must NOT overwrite state to "idle"; preserve "disconnected" + error.
-    let mut rt = make_runtime();
+    let rt = make_runtime();
     rt.set_lan_connector(Some(Arc::new(ConfigurableLanConnector {
         is_usb_ip: false,
         udp_active: false,
@@ -869,7 +869,7 @@ fn canonical_lan_transport_tags_and_unexpected_disconnect_state() {
 
 #[test]
 fn lan_reconnect_session_rebuilds_with_expected_fingerprint_and_clears_pin() {
-    let mut rt = make_runtime();
+    let rt = make_runtime();
     let seen = Arc::new(Mutex::new(Vec::new()));
     rt.set_lan_connector(Some(Arc::new(ConfigurableLanConnector {
         is_usb_ip: false,

@@ -73,6 +73,15 @@ export class DisplayTransitionState {
       workMode !== DisplayTransitionState.WORK_MODE_INPUT_SHARE;
   }
 
+  /**
+   * Returns true once a rendered/keyframe counter advances after a decoder reopen.
+   * Works for both cumulative OHOS counters (baseline=5 -> 5 [false] -> 6 [true])
+   * and decoders that reset counters to 0 on reopen (baseline=5 -> 0 [false] -> 1 [true]).
+   */
+  private static hasNewCounterAfterReopen(current: number, baseline: number): boolean {
+    return current > baseline || (current > 0 && current < baseline);
+  }
+
   public isVisible(): boolean {
     return this.visible;
   }
@@ -443,7 +452,16 @@ export class DisplayTransitionState {
             const newEvidenceAfterSurface: boolean =
               renderedNow > this.surfaceBaselineFrames ||
               (safeKeyframes > this.surfaceBaselineKeyframes && renderedNow > 0) ||
-              (safeDecoderOpens > this.surfaceBaselineDecoderOpens && renderedNow > 0);
+              (safeDecoderOpens > this.surfaceBaselineDecoderOpens &&
+                (DisplayTransitionState.hasNewCounterAfterReopen(
+                  renderedNow,
+                  this.surfaceBaselineFrames
+                ) ||
+                  (DisplayTransitionState.hasNewCounterAfterReopen(
+                    safeKeyframes,
+                    this.surfaceBaselineKeyframes
+                  ) &&
+                    renderedNow > 0)));
             if (newEvidenceAfterSurface) {
               this.surfaceChangedAwaitingEvidence = false;
               if (this.readinessStage < DisplayTransitionState.READINESS_RENDER_COMMITTED) {
@@ -562,7 +580,15 @@ export class DisplayTransitionState {
       const newFrameAfterSurface: boolean =
         renderedNowForClear > this.surfaceBaselineFrames ||
         safeKeyframes > this.surfaceBaselineKeyframes ||
-        (decoderReopenedAfterSurface && (renderedNowForClear > 0 || safeKeyframes > 0));
+        (decoderReopenedAfterSurface &&
+          (DisplayTransitionState.hasNewCounterAfterReopen(
+            renderedNowForClear,
+            this.surfaceBaselineFrames
+          ) ||
+            DisplayTransitionState.hasNewCounterAfterReopen(
+              safeKeyframes,
+              this.surfaceBaselineKeyframes
+            )));
       if (!newFrameAfterSurface) {
         return;
       }
@@ -571,7 +597,11 @@ export class DisplayTransitionState {
 
     if (this.reason === 'first_frame') {
       if (renderedNowForClear > this.baselineFramesRendered ||
-          (decoderReopened && renderedNowForClear > 0)) {
+          (decoderReopened &&
+            DisplayTransitionState.hasNewCounterAfterReopen(
+              renderedNowForClear,
+              this.baselineFramesRendered
+            ))) {
         if (this.readinessStage < DisplayTransitionState.READINESS_RENDER_COMMITTED) {
           this.readinessStage = DisplayTransitionState.READINESS_RENDER_COMMITTED;
         }
@@ -583,7 +613,11 @@ export class DisplayTransitionState {
     if (this.reason === 'stall_recovery') {
       if (renderAdvanced ||
           renderedNowForClear > this.baselineFramesRendered ||
-          (decoderReopened && renderedNowForClear > 0)) {
+          (decoderReopened &&
+            DisplayTransitionState.hasNewCounterAfterReopen(
+              renderedNowForClear,
+              this.baselineFramesRendered
+            ))) {
         if (this.readinessStage < DisplayTransitionState.READINESS_RENDER_COMMITTED) {
           this.readinessStage = DisplayTransitionState.READINESS_RENDER_COMMITTED;
         }
@@ -592,7 +626,12 @@ export class DisplayTransitionState {
       return;
     }
 
-    const newDecoderKeyframeRendered = decoderReopened && safeKeyframes > 0;
+    const newDecoderKeyframeRendered =
+      decoderReopened &&
+      DisplayTransitionState.hasNewCounterAfterReopen(
+        safeKeyframes,
+        this.baselineKeyframesRendered
+      );
     const sameDecoderKeyframeRendered =
       !decoderReopened && safeKeyframes > this.baselineKeyframesRendered;
 

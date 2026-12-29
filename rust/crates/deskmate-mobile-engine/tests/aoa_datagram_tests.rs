@@ -229,7 +229,7 @@ fn aoa_datagram_real_mobile_config_reaches_streaming() {
     });
 
     let decoder_frames = Arc::new(Mutex::new(Vec::new()));
-    let mut runtime = MobileSessionRuntime::new(
+    let runtime = MobileSessionRuntime::new(
         NullDecoder {
             frames: Arc::clone(&decoder_frames),
         },
@@ -286,7 +286,7 @@ fn usb_disconnect_after_hello_reports_io_failure() {
     let (mut host, device) = UnixStream::pair().expect("USB socket pair");
     host.set_read_timeout(Some(Duration::from_secs(2)))
         .expect("set read timeout");
-    let mut runtime = MobileSessionRuntime::new(
+    let runtime = MobileSessionRuntime::new(
         NullDecoder::default(),
         NullAudio,
         NoopMicCapturer::default(),
@@ -429,7 +429,7 @@ fn usb_auto_rebuilds_with_fresh_nonce_after_peer_reconnect() {
     });
 
     let decoder_frames = Arc::new(Mutex::new(Vec::new()));
-    let mut runtime = MobileSessionRuntime::new(
+    let runtime = MobileSessionRuntime::new(
         NullDecoder {
             frames: Arc::clone(&decoder_frames),
         },

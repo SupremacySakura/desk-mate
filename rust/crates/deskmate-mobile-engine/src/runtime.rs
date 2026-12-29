@@ -48,7 +48,7 @@ use crate::fd_byte_io::{
 use std::os::fd::{AsRawFd, OwnedFd};
 
 const MAX_CLIPBOARD_INBOUND_QUEUE: usize = 16;
-const SURFACE_DETACH_WAIT_MS: u64 = 150;
+const SURFACE_DETACH_WAIT_MS: u64 = 500;
 const WORKER_STOP_TIMEOUT: Duration = Duration::from_millis(250);
 #[cfg(unix)]
 const IDLE_POLL_TIMEOUT_MS: c_int = 15;
@@ -620,7 +620,7 @@ mod wake_impl {
 use wake_impl::WakeSignal;
 
 enum RuntimeCommand {
-    SetSurface(RuntimeSurface),
+    SetSurface(RuntimeSurface, u64),
     SetAudioPlaybackEnabled(bool),
     SetWorkMode(WorkMode),
     SetStreamQuality(StreamQualityPreset, u16),
@@ -994,6 +994,7 @@ struct RuntimeShared<V, A, M> {
     reconnect_requested: AtomicBool,
     surface_generation: AtomicU32,
     surface_window: Mutex<RuntimeSurface>,
+    surface_detach_req: AtomicU64,
     surface_ack_mutex: Mutex<u64>,
     surface_ack_cv: Condvar,
     session_epoch: AtomicU64,
@@ -1062,6 +1063,61 @@ impl<V, A, M> RuntimeShared<V, A, M>
 where
     M: NativeMicCapturer,
 {
+    fn ack_surface_detach(&self, seq: u64) {
+        if seq == 0 {
+            return;
+        }
+        let mut ack = self
+            .surface_ack_mutex
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if seq > *ack {
+            *ack = seq;
+        }
+        self.surface_ack_cv.notify_all();
+    }
+
+    fn ack_all_surface_detaches(&self) {
+        let target = self.surface_detach_req.load(Ordering::Acquire);
+        let mut ack = self
+            .surface_ack_mutex
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if target > *ack {
+            *ack = target;
+        }
+        self.surface_ack_cv.notify_all();
+    }
+
+    fn enqueue_surface_command(&self, surface: RuntimeSurface, expect_ack: bool) -> Option<u64> {
+        let detach_seq = {
+            let mut q = self.commands.lock().unwrap_or_else(|e| e.into_inner());
+            let seq = if expect_ack {
+                self.surface_detach_req
+                    .fetch_add(1, Ordering::AcqRel)
+                    .wrapping_add(1)
+            } else {
+                0
+            };
+            if q.len() >= MAX_RUNTIME_COMMANDS {
+                if let Some(drop_idx) = q
+                    .iter()
+                    .position(|entry| entry.command.is_droppable_on_overflow())
+                {
+                    let _ = q.remove(drop_idx);
+                }
+            }
+            let session_epoch = self.session_epoch.load(Ordering::Acquire);
+            q.push_back(QueuedCommand {
+                session_epoch,
+                command: RuntimeCommand::SetSurface(surface, seq),
+            });
+            (seq != 0).then_some(seq)
+        };
+        self.wake.signal();
+        detach_seq
+    }
+
     fn enqueue_command(&self, cmd: RuntimeCommand) {
         {
             let mut q = self.commands.lock().unwrap_or_else(|e| e.into_inner());
@@ -1152,6 +1208,11 @@ where
     }
 }
 
+struct LifecycleWorkers {
+    worker: Option<ManagedWorker>,
+    lan_worker: Option<ManagedWorker>,
+}
+
 /// Complete multi-threaded mobile session runtime for Android and HarmonyOS.
 pub struct MobileSessionRuntime<V, A, M = NoopMicCapturer>
 where
@@ -1160,8 +1221,7 @@ where
     M: NativeMicCapturer + Send + 'static,
 {
     shared: Arc<RuntimeShared<V, A, M>>,
-    worker: Option<ManagedWorker>,
-    lan_worker: Option<ManagedWorker>,
+    lifecycle: Mutex<LifecycleWorkers>,
 }
 
 impl<V, A, M> MobileSessionRuntime<V, A, M>
@@ -1187,6 +1247,7 @@ where
                 reconnect_requested: AtomicBool::new(false),
                 surface_generation: AtomicU32::new(0),
                 surface_window: Mutex::new(RuntimeSurface::default()),
+                surface_detach_req: AtomicU64::new(0),
                 surface_ack_mutex: Mutex::new(0),
                 surface_ack_cv: Condvar::new(),
                 session_epoch: AtomicU64::new(1),
@@ -1208,8 +1269,10 @@ where
                 sessions_started: AtomicU64::new(0),
                 worker_exits: AtomicU64::new(0),
             }),
-            worker: None,
-            lan_worker: None,
+            lifecycle: Mutex::new(LifecycleWorkers {
+                worker: None,
+                lan_worker: None,
+            }),
         }
     }
 
@@ -1232,22 +1295,18 @@ where
     // --- USB AOA fd session lifecycle ---
 
     #[cfg(unix)]
-    pub fn start_usb(&mut self, fd: c_int, config: DeviceSessionConfig) -> Result<(), String> {
+    pub fn start_usb(&self, fd: c_int, config: DeviceSessionConfig) -> Result<(), String> {
         self.start_usb_impl(fd, None, config)
     }
 
     #[cfg(unix)]
-    pub fn start_usb_owned(
-        &mut self,
-        fd: OwnedFd,
-        config: DeviceSessionConfig,
-    ) -> Result<(), String> {
+    pub fn start_usb_owned(&self, fd: OwnedFd, config: DeviceSessionConfig) -> Result<(), String> {
         self.start_usb_impl(fd.as_raw_fd(), Some(fd), config)
     }
 
     #[cfg(unix)]
     fn start_usb_impl(
-        &mut self,
+        &self,
         fd: c_int,
         owner: Option<OwnedFd>,
         config: DeviceSessionConfig,
@@ -1255,13 +1314,14 @@ where
         if fd < 0 {
             return Err("invalid accessory fd".to_owned());
         }
+        let mut workers = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         if self.shared.running.load(Ordering::Acquire) {
             return Err("session already running".to_owned());
         }
         // Join or reap any previous worker thread without blocking indefinitely.
-        if self.worker.is_some() {
+        if workers.worker.is_some() {
             stop_managed_worker(
-                self.worker.take(),
+                workers.worker.take(),
                 &self.shared.active_usb_gen,
                 &self.shared.running,
                 &self.shared.wake,
@@ -1269,7 +1329,7 @@ where
                 "dm-worker-reap",
             );
         }
-        self.stop_lan();
+        self.stop_lan_locked(&mut workers);
 
         let initial_epoch = self.shared.clear_transient_session_state();
         self.shared.stop_requested.store(false, Ordering::Release);
@@ -1336,7 +1396,7 @@ where
                     .unwrap_or_else(|e| e.into_inner()) = None;
                 format!("failed to spawn USB worker thread: {e}")
             })?;
-        self.worker = Some(ManagedWorker {
+        workers.worker = Some(ManagedWorker {
             generation: worker_gen,
             stop: worker_stop,
             done: worker_done,
@@ -1347,7 +1407,7 @@ where
 
     // --- Pluggable LAN session lifecycle ---
 
-    pub fn start_lan(&mut self, options: LanConnectOptions) -> Result<(), String> {
+    pub fn start_lan(&self, options: LanConnectOptions) -> Result<(), String> {
         let config = self.build_session_config(crate::runtime_abi::RuntimeDeviceConfigC {
             client_platform: default_mobile_client_platform() as u8,
             supports_hevc: true,
@@ -1359,7 +1419,7 @@ where
     }
 
     pub fn start_lan_with_config(
-        &mut self,
+        &self,
         options: LanConnectOptions,
         config: DeviceSessionConfig,
     ) -> Result<(), String> {
@@ -1371,6 +1431,7 @@ where
             .clone()
             .ok_or_else(|| "no LAN transport connector registered".to_owned())?;
 
+        let mut workers = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         if self.shared.running.load(Ordering::Acquire) {
             if !options.allow_preempt_usb
                 && !options.target_is_usb_ip_hint
@@ -1378,9 +1439,9 @@ where
             {
                 return Err("USB session is active".to_owned());
             }
-            self.stop();
+            self.stop_locked(&mut workers);
         }
-        self.stop_lan();
+        self.stop_lan_locked(&mut workers);
 
         let initial_epoch = self.shared.clear_transient_session_state();
         self.shared
@@ -1450,7 +1511,7 @@ where
                     .unwrap_or_else(|e| e.into_inner()) = None;
                 format!("failed to spawn LAN worker thread: {e}")
             })?;
-        self.lan_worker = Some(ManagedWorker {
+        workers.lan_worker = Some(ManagedWorker {
             generation: worker_gen,
             stop: cancel,
             done,
@@ -1459,7 +1520,25 @@ where
         Ok(())
     }
 
-    pub fn stop_lan(&mut self) {
+    pub fn stop_lan(&self) {
+        self.shared
+            .lan_stop_requested
+            .store(true, Ordering::Release);
+        if let Some(interrupt) = self
+            .shared
+            .active_lan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+        {
+            interrupt.interrupt();
+        }
+        let mut workers = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_lan_locked(&mut workers);
+    }
+
+    fn stop_lan_locked(&self, workers: &mut LifecycleWorkers) {
         self.shared
             .lan_stop_requested
             .store(true, Ordering::Release);
@@ -1474,7 +1553,7 @@ where
             interrupt.interrupt();
         }
         stop_managed_worker(
-            self.lan_worker.take(),
+            workers.lan_worker.take(),
             &self.shared.active_lan_gen,
             &self.shared.lan_running,
             &self.shared.wake,
@@ -1508,12 +1587,18 @@ where
         self.shared.request_stop();
     }
 
-    pub fn stop(&mut self) {
+    pub fn stop(&self) {
+        self.request_stop();
+        let mut workers = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_locked(&mut workers);
+    }
+
+    fn stop_locked(&self, workers: &mut LifecycleWorkers) {
         self.request_stop();
         let deadline = Instant::now() + WORKER_STOP_TIMEOUT;
         let usb_remaining = deadline.saturating_duration_since(Instant::now());
         stop_managed_worker(
-            self.worker.take(),
+            workers.worker.take(),
             &self.shared.active_usb_gen,
             &self.shared.running,
             &self.shared.wake,
@@ -1522,7 +1607,7 @@ where
         );
         let lan_remaining = deadline.saturating_duration_since(Instant::now());
         stop_managed_worker(
-            self.lan_worker.take(),
+            workers.lan_worker.take(),
             &self.shared.active_lan_gen,
             &self.shared.lan_running,
             &self.shared.wake,
@@ -1645,19 +1730,8 @@ where
             snap.surface = "none".to_owned();
         }
 
-        let target_ack = if addr == 0 && self.is_running() {
-            let ack = self
-                .shared
-                .surface_ack_mutex
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            Some(*ack + 1)
-        } else {
-            None
-        };
-
-        self.shared
-            .enqueue_command(RuntimeCommand::SetSurface(surface));
+        let expect_ack = addr == 0 && self.is_running();
+        let target_ack = self.shared.enqueue_surface_command(surface, expect_ack);
 
         if let Some(target) = target_ack {
             let guard = self
@@ -2635,16 +2709,11 @@ fn apply_command_to_engine<I, D, O, V, A, M>(
     M: NativeMicCapturer + Send + 'static,
 {
     match cmd {
-        RuntimeCommand::SetSurface(surface) => {
+        RuntimeCommand::SetSurface(surface, detach_seq) => {
             let _ =
                 unsafe { engine.set_surface_owned(surface.address as *mut c_void, surface.owner) };
             if surface.address == 0 {
-                let mut ack = shared
-                    .surface_ack_mutex
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                *ack = ack.wrapping_add(1);
-                shared.surface_ack_cv.notify_all();
+                shared.ack_surface_detach(detach_seq);
             }
         }
         RuntimeCommand::SetAudioPlaybackEnabled(enabled) => {
@@ -3691,14 +3760,7 @@ fn usb_worker_main<V, A, M>(
                 snap.link_rtt_ms = -1.0;
                 snap.error.clear();
             }
-            {
-                let mut ack = shared
-                    .surface_ack_mutex
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                *ack = ack.wrapping_add(1);
-                shared.surface_ack_cv.notify_all();
-            }
+            shared.ack_all_surface_detaches();
 
             'hold: loop {
                 if worker_stop.load(Ordering::Acquire)
@@ -3712,13 +3774,10 @@ fn usb_worker_main<V, A, M>(
                     q.drain(..).collect()
                 };
                 for entry in pending {
-                    if matches!(entry.command, RuntimeCommand::SetSurface(s) if s.address == 0) {
-                        let mut ack = shared
-                            .surface_ack_mutex
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        *ack = ack.wrapping_add(1);
-                        shared.surface_ack_cv.notify_all();
+                    if let RuntimeCommand::SetSurface(s, detach_seq) = entry.command {
+                        if s.address == 0 {
+                            shared.ack_surface_detach(detach_seq);
+                        }
                     }
                 }
 
@@ -3838,14 +3897,7 @@ fn usb_worker_main<V, A, M>(
 
     if clear_transient_if_current(&shared, &shared.active_usb_gen, worker_gen) {
         // Notify any pending surface detach waiters.
-        {
-            let mut ack = shared
-                .surface_ack_mutex
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            *ack = ack.wrapping_add(1);
-            shared.surface_ack_cv.notify_all();
-        }
+        shared.ack_all_surface_detaches();
 
         shared.worker_exits.fetch_add(1, Ordering::AcqRel);
         {
@@ -4091,7 +4143,7 @@ fn lan_worker_main<V, A, M>(
                     continue;
                 }
                 match cmd {
-                    RuntimeCommand::SetSurface(surface) => {
+                    RuntimeCommand::SetSurface(surface, detach_seq) => {
                         let dec_arc = {
                             let backends =
                                 shared.backends.lock().unwrap_or_else(|e| e.into_inner());
@@ -4101,12 +4153,7 @@ fn lan_worker_main<V, A, M>(
                         let _ = unsafe { dec.set_surface(surface.address as *mut c_void) };
                         drop(dec);
                         if surface.address == 0 {
-                            let mut ack = shared
-                                .surface_ack_mutex
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            *ack = ack.wrapping_add(1);
-                            shared.surface_ack_cv.notify_all();
+                            shared.ack_surface_detach(detach_seq);
                         }
                     }
                     RuntimeCommand::SetAudioPlaybackEnabled(enabled) => {
@@ -4505,14 +4552,7 @@ fn lan_worker_main<V, A, M>(
 
     if clear_transient_if_current(&shared, &shared.active_lan_gen, worker_gen) {
         // Notify any pending surface detach waiters.
-        {
-            let mut ack = shared
-                .surface_ack_mutex
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            *ack = ack.wrapping_add(1);
-            shared.surface_ack_cv.notify_all();
-        }
+        shared.ack_all_surface_detaches();
 
         let stopped_by_user =
             shared.lan_stop_requested.load(Ordering::Acquire) || cancel.load(Ordering::Acquire);
@@ -4706,7 +4746,7 @@ mod tests {
             unsafe { close(host_fd) };
         });
 
-        let mut rt = MobileSessionRuntime::new(
+        let rt = MobileSessionRuntime::new(
             TestDecoder::default(),
             TestAudio,
             NoopMicCapturer::default(),
@@ -4736,7 +4776,7 @@ mod tests {
                 Some("F_GETFL/F_SETFL O_NONBLOCK failed: errno=22"),
             );
         });
-        rt.worker = Some(ManagedWorker {
+        rt.lifecycle.lock().unwrap().worker = Some(ManagedWorker {
             generation: worker_gen,
             stop: worker_stop,
             done: worker_done,
@@ -4833,7 +4873,7 @@ mod tests {
     #[test]
     fn blocked_worker_stop_times_out_and_cannot_clobber_new_session() {
         let dec_closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut rt = MobileSessionRuntime::new(
+        let rt = MobileSessionRuntime::new(
             TestDecoder {
                 closes: Arc::clone(&dec_closes),
             },
@@ -4877,7 +4917,7 @@ mod tests {
             }
             exited_bg.store(true, Ordering::Release);
         });
-        rt.worker = Some(ManagedWorker {
+        rt.lifecycle.lock().unwrap().worker = Some(ManagedWorker {
             generation: worker_gen,
             stop: worker_stop,
             done: worker_done,
@@ -5036,7 +5076,7 @@ mod tests {
             unsafe { close(host_fd) };
         });
 
-        let mut rt = MobileSessionRuntime::new(
+        let rt = MobileSessionRuntime::new(
             TestDecoder::default(),
             TestAudio,
             NoopMicCapturer::default(),
@@ -5132,7 +5172,7 @@ mod tests {
             unsafe { close(host1_fd) };
         });
 
-        let mut rt = MobileSessionRuntime::new(
+        let rt = MobileSessionRuntime::new(
             TestDecoder::default(),
             TestAudio,
             NoopMicCapturer::default(),
@@ -5281,7 +5321,7 @@ mod tests {
             unsafe { close(host_fd) };
         });
 
-        let mut rt = MobileSessionRuntime::new(
+        let rt = MobileSessionRuntime::new(
             TestDecoder::default(),
             TestAudio,
             NoopMicCapturer::default(),
@@ -5365,7 +5405,7 @@ mod tests {
         shared.active_lan_gen.store(2, Ordering::Release);
 
         let initial_epoch = shared.session_epoch.load(Ordering::Acquire);
-        shared.enqueue_command(RuntimeCommand::SetSurface(RuntimeSurface::default()));
+        shared.enqueue_command(RuntimeCommand::SetSurface(RuntimeSurface::default(), 0));
         shared.enqueue_command(RuntimeCommand::RequestIdr);
         shared.push_inbound_clipboard("new-session-clip");
         let _ = shared
@@ -5486,10 +5526,13 @@ mod tests {
         );
         let shared = Arc::clone(&rt.shared);
 
-        shared.enqueue_command(RuntimeCommand::SetSurface(RuntimeSurface {
-            address: 0xDEAD,
-            owner: None,
-        }));
+        shared.enqueue_command(RuntimeCommand::SetSurface(
+            RuntimeSurface {
+                address: 0xDEAD,
+                owner: None,
+            },
+            0,
+        ));
         for i in 0..(MAX_RUNTIME_COMMANDS + 200) {
             shared.enqueue_command(RuntimeCommand::SendInput(InputEvent {
                 x: i as f32,
@@ -5501,12 +5544,116 @@ mod tests {
         assert_eq!(q.len(), MAX_RUNTIME_COMMANDS);
         assert!(matches!(
             q.front().unwrap().command,
-            RuntimeCommand::SetSurface(ref s) if s.address == 0xDEAD
+            RuntimeCommand::SetSurface(ref s, _) if s.address == 0xDEAD
         ));
         let last_x = match q.back().unwrap().command {
             RuntimeCommand::SendInput(ref ev) => ev.x,
             _ => panic!("expected trailing SendInput"),
         };
         assert_eq!(last_x, (MAX_RUNTIME_COMMANDS + 199) as f32);
+    }
+
+    #[test]
+    fn surface_detach_ack_tracks_sequence_across_interleaved_detaches() {
+        const { assert!(SURFACE_DETACH_WAIT_MS >= 500) };
+        let rt = Arc::new(MobileSessionRuntime::new(
+            TestDecoder::default(),
+            TestAudio,
+            NoopMicCapturer::default(),
+        ));
+        let shared = Arc::clone(&rt.shared);
+        shared.running.store(true, Ordering::Release);
+
+        // Interleave T0: null (seq 1) -> T1: win2 -> T2: null (seq 2).
+        let (t0_done_tx, t0_done_rx) = std::sync::mpsc::channel();
+        let (t2_done_tx, t2_done_rx) = std::sync::mpsc::channel();
+
+        let rt0 = Arc::clone(&rt);
+        let t0 = thread::spawn(move || {
+            unsafe {
+                rt0.set_surface_owned(std::ptr::null_mut(), None);
+            }
+            let _ = t0_done_tx.send(());
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while shared.surface_detach_req.load(Ordering::Acquire) < 1 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(shared.surface_detach_req.load(Ordering::Acquire), 1);
+
+        unsafe {
+            rt.set_surface_owned(0x2222 as *mut c_void, None);
+        }
+
+        let rt2 = Arc::clone(&rt);
+        let t2 = thread::spawn(move || {
+            unsafe {
+                rt2.set_surface_owned(std::ptr::null_mut(), None);
+            }
+            let _ = t2_done_tx.send(());
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while shared.surface_detach_req.load(Ordering::Acquire) < 2 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(shared.surface_detach_req.load(Ordering::Acquire), 2);
+
+        // Verify queue preserves seq 1, then win2 (seq 0), then seq 2 in strict order.
+        {
+            let q = shared.commands.lock().unwrap();
+            assert_eq!(q.len(), 3);
+            assert!(matches!(
+                q[0].command,
+                RuntimeCommand::SetSurface(ref s, 1) if s.address == 0
+            ));
+            assert!(matches!(
+                q[1].command,
+                RuntimeCommand::SetSurface(ref s, 0) if s.address == 0x2222
+            ));
+            assert!(matches!(
+                q[2].command,
+                RuntimeCommand::SetSurface(ref s, 2) if s.address == 0
+            ));
+        }
+
+        // Ack only seq 1: T0 must return while T2 stays blocked until seq 2 is acked.
+        shared.ack_surface_detach(1);
+        t0_done_rx
+            .recv_timeout(Duration::from_millis(200))
+            .expect("T0 should wake once seq 1 is acked");
+        assert!(
+            t2_done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "T2 must not return when only seq 1 has been acked"
+        );
+
+        // Ack seq 2 (simulating worker completing second detach): T2 wakes cleanly.
+        shared.ack_surface_detach(2);
+        t2_done_rx
+            .recv_timeout(Duration::from_millis(200))
+            .expect("T2 should wake once seq 2 is acked");
+        t0.join().unwrap();
+        t2.join().unwrap();
+
+        // Worker exit must advance ack to the highest requested sequence so waiters wake.
+        let rt3 = Arc::clone(&rt);
+        let (t3_done_tx, t3_done_rx) = std::sync::mpsc::channel();
+        let t3 = thread::spawn(move || {
+            unsafe {
+                rt3.set_surface_owned(std::ptr::null_mut(), None);
+            }
+            let _ = t3_done_tx.send(());
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while shared.surface_detach_req.load(Ordering::Acquire) < 3 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(shared.surface_detach_req.load(Ordering::Acquire), 3);
+        assert!(t3_done_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        shared.ack_all_surface_detaches();
+        t3_done_rx
+            .recv_timeout(Duration::from_millis(200))
+            .expect("worker exit ack should wake pending seq 3 detach waiter");
+        shared.running.store(false, Ordering::Release);
+        t3.join().unwrap();
     }
 }

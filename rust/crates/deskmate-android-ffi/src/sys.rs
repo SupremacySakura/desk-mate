@@ -528,6 +528,7 @@ pub mod mock {
         pub dequeue_calls: AtomicI32,
         pub returned_empty_slots: AtomicI32,
         pub data: Mutex<CodecMockData>,
+        pub on_flush: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl CodecMockState {
@@ -560,6 +561,7 @@ pub mod mock {
                     configured_operating_rate: -1,
                     ..CodecMockData::default()
                 }),
+                on_flush: Mutex::new(None),
             }
         }
 
@@ -583,6 +585,9 @@ pub mod mock {
                 .store(false, Ordering::Release);
             self.dequeue_calls.store(0, Ordering::Release);
             self.returned_empty_slots.store(0, Ordering::Release);
+            if let Ok(mut hook) = self.on_flush.lock() {
+                *hook = None;
+            }
             if let Ok(mut d) = self.data.lock() {
                 *d = CodecMockData {
                     staging_buffer: vec![0u8; 4096],
@@ -952,6 +957,10 @@ pub mod mock {
     pub(crate) unsafe fn AMediaCodec_flush(_codec: *mut AMediaCodec) -> media_status_t {
         let state = codec_mock();
         state.data.lock().unwrap().flush_calls += 1;
+        let hook = state.on_flush.lock().unwrap().take();
+        if let Some(f) = hook {
+            f();
+        }
         if state.fail_next_flush.swap(false, Ordering::AcqRel) {
             return -10005;
         }

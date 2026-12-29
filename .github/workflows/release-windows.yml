@@ -30,6 +30,11 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $match = Select-String -Path 'apps\windows-host\include\deskmate\windows\updater.hpp' `
+            -Pattern 'kWindowsHostVersion\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $match) { throw 'Cannot parse kWindowsHostVersion from updater.hpp' }
+          $headerVersion = $match.Matches[0].Groups[1].Value
+
           $tag = $env:INPUT_TAG
           if (-not $tag -and $env:GITHUB_REF_TYPE -eq 'tag') {
             $tag = $env:GITHUB_REF_NAME
@@ -37,11 +42,11 @@ jobs:
           if ($tag) {
             $version = $tag.TrimStart('v')
           } else {
-            $match = Select-String -Path 'apps\windows-host\include\deskmate\windows\updater.hpp' `
-              -Pattern 'kWindowsHostVersion\s*=\s*"([^"]+)"' | Select-Object -First 1
-            if (-not $match) { throw 'Cannot parse kWindowsHostVersion from updater.hpp' }
-            $version = $match.Matches[0].Groups[1].Value
+            $version = $headerVersion
             $tag = "v$version"
+          }
+          if ($headerVersion -ne $version) {
+            throw "Version mismatch: updater.hpp kWindowsHostVersion ($headerVersion) does not match release version ($version)"
           }
           "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
           "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
@@ -57,9 +62,15 @@ jobs:
           $llvmTag = '20261215'
           $llvmZip = Join-Path $deps "llvm-mingw-$llvmTag-ucrt-x86_64.zip"
           $llvmUrl = "https://github.com/mstorsjo/llvm-mingw/releases/download/$llvmTag/llvm-mingw-$llvmTag-ucrt-x86_64.zip"
+          # SHA-256 digest from GitHub Releases API (mstorsjo/llvm-mingw tag 20261215, size 190743735 bytes).
+          $llvmSha256 = '3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797'
           Write-Host "==> Downloading $llvmUrl"
           & curl.exe -fsSL --retry 3 --retry-delay 2 -o $llvmZip $llvmUrl
           if ($LASTEXITCODE -ne 0) { throw "Failed to download llvm-mingw" }
+          $actualLlvmSha = (Get-FileHash -Algorithm SHA256 -Path $llvmZip).Hash.ToLowerInvariant()
+          if ($actualLlvmSha -ne $llvmSha256) {
+            throw "SHA-256 mismatch for llvm-mingw-$llvmTag-ucrt-x86_64.zip (expected $llvmSha256, got $actualLlvmSha)"
+          }
           & tar -xf $llvmZip -C $deps
           if ($LASTEXITCODE -ne 0) { throw "Failed to extract llvm-mingw" }
 
@@ -103,6 +114,51 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+
+      - name: Load the x64 MSVC developer environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found at $vswhere" }
+          $vsPath = & $vswhere -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+          if (-not $vsPath) { throw 'no Visual Studio installation with the C++ toolset found' }
+          $devCmd = Join-Path $vsPath 'Common7\Tools\VsDevCmd.bat'
+          if (-not (Test-Path $devCmd)) { throw "VsDevCmd.bat not found at $devCmd" }
+          $envLines = & cmd.exe /c "`"$devCmd`" -arch=amd64 -host_arch=amd64 >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "VsDevCmd.bat failed with exit code $LASTEXITCODE" }
+          foreach ($line in $envLines) {
+            if ($line -match '^([^=]+)=(.*)$') {
+              $name = $Matches[1]
+              $value = $Matches[2]
+              if ($name -in @('PWD', 'PROMPT', 'ERRORLEVEL', 'CMDCMDLINE')) { continue }
+              Set-Item -Path "Env:$name" -Value $value
+              "$name=$value" >> $env:GITHUB_ENV
+            }
+          }
+          if (-not $env:INCLUDE) { throw 'MSVC developer environment did not set INCLUDE' }
+          if (-not $env:LIB) { throw 'MSVC developer environment did not set LIB' }
+
+      - name: Run Rust workspace and Windows contract tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked --manifest-path rust/Cargo.toml --workspace
+          if ($LASTEXITCODE -ne 0) { throw "Rust workspace tests failed" }
+          $ciBuild = Join-Path $env:RUNNER_TEMP 'dm-ci-tests'
+          cmake -S . -B $ciBuild -G Ninja `
+            -DCMAKE_C_COMPILER=cl `
+            -DCMAKE_CXX_COMPILER=cl `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DDESKMATE_BUILD_WINDOWS_HOST=ON `
+            -DDESKMATE_BUILD_PLATFORM_TESTS=ON
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure for Windows contract tests failed" }
+          cmake --build $ciBuild --target deskmate-windows-contract-tests --parallel
+          if ($LASTEXITCODE -ne 0) { throw "Building deskmate-windows-contract-tests failed" }
+          ctest --test-dir $ciBuild --output-on-failure --no-tests=error
+          if ($LASTEXITCODE -ne 0) { throw "Windows contract tests failed" }
 
       - name: Build the Windows GPUI host
         shell: pwsh

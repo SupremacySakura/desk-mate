@@ -5664,16 +5664,20 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void stopLocalMicCapture(boolean notifyHostStopped) {
-        if (nativeHandle != 0L) {
-            NativeBridge.stopNativeMicCapture(nativeHandle);
+        stopLocalMicCaptureForHandle(nativeHandle, notifyHostStopped);
+    }
+
+    private void stopLocalMicCaptureForHandle(long handle, boolean notifyHostStopped) {
+        if (handle != 0L) {
+            NativeBridge.stopNativeMicCapture(handle);
         }
         micActive = false;
         micMuted = false;
         micGate.onCaptureStopped();
-        if (nativeHandle != 0L) {
-            NativeBridge.setMicCaptureGate(nativeHandle, false, 0L, 0L);
+        if (handle != 0L) {
+            NativeBridge.setMicCaptureGate(handle, false, 0L, 0L);
             if (notifyHostStopped) {
-                NativeBridge.sendMicControl(nativeHandle, 5, 0x00, MIC_SAMPLE_RATE_HZ, MIC_CHANNELS);
+                NativeBridge.sendMicControl(handle, 5, 0x00, MIC_SAMPLE_RATE_HZ, MIC_CHANNELS);
             }
         }
     }
@@ -5833,7 +5837,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         syncBackgroundAudioKeepAlive(false);
         pendingMicPermissionToken = null;
         micGate.onDisconnectOrStopService();
-        stopLocalMicCapture(false);
+        stopLocalMicCaptureForHandle(handle, false);
         displayInput.resetSession();
         hideDisplayGestureToastImmediate();
         if (handle == 0L) return;
@@ -6410,7 +6414,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         backgroundAudioKeeper.dispose(this);
         pendingMicPermissionToken = null;
         micGate.onDisconnectOrStopService();
-        stopLocalMicCapture(false);
+        stopLocalMicCaptureForHandle(handle, false);
         if (displayHudController != null) {
             displayHudController.dispose();
         }

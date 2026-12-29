@@ -21,7 +21,8 @@ import {
   CUSTOM_ACCENT_HEX_STORAGE_KEY,
   OinkPalette,
   resolveOinkPalette,
-  SYSTEM_DARK_MODE_STORAGE_KEY
+  SYSTEM_DARK_MODE_STORAGE_KEY,
+  USER_REDUCE_MOTION_STORAGE_KEY
 } from '../deskmate/ThemeTokens';
 import { StudioGlyph } from './StudioGlyph';
 
@@ -80,6 +81,7 @@ export struct DisplayHudOverlay {
   @Prop @Watch('onBoundsChanged') padTop: number = 10;
   @Prop @Watch('onBoundsChanged') padBottom: number = 10;
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
+  @StorageProp(USER_REDUCE_MOTION_STORAGE_KEY) private userReduceMotion: boolean = false;
   @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
   @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
   @StorageProp(ACCENT_PRESET_STORAGE_KEY) private accentPreset: string = 'amber';
@@ -157,6 +159,10 @@ export struct DisplayHudOverlay {
     this.reclampDockedPosition();
   }
 
+  private effectiveReduceMotion(): boolean {
+    return this.reduceMotion || this.userReduceMotion;
+  }
+
   private theme(): OinkPalette {
     return resolveOinkPalette(
       this.appearanceMode,
@@ -228,7 +234,7 @@ export struct DisplayHudOverlay {
     const available: number = this.containerH - this.hudY - this.pillSize() - 8 - bottomSafe - 8;
     if (available < minDesiredHeight) {
       const targetY: number = Math.max(topLimit, Math.min(this.hudY, this.containerH - minDesiredHeight - this.pillSize() - 16 - bottomSafe));
-      if (this.reduceMotion) {
+      if (this.effectiveReduceMotion()) {
         this.hudY = targetY;
       } else {
         this.getUIContext().animateTo(uiSpringAnimateParam(false, 0.28, 0.95), () => {
@@ -316,7 +322,7 @@ export struct DisplayHudOverlay {
       this.maxY(),
       Math.max(this.minYForSide(nextSide), projY)
     );
-    this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.34, 0.85), () => {
+    this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.34, 0.85), () => {
       this.dockSide = nextSide;
       this.hudX = targetX;
       this.hudY = targetY;
@@ -332,7 +338,7 @@ export struct DisplayHudOverlay {
   }
 
   private hudControlTransition(): TransitionEffect {
-    if (this.reduceMotion) {
+    if (this.effectiveReduceMotion()) {
       return TransitionEffect.asymmetric(
         TransitionEffect.OPACITY.animation({ duration: 150, curve: Curve.EaseOut }),
         TransitionEffect.OPACITY.animation({ duration: 110, curve: Curve.EaseOut })
@@ -904,6 +910,155 @@ export struct DisplayHudOverlay {
   }
 
   @Builder
+  private qualityDrawerRow() {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 9 }) {
+        StudioGlyph({ name: 'video', glyphSize: 15, color: '#F4F4F6' })
+        Text('画质与缩放')
+          .fontSize(12.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#F4F4F6')
+          .layoutWeight(1)
+          .textAlign(TextAlign.Start)
+        Text(this.streamQualityPreset === 1 ? '文字清晰' : '标准')
+          .fontSize(10.5)
+          .fontColor('#B8B5AE')
+      }
+      .width('100%')
+      .padding({
+        left: 10,
+        right: 10,
+        top: this.isPhone ? 6.5 : 8,
+        bottom: this.isPhone ? 6.5 : 8
+      })
+    }
+    .width('100%')
+    .backgroundColor('#18FFFFFF')
+    .borderRadius(10)
+    .onClick(() => this.onToggleQualityPreset())
+  }
+
+  @Builder
+  private palmRejectionDrawerRow() {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 9 }) {
+        StudioGlyph({ name: 'edit', glyphSize: 15, color: '#F4F4F6' })
+        Text('仅笔防误触')
+          .fontSize(12.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#F4F4F6')
+          .layoutWeight(1)
+          .textAlign(TextAlign.Start)
+        Text(this.penOnlyMode ? '已开启' : '已关闭')
+          .fontSize(10.5)
+          .fontColor('#B8B5AE')
+      }
+      .width('100%')
+      .padding({
+        left: 10,
+        right: 10,
+        top: this.isPhone ? 6.5 : 8,
+        bottom: this.isPhone ? 6.5 : 8
+      })
+    }
+    .width('100%')
+    .backgroundColor('#18FFFFFF')
+    .borderRadius(10)
+    .onClick(() => this.onTogglePenOnlyMode())
+  }
+
+  @Builder
+  private audioOutputDrawerRow() {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 9 }) {
+        StudioGlyph({
+          name: this.audioPlaybackEnabled ? 'audio' : 'audio-off',
+          glyphSize: 15,
+          color: '#F4F4F6'
+        })
+        Text('音频输出')
+          .fontSize(12.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#F4F4F6')
+          .layoutWeight(1)
+          .textAlign(TextAlign.Start)
+        Text(this.audioPlaybackEnabled ? '开启' : '静音')
+          .fontSize(10.5)
+          .fontColor('#B8B5AE')
+      }
+      .width('100%')
+      .padding({
+        left: 10,
+        right: 10,
+        top: this.isPhone ? 6.5 : 8,
+        bottom: this.isPhone ? 6.5 : 8
+      })
+    }
+    .width('100%')
+    .backgroundColor('#18FFFFFF')
+    .borderRadius(10)
+    .onClick(() => this.onToggleAudioPlayback())
+  }
+
+  @Builder
+  private micMuteDrawerRow() {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 9 }) {
+        StudioGlyph({ name: 'audio-low', glyphSize: 15, color: '#F4F4F6' })
+        Text(this.micMuted ? '恢复麦克风收音' : '静音麦克风')
+          .fontSize(12.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#F4F4F6')
+          .layoutWeight(1)
+          .textAlign(TextAlign.Start)
+        Text(this.micMuted ? '已静音' : '收音中')
+          .fontSize(10.5)
+          .fontColor('#B8B5AE')
+      }
+      .width('100%')
+      .padding({
+        left: 10,
+        right: 10,
+        top: this.isPhone ? 6.5 : 8,
+        bottom: this.isPhone ? 6.5 : 8
+      })
+    }
+    .width('100%')
+    .backgroundColor('#18FFFFFF')
+    .borderRadius(10)
+    .onClick(() => this.onToggleMicMute())
+  }
+
+  @Builder
+  private perfOverlayDrawerRow() {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 9 }) {
+        StudioGlyph({ name: 'performance', glyphSize: 15, color: '#F4F4F6' })
+        Text('性能浮窗')
+          .fontSize(12.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#F4F4F6')
+          .layoutWeight(1)
+          .textAlign(TextAlign.Start)
+        Text(this.showFps ? '显示中' : '已隐藏')
+          .fontSize(10.5)
+          .fontColor('#B8B5AE')
+      }
+      .width('100%')
+      .padding({
+        left: 10,
+        right: 10,
+        top: this.isPhone ? 6.5 : 8,
+        bottom: this.isPhone ? 6.5 : 8
+      })
+    }
+    .width('100%')
+    .backgroundColor('#18FFFFFF')
+    .borderRadius(10)
+    .onClick(() => this.onToggleShowFps())
+  }
+
+  @Builder
   private moreControlsDrawer() {
     Scroll() {
       Column({ space: this.isPhone ? 5 : 6 }) {
@@ -969,35 +1124,11 @@ export struct DisplayHudOverlay {
             .margin({ top: 4 })
             .onClick(() => this.resetHudPrimaryDefaults())
         } else {
-          this.moreDrawerRow(
-            'video',
-            '画质与缩放',
-            this.streamQualityPreset === 1 ? '文字清晰' : '标准',
-            false,
-            () => this.onToggleQualityPreset()
-          )
-          this.moreDrawerRow(
-            'edit',
-            '仅笔防误触',
-            this.penOnlyMode ? '已开启' : '已关闭',
-            false,
-            () => this.onTogglePenOnlyMode()
-          )
-          this.moreDrawerRow(
-            this.audioPlaybackEnabled ? 'audio' : 'audio-off',
-            '音频输出',
-            this.audioPlaybackEnabled ? '开启' : '静音',
-            false,
-            () => this.onToggleAudioPlayback()
-          )
+          this.qualityDrawerRow()
+          this.palmRejectionDrawerRow()
+          this.audioOutputDrawerRow()
           if (this.micActive) {
-            this.moreDrawerRow(
-              'audio-low',
-              this.micMuted ? '恢复麦克风收音' : '静音麦克风',
-              this.micMuted ? '已静音' : '收音中',
-              false,
-              () => this.onToggleMicMute()
-            )
+            this.micMuteDrawerRow()
           }
           if (this.hostSupportsClipboardSync) {
             PasteButton({
@@ -1019,13 +1150,7 @@ export struct DisplayHudOverlay {
                 this.onSendClipboard(result);
               })
           }
-          this.moreDrawerRow(
-            'performance',
-            '性能浮窗',
-            this.showFps ? '显示中' : '已隐藏',
-            false,
-            () => this.onToggleShowFps()
-          )
+          this.perfOverlayDrawerRow()
           this.moreDrawerRow('diagnostics', '连接诊断', '', false, () => {
             this.moreDrawerOpen = false;
             this.onOpenDiagnostics();

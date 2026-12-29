@@ -39,11 +39,75 @@ struct UpdateManagerSecurityTests {
         check(UpdateManager.sanitizeReleaseURL(nil) == UpdateConfig.defaultReleasesURLString, "nil release URL falls back")
 
         check(UpdateManager.isAllowedArtifactURL("https://github.com/SupremacySakura/desk-mate/releases/download/v2.2.0/app.zip"), "github.com allowed")
+        check(UpdateManager.isAllowedArtifactURL("https://GITHUB.COM/SupremacySakura/desk-mate/releases/download/v2.2.0/app.zip"), "case-insensitive github.com allowed")
         check(UpdateManager.isAllowedArtifactURL("https://objects.githubusercontent.com/some/path"), "objects.githubusercontent.com allowed")
         check(UpdateManager.isAllowedArtifactURL("https://release-assets.githubusercontent.com/some/path"), "release-assets.githubusercontent.com allowed")
-        check(!UpdateManager.isAllowedArtifactURL("http://github.com/SupremacySakura/desk-mate/app.zip"), "http artifact rejected")
+        check(!UpdateManager.isAllowedArtifactURL("http://github.com/SupremacySakura/desk-mate/releases/download/v2.2.0/app.zip"), "http artifact rejected")
+        check(!UpdateManager.isAllowedArtifactURL("https://github.com/other/repo/releases/download/v2.2.0/app.zip"), "other repo github.com artifact rejected")
+        check(!UpdateManager.isAllowedArtifactURL("https://github.com/SupremacySakura/desk-mate/archive/refs/tags/v2.2.0.zip"), "non-releases github.com path rejected")
+        check(!UpdateManager.isAllowedArtifactURL("https://github.com/SupremacySakura/desk-mate/releases/../other/app.zip"), "path traversal artifact rejected")
+        check(!UpdateManager.isAllowedArtifactURL("https://user:pass@github.com/SupremacySakura/desk-mate/releases/download/v2.2.0/app.zip"), "userinfo artifact rejected")
         check(!UpdateManager.isAllowedArtifactURL("https://evil.example/app.zip"), "evil host rejected")
         check(!UpdateManager.isAllowedArtifactURL("https://github.com/a b.zip"), "whitespace artifact rejected")
+
+        // Redirect validation parity tests (B7B-03)
+        let allowedReleaseRedirect = URL(string: "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.2/app.zip")!
+        let allowedUpperHostRedirect = URL(string: "https://GITHUB.COM/SupremacySakura/desk-mate/releases/download/v2.5.2/app.zip")!
+        let allowedObjectsRedirect = URL(string: "https://objects.githubusercontent.com/github-production-release-asset/app.zip")!
+        let allowedAssetsRedirect = URL(string: "https://release-assets.githubusercontent.com/github-production-release-asset/app.zip")!
+        let allowedMirrorRedirect = URL(string: "https://ghfast.top/https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.2/app.zip")!
+        let httpDowngradeGitHub = URL(string: "http://github.com/SupremacySakura/desk-mate/releases/download/v2.5.2/app.zip")!
+        let httpDowngradeObjects = URL(string: "http://objects.githubusercontent.com/app.zip")!
+        let httpDowngradeMirror = URL(string: "http://ghfast.top/app.zip")!
+        let evilHostRedirect = URL(string: "https://evil.example/app.zip")!
+        let otherRepoRedirect = URL(string: "https://github.com/other/repo/releases/download/v1.0.0/app.zip")!
+        let traversalRedirect = URL(string: "https://github.com/SupremacySakura/desk-mate/releases/%2e%2e/other/app.zip")!
+
+        check(UpdateManager.isAllowedRedirectURL(allowedReleaseRedirect, configuredMirrorPrefix: nil), "valid github.com releases redirect accepted")
+        check(UpdateManager.isAllowedRedirectURL(allowedUpperHostRedirect, configuredMirrorPrefix: nil), "case-insensitive github.com releases redirect accepted")
+        check(UpdateManager.isAllowedRedirectURL(allowedObjectsRedirect, configuredMirrorPrefix: nil), "objects.githubusercontent.com redirect accepted")
+        check(UpdateManager.isAllowedRedirectURL(allowedAssetsRedirect, configuredMirrorPrefix: nil), "release-assets.githubusercontent.com redirect accepted")
+        check(UpdateManager.isAllowedRedirectURL(allowedMirrorRedirect, configuredMirrorPrefix: "https://ghfast.top"), "configured https mirror redirect accepted")
+        check(!UpdateManager.isAllowedRedirectURL(allowedMirrorRedirect, configuredMirrorPrefix: nil), "unconfigured mirror redirect rejected")
+        check(!UpdateManager.isAllowedRedirectURL(allowedMirrorRedirect, configuredMirrorPrefix: "http://ghfast.top"), "http mirror config does not allow redirect")
+        check(!UpdateManager.isAllowedRedirectURL(httpDowngradeGitHub, configuredMirrorPrefix: nil), "HTTPS->HTTP github downgrade rejected")
+        check(!UpdateManager.isAllowedRedirectURL(httpDowngradeObjects, configuredMirrorPrefix: nil), "HTTPS->HTTP objects downgrade rejected")
+        check(!UpdateManager.isAllowedRedirectURL(httpDowngradeMirror, configuredMirrorPrefix: "https://ghfast.top"), "HTTPS->HTTP mirror downgrade rejected")
+        check(!UpdateManager.isAllowedRedirectURL(evilHostRedirect, configuredMirrorPrefix: "https://ghfast.top"), "arbitrary third-party redirect rejected")
+        check(!UpdateManager.isAllowedRedirectURL(otherRepoRedirect, configuredMirrorPrefix: nil), "other repo github redirect rejected")
+        check(!UpdateManager.isAllowedRedirectURL(traversalRedirect, configuredMirrorPrefix: nil), "encoded path traversal redirect rejected")
+
+        // Verify URLSessionDownloadDelegate redirect callback enforces the policy
+        let suiteName = "dev.deskmate.update_manager_redirect.\(UUID().uuidString)"
+        if let defaults = UserDefaults(suiteName: suiteName) {
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            let mgr = UpdateManager(defaults: defaults)
+            mgr.setMirrorPrefix("https://ghfast.top")
+            let dummySession = URLSession(configuration: .ephemeral)
+            defer { dummySession.invalidateAndCancel() }
+            let dummyTask = dummySession.dataTask(with: allowedReleaseRedirect)
+            let resp302 = HTTPURLResponse(url: allowedReleaseRedirect, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: nil)!
+
+            var blockedResult: URLRequest? = URLRequest(url: allowedReleaseRedirect)
+            mgr.urlSession(dummySession, task: dummyTask, willPerformHTTPRedirection: resp302, newRequest: URLRequest(url: evilHostRedirect)) { req in
+                blockedResult = req
+            }
+            check(blockedResult == nil, "delegate refuses third-party redirect")
+
+            var downgradeResult: URLRequest? = URLRequest(url: allowedReleaseRedirect)
+            mgr.urlSession(dummySession, task: dummyTask, willPerformHTTPRedirection: resp302, newRequest: URLRequest(url: httpDowngradeGitHub)) { req in
+                downgradeResult = req
+            }
+            check(downgradeResult == nil, "delegate refuses HTTPS->HTTP downgrade")
+
+            var mirrorResult: URLRequest? = nil
+            mgr.urlSession(dummySession, task: dummyTask, willPerformHTTPRedirection: resp302, newRequest: URLRequest(url: allowedMirrorRedirect)) { req in
+                mirrorResult = req
+            }
+            check(mirrorResult?.url == allowedMirrorRedirect, "delegate allows configured HTTPS mirror redirect")
+        } else {
+            check(false, "failed to create isolated UserDefaults suite for redirect delegate test")
+        }
     }
 
     static func testSchedulerTimelinessAndBackoff() {

@@ -555,7 +555,47 @@ def verify_static_hygiene() -> None:
     if "Text('键鼠')" in hud_src:
         raise AssertionError("DisplayHudOverlay.ets must not use shortened label Text('键鼠')")
 
-    print("PASS [hygiene] Zero platform imports, zero any/unknown, zero emojis, 4 HarmonyOS modes (no input_share) verified")
+    # B5-05: DisplayHudOverlay must read dynamic toggle state directly inside reactive
+    # builders instead of passing dynamic primitives by value to moreDrawerRow().
+    hud_no_comments = re.sub(r"//[^\n]*", "", hud_src)
+    drawer_match = re.search(
+        r"private\s+moreControlsDrawer\s*\(\s*\)\s*\{(.*?)\n  \}",
+        hud_no_comments,
+        re.DOTALL,
+    )
+    if not drawer_match:
+        raise AssertionError("DisplayHudOverlay.ets moreControlsDrawer() not found")
+    drawer_body = drawer_match.group(1)
+    for call_match in re.finditer(r"this\.moreDrawerRow\s*\((.*?)\)", drawer_body, re.DOTALL):
+        args_text = call_match.group(1)
+        if re.search(r"\bthis\.(?:streamQualityPreset|penOnlyMode|audioPlaybackEnabled|micMuted|showFps)\b", args_text):
+            raise AssertionError(
+                "DisplayHudOverlay.ets moreDrawerRow() must not capture dynamic toggle state by value: "
+                + args_text.strip()
+            )
+    for helper in (
+        "qualityDrawerRow",
+        "palmRejectionDrawerRow",
+        "audioOutputDrawerRow",
+        "micMuteDrawerRow",
+        "perfOverlayDrawerRow",
+    ):
+        if f"this.{helper}()" not in drawer_body:
+            raise AssertionError(f"DisplayHudOverlay.ets moreControlsDrawer() missing reactive row {helper}()")
+
+    # B7A-03: DisplayHudOverlay must wire USER_REDUCE_MOTION_STORAGE_KEY alongside system reduceMotion.
+    if "USER_REDUCE_MOTION_STORAGE_KEY" not in hud_no_comments:
+        raise AssertionError("DisplayHudOverlay.ets missing USER_REDUCE_MOTION_STORAGE_KEY binding")
+    if not re.search(r"@StorageProp\(USER_REDUCE_MOTION_STORAGE_KEY\)\s+private\s+userReduceMotion\s*:", hud_no_comments):
+        raise AssertionError("DisplayHudOverlay.ets missing @StorageProp(USER_REDUCE_MOTION_STORAGE_KEY) userReduceMotion")
+    if "private effectiveReduceMotion(): boolean" not in hud_no_comments:
+        raise AssertionError("DisplayHudOverlay.ets missing effectiveReduceMotion() helper")
+    if "this.reduceMotion || this.userReduceMotion" not in hud_no_comments:
+        raise AssertionError("DisplayHudOverlay.ets effectiveReduceMotion() must combine reduceMotion and userReduceMotion")
+    if re.search(r"\bthis\.reduceMotion\b(?!\s*\|\|)", hud_no_comments):
+        raise AssertionError("DisplayHudOverlay.ets must use this.effectiveReduceMotion() everywhere instead of raw this.reduceMotion")
+
+    print("PASS [hygiene] Zero platform imports, zero any/unknown, zero emojis, 4 HarmonyOS modes (no input_share), HUD reactivity & userReduceMotion verified")
 
 
 def main() -> int:

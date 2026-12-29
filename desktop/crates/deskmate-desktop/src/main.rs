@@ -4,8 +4,8 @@
 )]
 
 use deskmate_app::{
-    default_config_v2_path, load_or_import_config_v2, perf_panel_size, AppState, ConfigV2,
-    ConfigWriter, HostStateSnapshot, SettingsSection,
+    config::load_config_v2_with_outcome, default_config_v2_path, perf_panel_size, AppState,
+    ConfigV2, ConfigWriter, HostStateSnapshot, SettingsSection,
 };
 #[cfg(feature = "native-shim")]
 use deskmate_platform::NativeHostBackend;
@@ -130,11 +130,19 @@ fn main() {
         (None, ConfigV2::default())
     } else {
         let path = default_config_v2_path();
-        let cfg = path
-            .as_deref()
-            .map(load_or_import_config_v2)
-            .unwrap_or_default();
-        (path, cfg)
+        if let Some(p) = path.as_deref() {
+            let outcome = load_config_v2_with_outcome(p);
+            for warning in outcome.warnings {
+                eprintln!("{warning}");
+            }
+            if outcome.allow_overwrite {
+                (path, outcome.config)
+            } else {
+                (None, outcome.config)
+            }
+        } else {
+            (None, ConfigV2::default())
+        }
     };
 
     let assets = QuietGlyphAssets::new();

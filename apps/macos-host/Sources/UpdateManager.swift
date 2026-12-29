@@ -312,6 +312,30 @@ private struct DecodedManifest: Decodable {
     let artifacts: [String: Artifact]
 }
 
+private final class RedirectGuardDelegate: NSObject, URLSessionTaskDelegate {
+    private let configuredMirrorPrefix: String?
+
+    init(configuredMirrorPrefix: String?) {
+        self.configuredMirrorPrefix = configuredMirrorPrefix
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let nextURL = request.url,
+              UpdateManager.isAllowedRedirectURL(nextURL, configuredMirrorPrefix: configuredMirrorPrefix) else {
+            NSLog("DeskMate: blocked disallowed update redirect to %@", request.url?.absoluteString ?? "<nil>")
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+}
+
 final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     static let autoCheckPref = "autoCheckUpdates"
     static let mirrorPrefixPref = "updateMirrorPrefix"
@@ -322,7 +346,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     var onNewVersionToNotify: ((String, String, @escaping (Bool) -> Void) -> Void)?
 
     private let defaults: UserDefaults
-    private let urlSession: URLSession
+    private let injectedURLSession: URLSession?
     private let manifestURLStringOverride: String?
     private let manifestPublicKeyHex: String
     private let nowProvider: () -> TimeInterval
@@ -346,7 +370,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
 
     init(
         defaults: UserDefaults = .standard,
-        urlSession: URLSession = .shared,
+        urlSession: URLSession? = nil,
         manifestURLStringOverride: String? = nil,
         currentVersionOverride: String? = nil,
         manifestPublicKeyHex: String = UpdateConfig.publicKeyHex,
@@ -356,7 +380,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         }
     ) {
         self.defaults = defaults
-        self.urlSession = urlSession
+        self.injectedURLSession = urlSession
         self.manifestURLStringOverride = manifestURLStringOverride
         self.manifestPublicKeyHex = manifestPublicKeyHex
         self.nowProvider = nowProvider
@@ -665,6 +689,12 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         return state.currentVersion
     }
 
+    private func currentMirrorPrefix() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return state.mirrorPrefix
+    }
+
     func openReleasesPage() {
         let target = snapshot().releaseURL
         guard let url = URL(string: target) else { return }
@@ -718,7 +748,25 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                 var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
                 request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
                 request.setValue("DeskMate-macOS-Host/\(snap.currentVersion)", forHTTPHeaderField: "User-Agent")
-                let (data, response) = try await self.urlSession.data(for: request)
+                let session: URLSession
+                let ownsSession: Bool
+                if let injected = self.injectedURLSession {
+                    session = injected
+                    ownsSession = false
+                } else {
+                    let config = URLSessionConfiguration.ephemeral
+                    config.timeoutIntervalForRequest = 20
+                    config.timeoutIntervalForResource = 60
+                    let delegate = RedirectGuardDelegate(configuredMirrorPrefix: snap.mirrorPrefix)
+                    session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+                    ownsSession = true
+                }
+                defer {
+                    if ownsSession {
+                        session.finishTasksAndInvalidate()
+                    }
+                }
+                let (data, response) = try await session.data(for: request)
                 guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                     let code = (response as? HTTPURLResponse)?.statusCode ?? -1
                     throw NSError(domain: "DeskMateUpdate", code: code, userInfo: [
@@ -1111,6 +1159,19 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         }
     }
 
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let nextURL = request.url,
+              Self.isAllowedRedirectURL(nextURL, configuredMirrorPrefix: currentMirrorPrefix()) else {
+            NSLog("DeskMate: blocked disallowed update redirect to %@", request.url?.absoluteString ?? "<nil>")
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error {
             finishDownload(.failure(error), session: session)
@@ -1179,16 +1240,82 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         return raw
     }
 
+    private static func hasUnsafePathSegment(_ raw: String) -> Bool {
+        if raw.contains("\\") {
+            return true
+        }
+        guard let schemeRange = raw.range(of: "://") else {
+            return true
+        }
+        let rest = raw[schemeRange.upperBound...]
+        guard let pathStart = rest.firstIndex(of: "/") else {
+            return false
+        }
+        var path = rest[pathStart...]
+        if let end = path.firstIndex(where: { $0 == "?" || $0 == "#" }) {
+            path = path[..<end]
+        }
+        let lower = path.lowercased()
+        return lower.contains("/../") || lower.hasSuffix("/..") || lower.contains("%2e%2e")
+    }
+
+    private static func hasAllowedGitHubReleasesPrefix(_ raw: String) -> Bool {
+        let hostPrefix = "https://github.com"
+        guard raw.lowercased().hasPrefix(hostPrefix),
+              let prefixEnd = raw.index(raw.startIndex, offsetBy: hostPrefix.count, limitedBy: raw.endIndex) else {
+            return false
+        }
+        let normalized = hostPrefix + raw[prefixEnd...]
+        return normalized.hasPrefix(UpdateConfig.allowedReleasesURLPrefix)
+    }
+
     static func isAllowedArtifactURL(_ raw: String) -> Bool {
-        guard raw.hasPrefix("https://"),
+        guard raw.lowercased().hasPrefix("https://"),
               !hasControlOrWhitespace(raw),
+              !hasUnsafePathSegment(raw),
               let url = URL(string: raw),
-              url.scheme == "https",
+              url.scheme?.lowercased() == "https",
+              url.user == nil,
+              url.password == nil,
+              url.port == nil,
               let host = url.host?.lowercased(),
               UpdateConfig.allowedArtifactHosts.contains(host) else {
             return false
         }
+        if host == "github.com" {
+            return hasAllowedGitHubReleasesPrefix(raw)
+        }
         return true
+    }
+
+    static func isAllowedRedirectURL(_ url: URL, configuredMirrorPrefix: String?) -> Bool {
+        let raw = url.absoluteString
+        guard url.scheme?.lowercased() == "https",
+              raw.lowercased().hasPrefix("https://"),
+              !hasControlOrWhitespace(raw),
+              !hasUnsafePathSegment(raw),
+              url.user == nil,
+              url.password == nil,
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return false
+        }
+        if host == "github.com" {
+            return url.port == nil && hasAllowedGitHubReleasesPrefix(raw)
+        }
+        if host == "objects.githubusercontent.com" || host == "release-assets.githubusercontent.com" {
+            return true
+        }
+        if let configuredMirrorPrefix,
+           isValidMirrorPrefix(configuredMirrorPrefix) {
+            let trimmed = configuredMirrorPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let mirrorHost = URL(string: trimmed)?.host?.lowercased(),
+               !mirrorHost.isEmpty,
+               mirrorHost == host {
+                return true
+            }
+        }
+        return false
     }
 
     static func applyMirrorPrefix(_ url: String, mirrorPrefix: String) -> String {

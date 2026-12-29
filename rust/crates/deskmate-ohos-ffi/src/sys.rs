@@ -857,6 +857,7 @@ pub mod mock {
     pub struct MockAvBufferState {
         pub data: Vec<u8>,
         pub attr: OH_AVCodecBufferAttr,
+        pub fail_next_set_attr_with: Option<OH_AVErrCode>,
     }
 
     #[derive(Debug, Clone)]
@@ -981,6 +982,7 @@ pub mod mock {
             MockAvBufferState {
                 data: vec![0u8; capacity],
                 attr: OH_AVCodecBufferAttr::default(),
+                fail_next_set_attr_with: None,
             },
         );
         handle as *mut OH_AVBuffer
@@ -1764,6 +1766,9 @@ mod platform {
         let Some(buf) = reg.buffers.get_mut(&(buffer as usize)) else {
             return AV_ERR_INVALID_VAL;
         };
+        if let Some(err) = buf.fail_next_set_attr_with.take() {
+            return err;
+        }
         buf.attr = *attr;
         AV_ERR_OK
     }

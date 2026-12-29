@@ -275,7 +275,7 @@ fn usb_socketpair_loopback_full_session_and_snapshot_parity() {
     let aud_state = Arc::new(Mutex::new(SharedAudioState::default()));
     let mic_state = Arc::new(Mutex::new(SharedMicState::default()));
 
-    let mut rt = MobileSessionRuntime::new(
+    let rt = MobileSessionRuntime::new(
         MockVideoDecoder(Arc::clone(&dec_state)),
         MockAudioOutput(Arc::clone(&aud_state)),
         MockMicCapturer(Arc::clone(&mic_state)),
@@ -929,7 +929,7 @@ impl LanTransportConnector for MockLanConnector {
 #[test]
 fn pluggable_lan_connector_lifecycle_and_stats() {
     let dec_state = Arc::new(Mutex::new(SharedDecoderState::default()));
-    let mut rt = MobileSessionRuntime::new(
+    let rt = MobileSessionRuntime::new(
         MockVideoDecoder(Arc::clone(&dec_state)),
         MockAudioOutput::default(),
         MockMicCapturer::default(),
@@ -1315,7 +1315,7 @@ fn real_loopback_lan_e2e_discover_probe_pair_stream_trust_and_fast_stop() {
 
     // 3. Connect MobileSessionRuntime with real TransportLanConnector (loopback enabled for test).
     let dec_state = Arc::new(Mutex::new(SharedDecoderState::default()));
-    let mut rt = MobileSessionRuntime::new(
+    let rt = MobileSessionRuntime::new(
         MockVideoDecoder(Arc::clone(&dec_state)),
         MockAudioOutput::default(),
         MockMicCapturer::default(),
@@ -1443,7 +1443,7 @@ fn start_lan_preempts_usb_without_blocking_or_clobbering() {
 
     let (host_fd, device_fd) = socket_helpers::make_socketpair();
     let dec_state = Arc::new(Mutex::new(SharedDecoderState::default()));
-    let mut rt = MobileSessionRuntime::new(
+    let rt = MobileSessionRuntime::new(
         MockVideoDecoder(Arc::clone(&dec_state)),
         MockAudioOutput::default(),
         MockMicCapturer::default(),
@@ -1637,7 +1637,7 @@ fn real_loopback_lan_auto_reconnects_after_unexpected_disconnect() {
     );
 
     let dec_state = Arc::new(Mutex::new(SharedDecoderState::default()));
-    let mut rt = MobileSessionRuntime::new(
+    let rt = MobileSessionRuntime::new(
         MockVideoDecoder(Arc::clone(&dec_state)),
         MockAudioOutput::default(),
         MockMicCapturer::default(),
@@ -1708,7 +1708,7 @@ fn real_loopback_lan_reconnect_preserves_qr_non_default_port() {
     );
 
     let dec_state = Arc::new(Mutex::new(SharedDecoderState::default()));
-    let mut rt = MobileSessionRuntime::new(
+    let rt = MobileSessionRuntime::new(
         MockVideoDecoder(Arc::clone(&dec_state)),
         MockAudioOutput::default(),
         MockMicCapturer::default(),
@@ -1847,7 +1847,7 @@ fn lan_auto_reconnect_clears_qr_preserves_port_and_respects_non_retryable() {
 
     let seen = Arc::new(Mutex::new(Vec::new()));
     let dec_state = Arc::new(Mutex::new(SharedDecoderState::default()));
-    let mut rt = MobileSessionRuntime::new(
+    let rt = MobileSessionRuntime::new(
         MockVideoDecoder(Arc::clone(&dec_state)),
         MockAudioOutput::default(),
         MockMicCapturer::default(),

@@ -37,20 +37,20 @@
 | B4-04 | `VirtualDisplayManager::create_display()` 在 `managed_.emplace()` 前短暂解锁 | **P1** / 高可信风险 | `apps/windows-host/src/virtual_display.cpp:1611,1636,3164-3176` | 已先登记再启动保活并加代际与并发回归单测（`ctest` + 远程 MSVC 全编通过）；待真机并发压测 | 待验证 |
 | B4-05 | `updater.cpp` 忽略 `temp_directory_path(ec)` 错误误删/写入 CWD 相对路径 | **P1** / 高可信风险 | `apps/windows-host/src/updater.cpp:1408-1414` | 已抽取 `resolve_update_work_dir` 判空/判绝对路径并补回归单测（`ctest` + 远程 MSVC 通过） | 已关闭 |
 | B4-06 | `touchbar_coordinator.cpp` 无 `try/catch` 调用抛异常 `temp_directory_path()` 致闪退 | **P1** / 高可信风险 | `apps/windows-host/src/touchbar_coordinator.cpp:319-332` | 已改用非抛出 `temp_directory_path(ec)` 并保护空缓存路径，通过远程 MSVC 全编 | 已关闭 |
-| B5-01 | OHOS `OH_VideoDecoder` 队列超限或瞬时 push 报错永久泄漏缓冲索引 | **P1** / 高可信风险 | `rust/crates/deskmate-ohos-ffi/src/video_decoder.rs:324-327,413-460,548-552` | Wave 2B 修复缓冲归还/恢复并补单测 | 待修复 |
-| B5-02 | OHOS 解码器重开未清零累计帧计数导致 `DisplayTransitionState` 提前撤除遮罩 | **P1** / 高可信风险 | `deskmate-ohos-ffi/src/video_decoder.rs`, `DisplayTransitionState.ets:576-620` | Wave 2B 修复增量/基线判定并补契约测试 | 待修复 |
-| B5-03 | OHOS `ControlCommand::Flush` 未清空已入队旧 `inner.events` | **P1** / 高可信风险 | `rust/crates/deskmate-ohos-ffi/src/video_decoder.rs:518-568` | Wave 2B 清空旧事件并补单测 | 待修复 |
-| B5-04 | OHOS NAPI `SurfaceDestroyed` 未加锁及 `CleanupRuntime` 裸指针竞态 | **P1** / 待验证 | `apps/harmonyos-client/entry/src/main/cpp/napi_init.cpp:54-61,849-862,1188-1196` | Wave 2B 统一加锁保护 | 待修复 |
-| B6-01 | Android `surfaceDestroyed` 150ms 超时提前返回致 MediaCodec 向已毁 Surface 渲染 | **P1** / 高可信风险 | `runtime.rs:51,1624-1645`, `MainActivity.java:5867-5870` | Wave 2B 联动 B1-06 序列确认与加宽/同步退出 | 待修复 |
-| B6-02 | Android `AudioPlayer::push` 自动重开失败一次后永久清零采样率致永久失声 | **P1** / 高可信风险 | `rust/crates/deskmate-android-ffi/src/audio_player.rs:279-375` | Wave 2B 保留目标格式、加退避重开并补单测 | 待修复 |
-| B6-03 | Android `jni_bridge` 单锁阻塞 UI 线程 `snapshot()`/`touchFrame()` | **P1** / 高可信风险 | `rust/crates/deskmate-android-ffi/src/jni_bridge.rs:162-212` | Wave 2B 拆锁或异步化慢停机路径 | 待修复 |
-| B6-04 | `stopSessionForHandle` 先关借用 fd 再 join USB worker（POSIX fd 复用窗口） | **P1** / 待验证 | `MainActivity.java:5841-5845`, `fd_byte_io.rs:335-341` | Phase 3 结合压测评估设计权衡 | 待调查 |
-| B7A-01 | 桌面 `ConfigV2` v2.4→v2.5 迁移函数生产零调用且损坏配置会被 `ConfigWriter` 覆盖 | **P1** / 高可信风险 | `desktop/crates/deskmate-app/src/migration.rs`, `config.rs`, `main.rs` | Wave 2B 接入启动迁移与损坏备份保护 | 待修复 |
-| B7B-01 | Tag 发布绕过 CI 门禁且 Windows 发布流零测试、无构建前版本校验 | **P1** / 高可信风险 | `.github/workflows/release-macos.yml`, `release-windows.yml` | Wave 2B/Phase 6 加门禁与测试步骤 | 待修复 |
-| B7B-02 | Windows 发布流下载 `llvm-mingw` 无 SHA-256 校验且与远程构建机漂移 | **P1** / 高可信风险 | `.github/workflows/release-windows.yml:57-64`, `scripts/build-windows-remote.sh:28` | Wave 2B 固定校验和并对齐版本 | 待修复 |
-| B7B-03 | macOS `UpdateManager.swift` 未校验 HTTP 重定向与 `github.com` 仓库路径前缀 | **P1** / 高可信风险 | `apps/macos-host/Sources/UpdateManager.swift:721,1037-1046,1182-1192` | Wave 2B 加重定向代理与白名单单测 | 待修复 |
+| B5-01 | OHOS `OH_VideoDecoder` 队列超限或瞬时 push 报错永久泄漏缓冲索引 | **P1** / 高可信风险 | `rust/crates/deskmate-ohos-ffi/src/video_decoder.rs:324-327,413-460,548-552` | 已在 `fix/phase2-wave2b-mobile-ci-config` 修复（超限/push 报错触发恢复、`SetBufferAttr` 报错归还槽位）并补 4 项单测；待鸿蒙真机长稳复测 | 待验证 |
+| B5-02 | OHOS 解码器重开未清零累计帧计数导致 `DisplayTransitionState` 提前撤除遮罩 | **P1** / 高可信风险 | `deskmate-ohos-ffi/src/video_decoder.rs`, `DisplayTransitionState.ets:576-620` | 已修复 `hasNewCounterAfterReopen` 同时兼容累计与归零计数器，补 ArkTS 契约测试（8/8 通过）；待鸿蒙真机切模式/旋转复测 | 待验证 |
+| B5-03 | OHOS `ControlCommand::Flush` 未清空已入队旧 `inner.events` | **P1** / 高可信风险 | `rust/crates/deskmate-ohos-ffi/src/video_decoder.rs:518-568` | 已在 Flush 分支清空 `inner.events` 并补回归单测（`make test` 通过） | 已关闭 |
+| B5-04 | OHOS NAPI `SurfaceDestroyed` 未加锁及 `CleanupRuntime` 裸指针竞态 | **P1** / 待验证 | `apps/harmonyos-client/entry/src/main/cpp/napi_init.cpp:54-61,849-862,1188-1196` | 已统一锁序 `g_surface_mutex -> g_runtime_mutex` 并加 `g_runtime_shutting_down` 与 `g_surface_generation` 守卫；待 DevEco NDK 构建与真机复测 | 待验证 |
+| B6-01 | Android `surfaceDestroyed` 150ms 超时提前返回致 MediaCodec 向已毁 Surface 渲染 | **P1** / 高可信风险 | `runtime.rs:51,1624-1645`, `MainActivity.java:5867-5870` | 已联动 `B1-06` 引入单调 `surface_detach_req` 序列确认并提至 500ms，补交错 detach 单测（`make test` 通过）；待真机切后台/旋转复测 | 待验证 |
+| B6-02 | Android `AudioPlayer::push` 自动重开失败一次后永久清零采样率致永久失声 | **P1** / 高可信风险 | `rust/crates/deskmate-android-ffi/src/audio_player.rs:279-375` | 已保留目标采样率/声道并加 250ms 重开退避冷却，补回归单测（`android_media_tests` 16/16 通过）；待蓝牙/来电真机复测 | 待验证 |
+| B6-03 | Android `jni_bridge` 单锁阻塞 UI 线程 `snapshot()`/`touchFrame()` | **P1** / 高可信风险 | `rust/crates/deskmate-android-ffi/src/jni_bridge.rs:162-212` | 已将 `MobileSessionRuntime` 生命周期 worker 封装 `Mutex` 改 `&self`，`jni_bridge` 改 `AndroidHandleSlot(RwLock<Option<Arc>>)` 并补并发单测与 `aarch64-linux-android` 交叉 check | 待验证 |
+| B6-04 | `stopSessionForHandle` 先关借用 fd 再 join USB worker（POSIX fd 复用窗口） | **P1** / 待验证 | `MainActivity.java:5841-5845`, `fd_byte_io.rs:335-341` | Phase 3 结合插拔压测评估设计权衡 | 待调查 |
+| B7A-01 | 桌面 `ConfigV2` v2.4→v2.5 迁移函数生产零调用且损坏配置会被 `ConfigWriter` 覆盖 | **P1** / 高可信风险 | `desktop/crates/deskmate-app/src/migration.rs`, `config.rs`, `main.rs` | 已接入 `load_config_v2_with_outcome()` 自动无损迁移、备份损坏配置至 `.corrupt.json` 并补单测（`desktop` 83/83 通过） | 已关闭 |
+| B7B-01 | Tag 发布绕过 CI 门禁且 Windows 发布流零测试、无构建前版本校验 | **P1** / 高可信风险 | `.github/workflows/release-macos.yml`, `release-windows.yml` | 已在 `release-windows.yml` 补齐构建前版本校验与 Rust+Windows `ctest` 门禁（YAML 通过）；Tag→CI 联动门禁留 Phase 6 收尾 | 待验证 |
+| B7B-02 | Windows 发布流下载 `llvm-mingw` 无 SHA-256 校验且与远程构建机漂移 | **P1** / 高可信风险 | `.github/workflows/release-windows.yml:57-64`, `scripts/build-windows-remote.sh:28` | 已通过 GitHub Releases API 实测核验并固定 `llvm-mingw-20261215` SHA-256（远程构建机 `20261117` 升级另择维护窗） | 已关闭 |
+| B7B-03 | macOS `UpdateManager.swift` 未校验 HTTP 重定向与 `github.com` 仓库路径前缀 | **P1** / 高可信风险 | `apps/macos-host/Sources/UpdateManager.swift:721,1037-1046,1182-1192` | 已加 `RedirectGuardDelegate`、路径穿越/仓库前缀校验与 18 项安全单测（`macOS test & app-test` 通过） | 已关闭 |
 | B7B-04 | 缺少 Android 正式包 / HarmonyOS HAP / `update-manifest.json` 自动化校验流程 | **P1** / 高可信风险 | `.github/workflows/`, `release-checklist.md` | Phase 6 补齐校验流与发布指引 | 待修复 |
-| P2-汇总 | 共 50 项 P2（含鸿蒙 HUD `@Builder` 冻结 `B5-05`、Android Manifest 误标 `usb.host` `B6-10`、`V-001` 剩余 7 脚本 `B7B-07`、`c96faf0` 4 Hz 空闲诊断 `B3-10` 等） | **P2** / 见归档 | 见 [Phase 1 体检归档](audits/phase1-v2.5.2.md) | 按 Phase 2B–Phase 6 分批治理 | 待修复 |
+| P2-汇总 | Wave 2B 已顺带修复 6 项高优 P2：`B5-05`（鸿蒙 HUD `@Builder` 冻结）、`B7A-03`（鸿蒙 HUD `userReduceMotion`）、`B6-06`（Android `VideoDecoder::flush` 竞态）、`B6-09`（`onDestroy` 提前清零 `nativeHandle`）、`B6-10`（`AndroidManifest` `usb.accessory`）、`B7B-07`（8/8 鸿蒙脚本入 CI + APK glob） | **P2** / 见归档 | 剩余 P2 见 [Phase 1 体检归档](audits/phase1-v2.5.2.md) | 进入 Phase 3（连接可靠性与异常恢复）及 Phase 4–6 分批治理 | 进行中 |
 
 ## 访谈已查证的待办线索
 
@@ -58,7 +58,7 @@
 
 | 编号 | 线索与事实 | 来源 | 后续动作 | 当前限制 |
 |---|---|---|---|---|
-| V-001 | HarmonyOS 8 个 ArkTS 契约脚本仅 1 个（`run_mobile_workspace_arkts_test.py`，`0539fb1` 引入）在主 CI 执行，其余 7 个未入 CI | `apps/harmonyos-client/tests/`、`.github/workflows/ci.yml` | **已实测 8/8 本地全通过**，均仅依赖 `python3` + `node`，计划在 Wave 2B / Phase 6 全部纳入 Ubuntu CI | 尚未写入 `.github/workflows/ci.yml` |
+| V-001 | HarmonyOS 8 个 ArkTS 契约脚本此前仅 1 个在主 CI 执行 | `apps/harmonyos-client/tests/`、`.github/workflows/ci.yml` | **已闭环（Wave 2B）**：`.github/workflows/ci.yml` 已配置 Node 20 并循环执行全部 8 个 `run_*.py`（`count >= 8` 断言），本地 8/8 全通过 | 待下次 GitHub Actions CI 实跑复核 |
 | V-002 | v2.5.1 与其前一提交的主 CI 中 macOS 任务因 Runner 容量未执行；`ci.yml` 仍并发调度 2 个 `macos-15` 任务 | GitHub Actions `52283747645`、`52281378003`、`.github/workflows/ci.yml` | **已在本地针对 `v2.5.2` 补齐 `make -C apps/macos-host test` 与 `app-test`（全通过）**；后续评估合并 CI macOS job | GitHub Actions 在线运行状态待下次 PR/Push 复核 |
 | V-003 | Android 的 Host 组合、压感笔与四端 AOA HID 尚未形成全组合真机证明 | 各端 README、`docs/verification.md` | 在[测试矩阵](test-matrix.md)记录实际设备与结果 | 无可用设备时标未测，不借文档推断 |
 | V-004 | 应用市场实际可安装的 HarmonyOS 版本需与 GitHub 版本分开记录 | README 与 Release 状态 | 已核实 `v2.5.0→v2.5.2` 线缆协议零变更（`K_WIRE_VERSION = 1`）；跨版本实测前仍需确认商店在售版本 | 当前未查询商店状态 |

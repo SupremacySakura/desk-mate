@@ -6,12 +6,71 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 pub const CONFIG_V2_BACKUP_FILENAME: &str = "config-v2.backup-pre-2.5.json";
+pub const CONFIG_V2_CORRUPT_FILENAME: &str = "config-v2.corrupt.json";
 
 /// Returns the non-destructive pre-2.5 backup path beside `config-v2.json`.
 pub fn backup_path_for_config_v2(target_path: &Path) -> PathBuf {
     target_path.with_file_name(CONFIG_V2_BACKUP_FILENAME)
+}
+
+/// Returns the default preserved-copy path for a corrupted `config-v2.json`.
+pub fn corrupt_path_for_config_v2(target_path: &Path) -> PathBuf {
+    target_path.with_file_name(CONFIG_V2_CORRUPT_FILENAME)
+}
+
+/// Result of loading/migrating/recovering `config-v2.json` on startup.
+#[derive(Debug, Clone)]
+pub struct ConfigLoadOutcome {
+    pub config: ConfigV2,
+    pub warnings: Vec<String>,
+    /// False when the original file could not be safely backed up or preserved,
+    /// so `ConfigWriter` must not overwrite `target_path`.
+    pub allow_overwrite: bool,
+}
+
+fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = dest
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.persist(dest).map_err(|err| err.error)?;
+    Ok(())
+}
+
+/// Copies a corrupted `config-v2.json` to a sibling `config-v2.corrupt.json`
+/// (or `config-v2.corrupt-<secs>.json` if a different corrupt copy already exists).
+/// Reuses an existing `config-v2.corrupt.json` if its contents are byte-identical.
+fn preserve_corrupt_config_v2(target_path: &Path) -> io::Result<PathBuf> {
+    let bytes = fs::read(target_path)?;
+    let primary = corrupt_path_for_config_v2(target_path);
+    if primary.exists() {
+        if let Ok(existing) = fs::read(&primary) {
+            if existing == bytes {
+                return Ok(primary);
+            }
+        }
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut candidate = target_path.with_file_name(format!("config-v2.corrupt-{secs}.json"));
+        let mut suffix = 1u32;
+        while candidate.exists() {
+            candidate = target_path.with_file_name(format!("config-v2.corrupt-{secs}-{suffix}.json"));
+            suffix += 1;
+        }
+        write_bytes_atomic(&candidate, &bytes)?;
+        return Ok(candidate);
+    }
+    write_bytes_atomic(&primary, &bytes)?;
+    Ok(primary)
 }
 
 /// Restores `target_path` byte-for-byte from `backup_path` atomically.
@@ -67,37 +126,107 @@ pub fn load_or_import_config_v2(target_path: &Path) -> ConfigV2 {
 
 /// Same as `load_or_import_config_v2`, returning any recovery warnings directly.
 pub fn load_config_v2_with_recovery(target_path: &Path) -> (ConfigV2, Vec<String>) {
+    let outcome = load_config_v2_with_outcome(target_path);
+    (outcome.config, outcome.warnings)
+}
+
+/// Loads `config-v2.json`, running idempotent v2.4.0 -> v2.5.0 migration first
+/// when present. On read-only/IO migration failures, falls back to in-memory
+/// upgrade without allowing `ConfigWriter` to overwrite the un-backed-up file.
+/// On corrupted JSON/schema, preserves a sibling corrupt copy before falling
+/// back to backup or defaults; if preservation fails, disables overwrite.
+pub fn load_config_v2_with_outcome(target_path: &Path) -> ConfigLoadOutcome {
     let mut warnings = Vec::new();
     if target_path.exists() {
-        match ConfigV2::load_from_path(target_path) {
-            Ok(cfg) => return (cfg, warnings),
-            Err(err) => {
-                warnings.push(format!(
-                    "配置文件已损坏，已保留原文件未覆盖: {} ({err})",
-                    target_path.display()
-                ));
-                let backup = backup_path_for_config_v2(target_path);
-                if backup.exists() {
-                    match ConfigV2::load_from_path(&backup) {
-                        Ok(cfg) => {
+        let err = match crate::migration::migrate_config_v2_file(target_path, None) {
+            Ok(report) => {
+                if report.upgraded {
+                    if let Some(backup) = report.backup_path {
+                        warnings.push(format!(
+                            "已将配置从 v2.4.0 迁移至 v2.5.0，原配置已备份至: {}",
+                            backup.display()
+                        ));
+                    } else {
+                        warnings.push("已将配置从 v2.4.0 迁移至 v2.5.0".to_string());
+                    }
+                }
+                match ConfigV2::load_from_path(target_path) {
+                    Ok(cfg) => {
+                        return ConfigLoadOutcome {
+                            config: cfg,
+                            warnings,
+                            allow_overwrite: true,
+                        };
+                    }
+                    Err(err) => err,
+                }
+            }
+            Err(err) if err.kind() != io::ErrorKind::InvalidData => {
+                // Likely read-only FS or permission failure while backing up/writing.
+                // Upgrade in memory so legacy preferences are preserved without crashing.
+                if let Ok(raw_bytes) = fs::read(target_path) {
+                    if let Ok(raw_value) = serde_json::from_slice::<serde_json::Value>(&raw_bytes) {
+                        if let Ok((cfg, _report)) =
+                            crate::migration::upgrade_config_v2_value(&raw_value, None)
+                        {
                             warnings.push(format!(
-                                "已从备份恢复配置: {}",
-                                backup.display()
+                                "配置文件迁移写入失败，已在内存中完成兼容升级并暂停覆盖原文件: {} ({err})",
+                                target_path.display()
                             ));
-                            return (cfg, warnings);
-                        }
-                        Err(backup_err) => {
-                            warnings.push(format!(
-                                "备份配置也无法解析: {} ({backup_err})",
-                                backup.display()
-                            ));
+                            return ConfigLoadOutcome {
+                                config: cfg,
+                                warnings,
+                                allow_overwrite: false,
+                            };
                         }
                     }
                 }
-                warnings.push("已安全回退到默认配置".to_string());
-                return (ConfigV2::default(), warnings);
+                err
+            }
+            Err(err) => err,
+        };
+        let allow_overwrite = match preserve_corrupt_config_v2(target_path) {
+            Ok(preserved_path) => {
+                warnings.push(format!(
+                    "配置文件已损坏，已将原文件备份至 {} ({err})",
+                    preserved_path.display()
+                ));
+                true
+            }
+            Err(copy_err) => {
+                warnings.push(format!(
+                    "配置文件已损坏且备份失败，已保留原文件未覆盖: {} ({err}; backup error: {copy_err})",
+                    target_path.display()
+                ));
+                false
+            }
+        };
+
+        let backup = backup_path_for_config_v2(target_path);
+        if backup.exists() {
+            match ConfigV2::load_from_path(&backup) {
+                Ok(cfg) => {
+                    warnings.push(format!("已从备份恢复配置: {}", backup.display()));
+                    return ConfigLoadOutcome {
+                        config: cfg,
+                        warnings,
+                        allow_overwrite,
+                    };
+                }
+                Err(backup_err) => {
+                    warnings.push(format!(
+                        "备份配置也无法解析: {} ({backup_err})",
+                        backup.display()
+                    ));
+                }
             }
         }
+        warnings.push("已安全回退到默认配置".to_string());
+        return ConfigLoadOutcome {
+            config: ConfigV2::default(),
+            warnings,
+            allow_overwrite,
+        };
     }
     let parent = target_path.parent();
     let mac_devices = parent.map(|p| p.join("paired-devices.json"));
@@ -109,7 +238,11 @@ pub fn load_config_v2_with_recovery(target_path: &Path) -> (ConfigV2, Vec<String
         win_settings.as_deref(),
     );
     warnings.extend(report.warnings);
-    (cfg, warnings)
+    ConfigLoadOutcome {
+        config: cfg,
+        warnings,
+        allow_overwrite: true,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -328,16 +461,19 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config-v2.json");
         let backup = backup_path_for_config_v2(&path);
+        let corrupt_copy = corrupt_path_for_config_v2(&path);
         let corrupt_raw = "{ not valid json !!!";
         fs::write(&path, corrupt_raw).unwrap();
 
-        // Without backup: preserves corrupted file and falls back to defaults.
-        let (cfg, warnings) = load_config_v2_with_recovery(&path);
-        assert_eq!(cfg, ConfigV2::default());
-        assert!(!warnings.is_empty());
+        // Without backup: preserves corrupted copy and falls back to defaults.
+        let outcome = load_config_v2_with_outcome(&path);
+        assert_eq!(outcome.config, ConfigV2::default());
+        assert!(!outcome.warnings.is_empty());
+        assert!(outcome.allow_overwrite);
         assert_eq!(fs::read_to_string(&path).unwrap(), corrupt_raw);
+        assert_eq!(fs::read_to_string(&corrupt_copy).unwrap(), corrupt_raw);
 
-        // With valid backup: preserves corrupted file and restores from backup.
+        // With valid backup: preserves corrupted copy and restores from backup.
         let mut good = ConfigV2::default();
         good.preferences.lan_tcp_port = 23456;
         good.save_to_path(&backup).unwrap();
@@ -346,6 +482,106 @@ mod tests {
         assert_eq!(recovered.preferences.lan_tcp_port, 23456);
         assert!(warnings.iter().any(|w| w.contains("已从备份恢复配置")));
         assert_eq!(fs::read_to_string(&path).unwrap(), corrupt_raw);
+        assert_eq!(fs::read_to_string(&corrupt_copy).unwrap(), corrupt_raw);
+
+        // Subsequent ConfigWriter overwrite of config-v2.json must not lose original corrupt bytes.
+        let mut writer = crate::ConfigWriter::new(path.clone(), recovered.clone()).unwrap();
+        let mut updated = recovered;
+        updated.preferences.lan_tcp_port = 34567;
+        writer.submit(&updated);
+        writer.flush().unwrap();
+        assert_eq!(ConfigV2::load_from_path(&path).unwrap().preferences.lan_tcp_port, 34567);
+        assert_eq!(fs::read_to_string(&corrupt_copy).unwrap(), corrupt_raw);
+    }
+
+    #[test]
+    fn corrupt_config_with_different_existing_corrupt_copy_creates_timestamped_backup() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config-v2.json");
+        let primary_corrupt = corrupt_path_for_config_v2(&path);
+        let earlier = "{ earlier corrupt }";
+        let newer = "{ newer corrupt }";
+        fs::write(&primary_corrupt, earlier).unwrap();
+        fs::write(&path, newer).unwrap();
+
+        let outcome = load_config_v2_with_outcome(&path);
+        assert!(outcome.allow_overwrite);
+        assert_eq!(fs::read_to_string(&primary_corrupt).unwrap(), earlier);
+
+        let timestamped: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("config-v2.corrupt-") && n.ends_with(".json"))
+            })
+            .collect();
+        assert_eq!(timestamped.len(), 1);
+        assert_eq!(fs::read_to_string(&timestamped[0]).unwrap(), newer);
+    }
+
+    #[test]
+    fn v240_config_is_migrated_backed_up_and_idempotent_on_reload() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config-v2.json");
+        let backup = backup_path_for_config_v2(&path);
+        let v240_raw = r##"{
+  "schema_version": 2,
+  "appearance": "dark",
+  "accent_preset": "amber",
+  "custom_accent_hex": "#FF7A2F",
+  "reduced_motion": false,
+  "sidebar_collapsed": false,
+  "floating_panel": { "enabled": false, "mini_mode": false, "pinned": true, "details_expanded": false, "x": null, "y": null },
+  "paired_devices": [],
+  "preferences": {
+    "auto_virtual_display": true,
+    "window_snapback_enabled": true,
+    "default_position": "right",
+    "default_virtual_scale_percent": 0,
+    "allow_input": true,
+    "clipboard_sync_enabled": true,
+    "touch_input_mode": "compatible_gestures",
+    "multi_finger_gesture_mode": "three_or_four_fingers",
+    "auto_start_service": true,
+    "auto_connect_on_plug": true,
+    "auto_check_updates": true,
+    "lan_service_enabled": false,
+    "lan_tcp_port": 19820,
+    "preferred_monitor_name": "",
+    "update_mirror_prefix": "",
+    "skipped_update_version": "",
+    "quality_preset": "text_sharp"
+  },
+  "legacy_import_meta": {
+    "imported_macos_paired_devices": false,
+    "imported_macos_snapback": false,
+    "imported_macos_oink_prefs": false,
+    "imported_windows_preferences": false,
+    "source_paths_preserved": []
+  }
+}"##;
+        fs::write(&path, v240_raw).unwrap();
+
+        let (cfg1, warnings1) = load_config_v2_with_recovery(&path);
+        assert!(backup.exists());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), v240_raw);
+        assert_eq!(cfg1.preferences.idle_fps_mode, crate::migration::LEGACY_IDLE_FPS_PRESERVE);
+        assert_ne!(cfg1.preferences.idle_fps_mode, "auto");
+        assert_eq!(cfg1.preferences.performance_preset, PerformancePreferencePreset::TextOffice);
+        assert!(cfg1.legacy_import_meta.migrated_v2_5);
+        assert!(warnings1.iter().any(|w| w.contains("v2.4.0")));
+
+        let after_first_bytes = fs::read_to_string(&path).unwrap();
+
+        // Second load must be completely idempotent (no new migration warnings, backup untouched).
+        let (cfg2, warnings2) = load_config_v2_with_recovery(&path);
+        assert_eq!(cfg2, cfg1);
+        assert!(warnings2.is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), after_first_bytes);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), v240_raw);
     }
 
     #[test]

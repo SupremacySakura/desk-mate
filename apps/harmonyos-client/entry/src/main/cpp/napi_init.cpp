@@ -47,12 +47,20 @@ constexpr std::uint16_t kInputFlagFrameCommit = 0x0004;
 constexpr std::uint16_t kInputFlagContactCountShift = 8;
 constexpr std::size_t kMaxTextInputBytes = 4000;
 
+// Lock ordering (always acquire in this exact order to prevent deadlock):
+//   1. g_surface_mutex
+//   2. g_runtime_mutex
+//   3. g_clipboard_tsfn_mutex
 std::mutex g_runtime_mutex;
+std::atomic<bool> g_runtime_shutting_down{false};
 void *g_runtime = nullptr;
 
 void *EnsureRuntime()
 {
     std::lock_guard lock(g_runtime_mutex);
+    if (g_runtime_shutting_down.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
     if (g_runtime == nullptr) {
         g_runtime = dm_ohos_runtime_create();
     }
@@ -95,6 +103,18 @@ std::string g_surface_key;
 OH_NativeXComponent *g_xcomponent = nullptr;
 std::atomic<int> g_expected_refresh_hz{120};
 int g_last_applied_refresh_hz = 0;
+std::atomic<std::uint64_t> g_surface_generation{0};
+
+void DetachSurfaceFromRuntimeIfCurrent(std::uint64_t cleared_gen)
+{
+    std::lock_guard lock(g_runtime_mutex);
+    if (g_runtime_shutting_down.load(std::memory_order_acquire) ||
+        g_runtime == nullptr ||
+        g_surface_generation.load(std::memory_order_acquire) != cleared_gen) {
+        return;
+    }
+    dm_ohos_rt_set_surface(g_runtime, nullptr);
+}
 
 void ApplyExpectedFrameRateLocked(OH_NativeXComponent *component, int hz,
                                   bool force)
@@ -144,15 +164,26 @@ bool UpdateSurface(OH_NativeXComponent *component, void *window)
         OH_LOG_ERROR(LOG_APP, "surface callback carried a null window");
         return false;
     }
-    void *runtime = EnsureRuntime();
-    if (runtime == nullptr) {
+    if (g_runtime_shutting_down.load(std::memory_order_acquire)) {
         return false;
     }
-    std::lock_guard lock(g_surface_mutex);
     uint64_t surf_w = 0;
     uint64_t surf_h = 0;
     if (component != nullptr) {
         (void)OH_NativeXComponent_GetXComponentSize(component, window, &surf_w, &surf_h);
+    }
+    // Lock order: g_surface_mutex -> g_runtime_mutex.
+    std::lock_guard surface_lock(g_surface_mutex);
+    std::lock_guard runtime_lock(g_runtime_mutex);
+    if (g_runtime_shutting_down.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (g_runtime == nullptr) {
+        g_runtime = dm_ohos_runtime_create();
+    }
+    void *runtime = g_runtime;
+    if (runtime == nullptr) {
+        return false;
     }
     if (key == g_surface_key) {
         if (component != nullptr) {
@@ -183,6 +214,7 @@ bool UpdateSurface(OH_NativeXComponent *component, void *window)
     g_surface_key = key;
     g_xcomponent = component;
     g_last_applied_refresh_hz = 0;
+    g_surface_generation.fetch_add(1, std::memory_order_acq_rel);
     ApplyExpectedFrameRateLocked(
         g_xcomponent,
         g_expected_refresh_hz.load(std::memory_order_acquire),
@@ -194,17 +226,25 @@ bool UpdateSurface(OH_NativeXComponent *component, void *window)
 void RemoveSurface(void *window)
 {
     const std::string key = SurfaceKey(window);
-    std::lock_guard lock(g_surface_mutex);
-    if (key.empty() || key != g_surface_key) {
+    if (key.empty()) {
         return;
     }
-    OH_LOG_INFO(LOG_APP, "surface destroyed key=%{public}s", key.c_str());
-    g_surface_key.clear();
-    g_xcomponent = nullptr;
-    g_last_applied_refresh_hz = 0;
-    void *runtime = EnsureRuntime();
-    if (runtime != nullptr) {
-        dm_ohos_rt_set_surface(runtime, nullptr);
+    bool cleared = false;
+    std::uint64_t cleared_gen = 0;
+    {
+        std::lock_guard lock(g_surface_mutex);
+        if (key != g_surface_key) {
+            return;
+        }
+        OH_LOG_INFO(LOG_APP, "surface destroyed key=%{public}s", key.c_str());
+        g_surface_key.clear();
+        g_xcomponent = nullptr;
+        g_last_applied_refresh_hz = 0;
+        cleared_gen = g_surface_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+        cleared = true;
+    }
+    if (cleared) {
+        DetachSurfaceFromRuntimeIfCurrent(cleared_gen);
     }
 }
 
@@ -852,12 +892,23 @@ napi_value SurfaceDestroyed(napi_env env, napi_callback_info info)
     if (!ParseArgs<1>(env, info, surface_id)) {
         return Boolean(env, false);
     }
-    if (!surface_id.empty() && surface_id == g_surface_key) {
-        void *runtime = EnsureRuntime();
-        if (runtime != nullptr) {
-            dm_ohos_rt_set_surface(runtime, nullptr);
+    if (surface_id.empty()) {
+        return Boolean(env, true);
+    }
+    bool cleared = false;
+    std::uint64_t cleared_gen = 0;
+    {
+        std::lock_guard lock(g_surface_mutex);
+        if (surface_id == g_surface_key) {
+            g_surface_key.clear();
+            g_xcomponent = nullptr;
+            g_last_applied_refresh_hz = 0;
+            cleared_gen = g_surface_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+            cleared = true;
         }
-        g_surface_key.clear();
+    }
+    if (cleared) {
+        DetachSurfaceFromRuntimeIfCurrent(cleared_gen);
     }
     return Boolean(env, true);
 }
@@ -1240,11 +1291,22 @@ void CleanupClipboardTsfn(void *)
 
 void CleanupRuntime(void *)
 {
-    std::lock_guard lock(g_runtime_mutex);
-    if (g_runtime != nullptr) {
-        dm_ohos_rt_set_clipboard_callback(g_runtime, nullptr, nullptr);
-        dm_ohos_runtime_destroy(g_runtime);
+    // Publish shutdown before acquiring locks so late callbacks exit early.
+    g_runtime_shutting_down.store(true, std::memory_order_release);
+    void *runtime_to_destroy = nullptr;
+    {
+        // Lock order: g_surface_mutex -> g_runtime_mutex.
+        std::scoped_lock lock(g_surface_mutex, g_runtime_mutex);
+        g_surface_key.clear();
+        g_xcomponent = nullptr;
+        g_last_applied_refresh_hz = 0;
+        g_surface_generation.fetch_add(1, std::memory_order_acq_rel);
+        runtime_to_destroy = g_runtime;
         g_runtime = nullptr;
+    }
+    if (runtime_to_destroy != nullptr) {
+        dm_ohos_rt_set_clipboard_callback(runtime_to_destroy, nullptr, nullptr);
+        dm_ohos_runtime_destroy(runtime_to_destroy);
     }
 }
 
@@ -1734,6 +1796,10 @@ napi_value Init(napi_env env, napi_value exports)
                                sizeof(properties) / sizeof(properties[0]),
                                properties) != napi_ok) {
         return exports;
+    }
+    {
+        std::lock_guard lock(g_runtime_mutex);
+        g_runtime_shutting_down.store(false, std::memory_order_release);
     }
     void *runtime = EnsureRuntime();
     if (runtime == nullptr) {

@@ -625,16 +625,35 @@ impl VideoDecoder {
         if !self.is_open() {
             return Ok(());
         }
-        {
-            let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-            q.clear();
-            self.shared.queued_depth.store(0, Ordering::Relaxed);
-        }
-        {
-            let mut t = self.shared.timing.lock().unwrap_or_else(|e| e.into_inner());
-            t.inflight_pts_ns.clear();
-            t.pending_keyframe_pts_us.clear();
-        }
+        // Hold `codec_op_lock.write()` and `queue` across `AMediaCodec_flush` and
+        // the `awaiting_keyframe` reset so no concurrent `push(keyframe)` can clear
+        // `awaiting_keyframe` and submit before the flush completes.
+        // Lock order: `codec_op_lock` -> `queue` -> `timing` -> `frame_pacer`.
+        // Workers and `push()` never acquire `codec_op_lock` while holding any of
+        // those inner locks, so the lock graph is strictly acyclic.
+        let _op_guard = self
+            .shared
+            .codec_op_lock
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        self.shared.flush_epoch.fetch_add(1, Ordering::AcqRel);
+        let flush_result = {
+            let codec = self.shared.codec_raw();
+            if codec.is_null() {
+                Ok(())
+            } else {
+                // SAFETY: Write lock guarantees no worker thread is executing codec calls.
+                let status = unsafe { sys::AMediaCodec_flush(codec) };
+                if status != AMEDIA_OK {
+                    Err(format!("AMediaCodec_flush failed: {status}"))
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        q.clear();
+        self.shared.queued_depth.store(0, Ordering::Relaxed);
         self.shared.awaiting_keyframe.store(true, Ordering::Release);
         self.shared
             .needs_keyframe_request
@@ -643,26 +662,16 @@ impl VideoDecoder {
             .pending_keyframe_reason
             .store(KeyframeRequestReason::None as i32, Ordering::Release);
         self.shared.last_idr_request_ns.store(0, Ordering::Release);
+        drop(q);
+        {
+            let mut t = self.shared.timing.lock().unwrap_or_else(|e| e.into_inner());
+            t.inflight_pts_ns.clear();
+            t.pending_keyframe_pts_us.clear();
+        }
         if let Ok(mut pacer) = self.shared.frame_pacer.lock() {
             pacer.reset();
         }
-
-        let _op_guard = self
-            .shared
-            .codec_op_lock
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        self.shared.flush_epoch.fetch_add(1, Ordering::AcqRel);
-        let codec = self.shared.codec_raw();
-        if codec.is_null() {
-            return Ok(());
-        }
-        // SAFETY: Write lock guarantees no worker thread is executing codec calls.
-        let status = unsafe { sys::AMediaCodec_flush(codec) };
-        if status != AMEDIA_OK {
-            return Err(format!("AMediaCodec_flush failed: {status}"));
-        }
-        Ok(())
+        flush_result
     }
 
     /// Stops worker threads, stops/deletes the codec, and releases the retained surface.
@@ -720,99 +729,7 @@ impl VideoDecoder {
     }
 
     pub fn push(&self, access_unit: Vec<u8>, pts_us: i64, keyframe: bool) -> bool {
-        if !self.shared.open.load(Ordering::Acquire) || access_unit.is_empty() {
-            return false;
-        }
-        let now_ns = sys::monotonic_now_ns();
-        {
-            let prev = self.shared.last_push_ns.swap(now_ns, Ordering::Relaxed);
-            if prev > 0 && now_ns > prev {
-                let gap = now_ns - prev;
-                let mut cur_max = self.shared.win_push_max_ns.load(Ordering::Relaxed);
-                while gap > cur_max {
-                    match self.shared.win_push_max_ns.compare_exchange_weak(
-                        cur_max,
-                        gap,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => break,
-                        Err(actual) => cur_max = actual,
-                    }
-                }
-            }
-            if let Ok(mut tracker) = self.shared.jitter.lock() {
-                tracker.on_push(now_ns);
-                let jsnap = tracker.snapshot();
-                self.shared
-                    .counters
-                    .win_push_jitter_2x
-                    .store(jsnap.win_push_jitter_2x_frames, Ordering::Relaxed);
-                self.shared
-                    .counters
-                    .win_push_jitter_3x
-                    .store(jsnap.win_push_jitter_3x_frames, Ordering::Relaxed);
-            }
-        }
-
-        if !keyframe && self.shared.awaiting_keyframe.load(Ordering::Acquire) {
-            if self.shared.last_idr_request_ns.load(Ordering::Relaxed) != 0 {
-                self.shared
-                    .request_keyframe_if_cooled(now_ns, KeyframeRequestReason::FirstFrame);
-            }
-            self.shared.counters.dropped.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-
-        {
-            let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-            if !self.shared.open.load(Ordering::Acquire) {
-                return false;
-            }
-            if !keyframe && self.shared.awaiting_keyframe.load(Ordering::Acquire) {
-                if self.shared.last_idr_request_ns.load(Ordering::Relaxed) != 0 {
-                    self.shared
-                        .request_keyframe_if_cooled(now_ns, KeyframeRequestReason::FirstFrame);
-                }
-                self.shared.counters.dropped.fetch_add(1, Ordering::Relaxed);
-                return false;
-            }
-            if keyframe {
-                let was_awaiting = self.shared.awaiting_keyframe.swap(false, Ordering::AcqRel);
-                self.shared
-                    .needs_keyframe_request
-                    .store(false, Ordering::Release);
-                if q.len() > 2 || (was_awaiting && !q.is_empty()) {
-                    // A fresh keyframe supersedes stale queued frames without breaking
-                    // GOP reference order.
-                    self.shared
-                        .counters
-                        .dropped
-                        .fetch_add(q.len() as u64, Ordering::Relaxed);
-                    q.clear();
-                }
-            } else if q.len() >= MAX_QUEUED {
-                // Never pop from the front of an active GOP: drop incoming P-frames
-                // and request a recovery IDR gated by cooldown.
-                self.shared.awaiting_keyframe.store(true, Ordering::Release);
-                self.shared
-                    .request_keyframe_if_cooled(now_ns, KeyframeRequestReason::QueueOverflow);
-                self.shared.counters.dropped.fetch_add(1, Ordering::Relaxed);
-                return false;
-            }
-            q.push_back(PendingFrame {
-                bytes: access_unit,
-                pts_us,
-                keyframe,
-            });
-            self.shared.queued_depth.store(q.len(), Ordering::Relaxed);
-        }
-        self.shared
-            .counters
-            .submitted
-            .fetch_add(1, Ordering::Relaxed);
-        self.shared.cv.notify_one();
-        true
+        push_to_shared(&self.shared, access_unit, pts_us, keyframe)
     }
 
     pub fn consume_keyframe_request(&self) -> bool {
@@ -1002,6 +919,96 @@ impl VideoDecoder {
         );
         Ok(codec)
     }
+}
+
+fn push_to_shared(shared: &SharedState, access_unit: Vec<u8>, pts_us: i64, keyframe: bool) -> bool {
+    if !shared.open.load(Ordering::Acquire) || access_unit.is_empty() {
+        return false;
+    }
+    let now_ns = sys::monotonic_now_ns();
+    {
+        let prev = shared.last_push_ns.swap(now_ns, Ordering::Relaxed);
+        if prev > 0 && now_ns > prev {
+            let gap = now_ns - prev;
+            let mut cur_max = shared.win_push_max_ns.load(Ordering::Relaxed);
+            while gap > cur_max {
+                match shared.win_push_max_ns.compare_exchange_weak(
+                    cur_max,
+                    gap,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur_max = actual,
+                }
+            }
+        }
+        if let Ok(mut tracker) = shared.jitter.lock() {
+            tracker.on_push(now_ns);
+            let jsnap = tracker.snapshot();
+            shared
+                .counters
+                .win_push_jitter_2x
+                .store(jsnap.win_push_jitter_2x_frames, Ordering::Relaxed);
+            shared
+                .counters
+                .win_push_jitter_3x
+                .store(jsnap.win_push_jitter_3x_frames, Ordering::Relaxed);
+        }
+    }
+
+    if !keyframe && shared.awaiting_keyframe.load(Ordering::Acquire) {
+        if shared.last_idr_request_ns.load(Ordering::Relaxed) != 0 {
+            shared.request_keyframe_if_cooled(now_ns, KeyframeRequestReason::FirstFrame);
+        }
+        shared.counters.dropped.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+
+    {
+        let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if !shared.open.load(Ordering::Acquire) {
+            return false;
+        }
+        if !keyframe && shared.awaiting_keyframe.load(Ordering::Acquire) {
+            if shared.last_idr_request_ns.load(Ordering::Relaxed) != 0 {
+                shared.request_keyframe_if_cooled(now_ns, KeyframeRequestReason::FirstFrame);
+            }
+            shared.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if keyframe {
+            let was_awaiting = shared.awaiting_keyframe.swap(false, Ordering::AcqRel);
+            shared
+                .needs_keyframe_request
+                .store(false, Ordering::Release);
+            if q.len() > 2 || (was_awaiting && !q.is_empty()) {
+                // A fresh keyframe supersedes stale queued frames without breaking
+                // GOP reference order.
+                shared
+                    .counters
+                    .dropped
+                    .fetch_add(q.len() as u64, Ordering::Relaxed);
+                q.clear();
+            }
+        } else if q.len() >= MAX_QUEUED {
+            // Never pop from the front of an active GOP: drop incoming P-frames
+            // and request a recovery IDR gated by cooldown.
+            shared.awaiting_keyframe.store(true, Ordering::Release);
+            shared.request_keyframe_if_cooled(now_ns, KeyframeRequestReason::QueueOverflow);
+            shared.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        q.push_back(PendingFrame {
+            bytes: access_unit,
+            pts_us,
+            keyframe,
+        });
+        shared.queued_depth.store(q.len(), Ordering::Relaxed);
+    }
+    shared.counters.submitted.fetch_add(1, Ordering::Relaxed);
+    shared.cv.notify_one();
+    true
 }
 
 fn input_loop(shared: Arc<SharedState>) {
@@ -1390,5 +1397,99 @@ fn output_loop(shared: Arc<SharedState>, frame_rate: f64, lan_mode: bool) {
         shared.counters.errors.fetch_add(1, Ordering::Relaxed);
         shared.set_error(format!("AMediaCodec_dequeueOutputBuffer failed: {output}"));
         thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_serializes_concurrent_keyframe_push_after_codec_flush() {
+        let _guard = sys::mock::test_lock();
+        sys::mock::reset_all_mocks();
+
+        let mut decoder = VideoDecoder::default();
+        let cfg = DecoderConfig {
+            mime: "video/avc".to_string(),
+            width: 1280,
+            height: 720,
+            frame_rate: 60.0,
+            ..DecoderConfig::default()
+        };
+        unsafe {
+            decoder
+                .open(&cfg, 0x4100 as *mut ANativeWindow, None)
+                .unwrap();
+        }
+        assert!(decoder.push(vec![1, 2, 3, 4], 100, true));
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while sys::mock::codec_mock()
+            .data
+            .lock()
+            .unwrap()
+            .inputs
+            .is_empty()
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        let shared_for_hook = Arc::clone(&decoder.shared);
+        let push_finished = Arc::new(AtomicBool::new(false));
+        let push_finished_hook = Arc::clone(&push_finished);
+        let finished_during_flush = Arc::new(AtomicBool::new(false));
+        let finished_during_flush_hook = Arc::clone(&finished_during_flush);
+        let pusher_handle: Arc<Mutex<Option<JoinHandle<bool>>>> = Arc::new(Mutex::new(None));
+        let pusher_handle_hook = Arc::clone(&pusher_handle);
+
+        *sys::mock::codec_mock().on_flush.lock().unwrap() = Some(Box::new(move || {
+            let shared_t = Arc::clone(&shared_for_hook);
+            let done_t = Arc::clone(&push_finished_hook);
+            let h = thread::spawn(move || {
+                let ok = push_to_shared(&shared_t, vec![9, 9, 9, 9], 200, true);
+                done_t.store(true, Ordering::Release);
+                ok
+            });
+            // Wait long enough for the concurrent keyframe pusher to hit `queue.lock()`.
+            thread::sleep(Duration::from_millis(40));
+            finished_during_flush_hook.store(
+                push_finished_hook.load(Ordering::Acquire),
+                Ordering::Release,
+            );
+            *pusher_handle_hook.lock().unwrap() = Some(h);
+        }));
+
+        decoder.flush().unwrap();
+        assert!(
+            !finished_during_flush.load(Ordering::Acquire),
+            "concurrent push(keyframe) must block behind flush() until AMediaCodec_flush finishes"
+        );
+
+        let pushed = pusher_handle
+            .lock()
+            .unwrap()
+            .take()
+            .expect("pusher spawned")
+            .join()
+            .unwrap();
+        assert!(pushed);
+
+        // Post-flush keyframe must survive flush and reach AMediaCodec.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while sys::mock::codec_mock().data.lock().unwrap().inputs.len() < 2
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(2));
+        }
+        {
+            let data = sys::mock::codec_mock().data.lock().unwrap();
+            assert_eq!(data.inputs.len(), 2);
+            assert_eq!(data.inputs[1].pts_us, 200);
+            assert_ne!(data.inputs[1].flags & AMEDIACODEC_BUFFER_FLAG_KEY_FRAME, 0);
+        }
+
+        drop(sys::mock::codec_mock().on_flush.lock().unwrap().take());
+        decoder.close();
     }
 }

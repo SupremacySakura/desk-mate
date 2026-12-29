@@ -345,7 +345,7 @@ impl SharedState {
     }
 
     fn enqueue_event(&self, event: Event, count_input: bool, count_output: bool) {
-        {
+        let dropped_buffer_event = {
             let mut inner = self.mutex.lock().unwrap_or_else(|e| e.into_inner());
             if count_input {
                 inner.stats.input_callbacks += 1;
@@ -353,11 +353,20 @@ impl SharedState {
             if count_output {
                 inner.stats.output_callbacks += 1;
             }
-            if inner.events.len() > MAX_EVENT_QUEUE_LEN {
-                inner.events.pop_front();
+            let mut dropped_buffer_event = false;
+            if inner.events.len() >= MAX_EVENT_QUEUE_LEN {
+                if let Some(dropped) = inner.events.pop_front() {
+                    if matches!(dropped.kind, EventKind::InputReady | EventKind::OutputReady) {
+                        dropped_buffer_event = true;
+                    }
+                }
                 inner.stats.stale_callbacks += 1;
             }
             inner.events.push_back(event);
+            dropped_buffer_event
+        };
+        if dropped_buffer_event {
+            self.mark_recovery_needed("event queue overflow dropped buffer event");
         }
         self.control_cv.notify_one();
     }
@@ -428,10 +437,20 @@ impl SharedState {
         let attr_res = unsafe { sys::OH_AVBuffer_SetBufferAttr(buf_ptr, &attr) };
         if attr_res != AV_ERR_OK {
             self.note_result("OH_AVBuffer_SetBufferAttr(input)", attr_res);
+            let now_ns = Self::now_ns();
             let trigger_recovery = {
                 let mut inner = self.mutex.lock().unwrap_or_else(|e| e.into_inner());
+                // Return unused input buffer slot before PushInputBuffer consumed it
+                // so the hardware decoder pool never shrinks.
+                inner.input_ready.push_front((index, buffer));
                 inner.stats.output_errors += 1;
                 inner.consecutive_errors += 1;
+                if frame.keyframe {
+                    inner
+                        .recovery_policy
+                        .enter_waiting_for_keyframe(now_ns, RecoveryRequestSource::InputFailure);
+                    inner.sync_policy_flags();
+                }
                 attr_res == AV_ERR_SERVICE_DIED
                     || attr_res == AV_ERR_INVALID_STATE
                     || inner.consecutive_errors >= MAX_CONSECUTIVE_ERRORS
@@ -445,17 +464,21 @@ impl SharedState {
         let push_res = unsafe { sys::OH_VideoDecoder_PushInputBuffer(codec, index) };
         if push_res != AV_ERR_OK {
             self.note_result("OH_VideoDecoder_PushInputBuffer", push_res);
-            let trigger_recovery = {
+            let now_ns = Self::now_ns();
+            {
                 let mut inner = self.mutex.lock().unwrap_or_else(|e| e.into_inner());
                 inner.stats.output_errors += 1;
                 inner.consecutive_errors += 1;
-                push_res == AV_ERR_SERVICE_DIED
-                    || push_res == AV_ERR_INVALID_STATE
-                    || inner.consecutive_errors >= MAX_CONSECUTIVE_ERRORS
-            };
-            if trigger_recovery {
-                self.mark_recovery_needed("push input failed");
+                if frame.keyframe {
+                    inner
+                        .recovery_policy
+                        .enter_waiting_for_keyframe(now_ns, RecoveryRequestSource::InputFailure);
+                    inner.sync_policy_flags();
+                }
             }
+            // Any failed PushInputBuffer may leave the buffer index unreturned to the
+            // codec pool; request recovery immediately to prevent permanent starvation.
+            self.mark_recovery_needed("push input failed");
             return false;
         }
 
@@ -521,6 +544,7 @@ impl SharedState {
                     self.note_result("OH_VideoDecoder_Flush", res);
                     let mut inner = self.mutex.lock().unwrap_or_else(|e| e.into_inner());
                     inner.input_ready.clear();
+                    inner.events.clear();
                     inner.inflight_pts_ns.clear();
                     inner.pending_keyframe_pts_us.clear();
                     let now_ns = Self::now_ns();
@@ -544,17 +568,19 @@ impl SharedState {
             }
         }
 
-        let (events, has_input_ready, has_error) = {
+        let (events, has_input_ready, has_error, input_ready_overflow) = {
             let mut inner = self.mutex.lock().unwrap_or_else(|e| e.into_inner());
             let events = std::mem::take(&mut inner.events);
             let mut has_input_ready = false;
             let mut has_error = false;
+            let mut input_ready_overflow = false;
             for event in &events {
                 match event.kind {
                     EventKind::InputReady => {
-                        if inner.input_ready.len() > MAX_INPUT_READY_LEN {
+                        if inner.input_ready.len() >= MAX_INPUT_READY_LEN {
                             inner.input_ready.pop_front();
                             inner.stats.stale_callbacks += 1;
+                            input_ready_overflow = true;
                         }
                         inner.input_ready.push_back((event.index, event.buffer));
                         has_input_ready = true;
@@ -565,8 +591,12 @@ impl SharedState {
                     EventKind::OutputReady | EventKind::StreamChanged => {}
                 }
             }
-            (events, has_input_ready, has_error)
+            (events, has_input_ready, has_error, input_ready_overflow)
         };
+
+        if input_ready_overflow {
+            self.mark_recovery_needed("input_ready queue overflow dropped buffer index");
+        }
 
         // Feed queued access units immediately before blocking on output rendering
         // so the hardware decoder pipeline does not stall behind SurfaceFlinger calls.
@@ -1708,5 +1738,240 @@ fn _cstr_opt(ptr: *const c_char) -> Option<String> {
                 .to_string_lossy()
                 .into_owned(),
         )
+    }
+}
+
+#[cfg(all(test, not(target_env = "ohos")))]
+mod tests {
+    use super::*;
+
+    fn make_event(kind: EventKind, index: u32, buffer: usize) -> Event {
+        Event {
+            kind,
+            index,
+            buffer,
+            code: 0,
+            width: 0,
+            height: 0,
+            pixel_format: 0,
+            pts_us: index as i64 * 16_667,
+            ready_ns: 0,
+        }
+    }
+
+    fn alloc_mock_buffer(size: usize) -> usize {
+        sys::mock::create_av_buffer(size) as usize
+    }
+
+    fn free_mock_buffer(handle: usize) {
+        sys::mock::destroy_av_buffer(handle as *mut sys::OH_AVBuffer);
+    }
+
+    fn make_open_shared(codec: *mut sys::OH_AVCodec) -> Arc<SharedState> {
+        Arc::new(SharedState {
+            wake_fd: -1,
+            open: AtomicBool::new(true),
+            needs_recovery: AtomicBool::new(false),
+            attached_window: AtomicUsize::new(0),
+            color_mode: AtomicI32::new(0),
+            dynamic_range_mode: AtomicI32::new(0),
+            is_10bit: AtomicBool::new(false),
+            codec_ptr: AtomicUsize::new(codec as usize),
+            mutex: Mutex::new(DecoderInner::new()),
+            control_cv: Condvar::new(),
+        })
+    }
+
+    fn create_mock_codec() -> *mut sys::OH_AVCodec {
+        let c_mime = CString::new("video/avc").unwrap();
+        unsafe { sys::OH_VideoDecoder_CreateByMime(c_mime.as_ptr()) }
+    }
+
+    #[test]
+    fn enqueue_event_overflow_requests_recovery_for_buffer_events() {
+        let codec = create_mock_codec();
+        let shared = make_open_shared(codec);
+
+        for i in 0..MAX_EVENT_QUEUE_LEN {
+            shared.enqueue_event(make_event(EventKind::InputReady, i as u32, 0), true, false);
+        }
+        assert!(!shared.needs_recovery.load(Ordering::Acquire));
+
+        // Pushing one more InputReady evicts the oldest InputReady index and must flag recovery.
+        shared.enqueue_event(
+            make_event(EventKind::InputReady, MAX_EVENT_QUEUE_LEN as u32, 0),
+            true,
+            false,
+        );
+        assert!(shared.needs_recovery.load(Ordering::Acquire));
+
+        // Verify OutputReady eviction also triggers recovery.
+        shared.needs_recovery.store(false, Ordering::Release);
+        {
+            let mut inner = shared.mutex.lock().unwrap();
+            inner.events.clear();
+        }
+        for i in 0..MAX_EVENT_QUEUE_LEN {
+            shared.enqueue_event(make_event(EventKind::OutputReady, i as u32, 0), false, true);
+        }
+        assert!(!shared.needs_recovery.load(Ordering::Acquire));
+        shared.enqueue_event(
+            make_event(EventKind::OutputReady, MAX_EVENT_QUEUE_LEN as u32, 0),
+            false,
+            true,
+        );
+        assert!(shared.needs_recovery.load(Ordering::Acquire));
+
+        unsafe {
+            let _ = sys::OH_VideoDecoder_Destroy(codec);
+        }
+    }
+
+    #[test]
+    fn input_ready_overflow_requests_recovery() {
+        let codec = create_mock_codec();
+        let shared = make_open_shared(codec);
+        let mut pacer = LanFramePacer::new();
+
+        for i in 0..=MAX_INPUT_READY_LEN {
+            shared.enqueue_event(make_event(EventKind::InputReady, i as u32, 0), true, false);
+        }
+        assert!(!shared.needs_recovery.load(Ordering::Acquire));
+
+        shared.drain_events_and_pump(&mut pacer);
+        assert!(
+            shared.needs_recovery.load(Ordering::Acquire),
+            "dropping an input_ready buffer index must request decoder recovery"
+        );
+        let inner = shared.mutex.lock().unwrap();
+        assert_eq!(inner.input_ready.len(), MAX_INPUT_READY_LEN);
+        assert!(inner.stats.stale_callbacks >= 1);
+
+        drop(inner);
+        unsafe {
+            let _ = sys::OH_VideoDecoder_Destroy(codec);
+        }
+    }
+
+    #[test]
+    fn push_input_buffer_non_fatal_error_requests_recovery() {
+        let codec = create_mock_codec();
+        let shared = make_open_shared(codec);
+        let buf = alloc_mock_buffer(1024);
+
+        {
+            let mut reg = sys::mock::registry().lock().unwrap();
+            reg.decoders
+                .get_mut(&(codec as usize))
+                .unwrap()
+                .fail_next_push_with = Some(AV_ERR_TRY_AGAIN_LATER);
+        }
+
+        let frame = PendingFrame {
+            bytes: vec![0x00, 0x00, 0x00, 0x01, 0x65],
+            pts_us: 1000,
+            enqueued_ns: 1,
+            keyframe: true,
+        };
+        let ok = shared.push_one(codec, frame, 7, buf);
+        assert!(!ok);
+        assert!(
+            shared.needs_recovery.load(Ordering::Acquire),
+            "failed PushInputBuffer must immediately trigger recovery to prevent buffer pool leak"
+        );
+        {
+            let inner = shared.mutex.lock().unwrap();
+            assert_eq!(inner.stats.output_errors, 1);
+            assert!(inner.stats.waiting_for_keyframe);
+        }
+
+        free_mock_buffer(buf);
+        unsafe {
+            let _ = sys::OH_VideoDecoder_Destroy(codec);
+        }
+    }
+
+    #[test]
+    fn set_buffer_attr_failure_requeues_input_buffer_slot() {
+        let codec = create_mock_codec();
+        let shared = make_open_shared(codec);
+        let buf = alloc_mock_buffer(1024);
+        {
+            let mut reg = sys::mock::registry().lock().unwrap();
+            reg.buffers.get_mut(&buf).unwrap().fail_next_set_attr_with = Some(AV_ERR_INVALID_VAL);
+        }
+        let frame = PendingFrame {
+            bytes: vec![0x00, 0x00, 0x00, 0x01, 0x65],
+            pts_us: 2000,
+            enqueued_ns: 1,
+            keyframe: true,
+        };
+        assert!(!shared.push_one(codec, frame, 9, buf));
+        {
+            let inner = shared.mutex.lock().unwrap();
+            assert_eq!(inner.input_ready.front().copied(), Some((9, buf)));
+            assert_eq!(inner.stats.output_errors, 1);
+            assert!(inner.stats.waiting_for_keyframe);
+        }
+        assert!(
+            !shared.needs_recovery.load(Ordering::Acquire),
+            "single non-fatal SetBufferAttr failure should requeue slot without premature recovery"
+        );
+        free_mock_buffer(buf);
+        unsafe {
+            let _ = sys::OH_VideoDecoder_Destroy(codec);
+        }
+    }
+
+    #[test]
+    fn flush_discards_stale_queued_input_and_output_events() {
+        let codec = create_mock_codec();
+        let shared = make_open_shared(codec);
+        let buf = alloc_mock_buffer(1024);
+        let mut pacer = LanFramePacer::new();
+
+        {
+            let mut inner = shared.mutex.lock().unwrap();
+            inner
+                .events
+                .push_back(make_event(EventKind::InputReady, 3, buf));
+            inner
+                .events
+                .push_back(make_event(EventKind::OutputReady, 4, 0));
+            inner.queued.push_back(PendingFrame {
+                bytes: vec![0x00, 0x00, 0x00, 0x01, 0x65],
+                pts_us: 3000,
+                enqueued_ns: 1,
+                keyframe: true,
+            });
+            inner.commands.push_back(ControlCommand::Flush);
+        }
+
+        shared.drain_events_and_pump(&mut pacer);
+
+        {
+            let reg = sys::mock::registry().lock().unwrap();
+            let d = reg.decoders.get(&(codec as usize)).unwrap();
+            assert_eq!(d.flushes, 1);
+            assert!(
+                d.pushed_inputs.is_empty(),
+                "stale InputReady event must not be pushed after Flush"
+            );
+            assert!(
+                d.rendered_outputs.is_empty(),
+                "stale OutputReady event must not be rendered after Flush"
+            );
+        }
+        {
+            let inner = shared.mutex.lock().unwrap();
+            assert!(inner.events.is_empty());
+            assert!(inner.input_ready.is_empty());
+            assert!(inner.stats.waiting_for_keyframe);
+        }
+
+        free_mock_buffer(buf);
+        unsafe {
+            let _ = sys::OH_VideoDecoder_Destroy(codec);
+        }
     }
 }

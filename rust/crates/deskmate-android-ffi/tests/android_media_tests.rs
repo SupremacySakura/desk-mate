@@ -1015,3 +1015,191 @@ fn dm_android_engine_v1_handle_lifecycle_and_roundtrip() {
         (api.destroy)(handle);
     }
 }
+
+#[test]
+fn audio_player_reopens_after_transient_failure_and_respects_cooldown() {
+    let _guard = test_lock();
+    reset_all_mocks();
+
+    let mut player = AudioPlayer::new();
+    assert!(player.open(48_000, 2));
+    assert!(player.is_open());
+
+    let pcm: Vec<u8> = (0..1024i16)
+        .flat_map(|i| {
+            let s = i.wrapping_mul(10);
+            [s.to_ne_bytes(), s.to_ne_bytes()].concat()
+        })
+        .collect();
+
+    // Simulate AAudio route transition error + transient open failure.
+    audio_mock().fail_all_open.store(true, Ordering::Release);
+    audio_mock().invoke_error_callback(-899);
+    assert!(player.needs_reopen());
+
+    let attempts_before = audio_mock().data.lock().unwrap().open_attempts.len();
+    player.push(&pcm);
+    let attempts_after_first = audio_mock().data.lock().unwrap().open_attempts.len();
+    assert_eq!(
+        attempts_after_first,
+        attempts_before + 2,
+        "first failed reopen tries EXCLUSIVE + SHARED"
+    );
+    assert!(!player.is_open());
+    // Format and needs_reopen must be preserved so recovery retries later.
+    assert_eq!(player.sample_rate_hz(), 48_000);
+    assert_eq!(player.channels(), 2);
+    assert!(player.needs_reopen());
+
+    // Rapid packets within the 250ms cooldown must NOT hammer openStream.
+    for _ in 0..10 {
+        player.push(&pcm);
+    }
+    assert_eq!(
+        audio_mock().data.lock().unwrap().open_attempts.len(),
+        attempts_after_first
+    );
+
+    // Wait past cooldown with the route recovered; next push reopens and outputs audio.
+    thread::sleep(Duration::from_millis(270));
+    audio_mock().fail_all_open.store(false, Ordering::Release);
+    player.push(&pcm);
+    assert!(player.is_open());
+    assert!(!player.needs_reopen());
+    assert!(
+        audio_mock().data.lock().unwrap().open_attempts.len() > attempts_after_first,
+        "expected reopen retry after cooldown elapsed"
+    );
+
+    let mut out = vec![0u8; 256 * 2 * 2];
+    assert_eq!(
+        audio_mock().invoke_data_callback(&mut out, 256),
+        AAUDIO_CALLBACK_RESULT_CONTINUE
+    );
+    assert!(out.iter().any(|&b| b != 0));
+
+    // Explicit close clears preserved format and needs_reopen.
+    audio_mock().invoke_error_callback(-899);
+    assert!(player.needs_reopen());
+    player.close();
+    assert_eq!(player.sample_rate_hz(), 0);
+    assert_eq!(player.channels(), 0);
+    assert!(!player.needs_reopen());
+}
+
+#[test]
+fn flush_leaves_awaiting_keyframe_and_drops_pframes_until_keyframe() {
+    let _guard = test_lock();
+    reset_all_mocks();
+
+    let mut decoder = VideoDecoder::default();
+    let cfg = DecoderConfig {
+        mime: "video/avc".to_string(),
+        width: 1920,
+        height: 1080,
+        frame_rate: 60.0,
+        ..DecoderConfig::default()
+    };
+    unsafe {
+        decoder.open(&cfg, fake_window(0x3101), None).unwrap();
+    }
+
+    assert!(decoder.push(make_au(0x01), 100, true));
+    assert!(wait_until(|| input_count() == 1, 1000));
+
+    decoder.flush().unwrap();
+    assert_eq!(codec_mock().data.lock().unwrap().flush_calls, 1);
+
+    let dropped_before = decoder.stats().dropped;
+    assert!(!decoder.push(make_au(0x02), 101, false));
+    assert!(!decoder.push(make_au(0x03), 102, false));
+    assert_eq!(decoder.stats().dropped, dropped_before + 2);
+    assert_eq!(input_count(), 1);
+
+    assert!(decoder.push(make_au(0x04), 200, true));
+    assert!(decoder.push(make_au(0x05), 201, false));
+    assert!(wait_until(|| input_count() == 3, 1000));
+    {
+        let d = codec_mock().data.lock().unwrap();
+        assert_eq!(d.inputs[1].pts_us, 200);
+        assert_ne!(d.inputs[1].flags & AMEDIACODEC_BUFFER_FLAG_KEY_FRAME, 0);
+        assert_eq!(d.inputs[2].pts_us, 201);
+        assert_eq!(d.inputs[2].flags, 0);
+    }
+
+    decoder.close();
+}
+
+#[test]
+fn android_handle_slot_snapshot_does_not_block_behind_slow_stop() {
+    use deskmate_android_ffi::backend::{create_android_runtime, AndroidHandleSlot};
+    use deskmate_mobile_engine::{
+        LanConnectOptions, LanRuntimeMedia, LanTransportConnector, LanTransportSession,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    struct BlockingLanConnector {
+        entered: Arc<AtomicBool>,
+    }
+
+    impl LanTransportConnector for BlockingLanConnector {
+        fn connect(
+            &self,
+            _options: &LanConnectOptions,
+            _cancel: &AtomicBool,
+            _media: LanRuntimeMedia,
+        ) -> Result<Box<dyn LanTransportSession>, String> {
+            self.entered.store(true, Ordering::Release);
+            // Ignore cancel briefly so `stop()` blocks for its full 250ms stop timeout.
+            thread::sleep(Duration::from_millis(350));
+            Err("simulated slow teardown".to_owned())
+        }
+    }
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let rt = create_android_runtime();
+    rt.set_lan_connector(Some(Arc::new(BlockingLanConnector {
+        entered: Arc::clone(&entered),
+    })));
+    let slot = Arc::new(AndroidHandleSlot::new(rt));
+
+    slot.with_runtime(|r| {
+        r.start_lan(LanConnectOptions::default())
+            .expect("start_lan should spawn worker");
+    });
+    assert!(wait_until(|| entered.load(Ordering::Acquire), 1000));
+
+    let slot_stop = Arc::clone(&slot);
+    let stop_started = Arc::new(AtomicBool::new(false));
+    let stop_started_t = Arc::clone(&stop_started);
+    let stop_thread = thread::spawn(move || {
+        stop_started_t.store(true, Ordering::Release);
+        let t0 = Instant::now();
+        slot_stop.with_runtime(|r| r.stop());
+        t0.elapsed()
+    });
+    assert!(wait_until(|| stop_started.load(Ordering::Acquire), 500));
+    thread::sleep(Duration::from_millis(20));
+
+    // UI-thread snapshot MUST return immediately without waiting for the 250ms stop().
+    let snap_t0 = Instant::now();
+    let snap = slot.with_runtime(|r| r.snapshot_json());
+    let snap_elapsed = snap_t0.elapsed();
+    assert!(snap.starts_with('{'), "unexpected snapshot: {snap}");
+    assert!(
+        snap_elapsed < Duration::from_millis(100),
+        "snapshot blocked behind stop(): {snap_elapsed:?}"
+    );
+
+    let stop_elapsed = stop_thread.join().unwrap();
+    assert!(
+        stop_elapsed >= Duration::from_millis(150),
+        "expected stop() to wait on slow worker, got {stop_elapsed:?}"
+    );
+
+    // destroy() detaches the runtime cleanly; subsequent calls return default.
+    let detached = slot.take_runtime().expect("runtime present before destroy");
+    detached.stop();
+    assert!(slot.take_runtime().is_none());
+    assert_eq!(slot.with_runtime(|r| r.snapshot_json()), "");
+}
