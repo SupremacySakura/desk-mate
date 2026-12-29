@@ -1905,7 +1905,7 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                state == "awaiting_client_ready" || state == "paused") {
       has_healthy_active_session = true;
     }
-    if (link_awaiting_hello &&
+    if (!link->is_lan_link && link_awaiting_hello &&
         (state == "awaiting_client_hello" || state == "starting" ||
          state == "idle")) {
       in_awaiting_client_hello = true;

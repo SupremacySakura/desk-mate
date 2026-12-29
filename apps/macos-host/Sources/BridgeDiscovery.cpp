@@ -485,12 +485,14 @@ void attach_accessory_link(DMBridge *bridge, libusb_device *device,
   if (busy_out != nullptr) {
     *busy_out = false;
   }
+  bool recent_start_on_port = false;
   {
     std::lock_guard lock(bridge->device_policy_mutex);
     if (!identity.port_path.empty()) {
       auto it = bridge->expected_identity_by_port.find(identity.port_path);
       if (it != bridge->expected_identity_by_port.end()) {
         if (std::chrono::steady_clock::now() <= it->second.expires_at) {
+          recent_start_on_port = true;
           merge_expected_identity(identity, it->second.identity);
         } else {
           bridge->expected_identity_by_port.erase(it);
@@ -600,7 +602,10 @@ void attach_accessory_link(DMBridge *bridge, libusb_device *device,
          << endpoints.interface_number << " in=0x" << std::hex
          << static_cast<int>(endpoints.endpoint_in) << " out=0x"
          << static_cast<int>(endpoints.endpoint_out) << std::dec
-         << " device=" << identity.name << " (" << identity.id << ")";
+         << " device=" << identity.name << " (" << identity.id << ")"
+         << " instance=" << format_device_instance_key(
+                identity.bus, identity.address, desc.idVendor, desc.idProduct)
+         << " recentAoaStartOnPort=" << (recent_start_on_port ? "true" : "false");
     link->log(line.str());
   }
   {

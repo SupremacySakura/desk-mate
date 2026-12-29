@@ -94,8 +94,8 @@ echo "PASS no signing material"
 if grep -q 'set_configuration' <<<"$binary_strings"; then
   fail "accessory teardown must not reconfigure the device (it strands it in AOA)"
 fi
-grep -q 'waiting for the tablet to allow the USB accessory' <<<"$binary_strings" \
-  || fail "missing the consent-dialog hint in the state log"
+grep -q 'usb interface claimed; waiting for ClientHello (accessory permission unknown)' <<<"$binary_strings" \
+  || fail "missing the USB handshake diagnostic in the state log"
 echo "PASS AOA teardown and diagnostics"
 
 MIC_DRIVER="$APP/Contents/Library/Audio/Plug-Ins/HAL/DeskMateVirtualMic.driver"

@@ -871,8 +871,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
   link->log(
       link->is_lan_link
           ? "lan link up; waiting for ClientHello over encrypted TCP"
-          : "usb link up; waiting for the tablet to allow the USB accessory and send "
-            "ClientHello");
+          : "usb interface claimed; waiting for ClientHello (accessory permission unknown)");
 
   while (!link->stop_requested.load() && !bridge->stop_requested.load()) {
     std::optional<deskmate::protocol::SessionFailure> failure_code;
@@ -2083,8 +2082,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
           line += " profile=" + negotiated;
         }
         if (state == "awaiting_client_hello") {
-          line +=
-              " (waiting for the device to allow the USB accessory, attempt " +
+          line += " (waiting for ClientHello, attempt " +
               std::to_string(handshake_failures + 1) + ")";
         }
         link->log(line);

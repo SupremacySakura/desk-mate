@@ -844,6 +844,21 @@ fn connection_diagnostics_guards_and_all_five_classes() {
         assert_eq!(auth.action, ConnectionFaultAction::RetryReconnect);
         assert!(auth.is_warning);
         assert!(auth.message.contains("8 秒"));
+
+        s.awaiting_client_hello_ms = 32_937;
+        s.active_device_label = "\"HDC Device\"".into();
+        s.last_usb_error = "hello_timeout (retrying the session, device has not answered)".into();
+        s.occupying_processes = vec!["adb".into(), "hdc".into()];
+        let stalled = classify_connection_fault(&s);
+        assert_eq!(stalled.kind, ConnectionFaultKind::DeviceAuthPending);
+        assert_eq!(stalled.action, ConnectionFaultAction::RetryReconnect);
+        assert!(!stalled.title.contains("允许"));
+        assert!(stalled.message.contains("32 秒"));
+        assert!(stalled.message.contains("允许"));
+        assert!(stalled.message.contains("没有弹窗"));
+        assert!(stalled.message.contains("关闭「USB 网络共享」"));
+        assert!(stalled.message.contains("重新插入数据线"));
+        assert!(stalled.stop_command.is_empty());
     }
 
     // Priority 4: SuspectedNonAoa

@@ -374,7 +374,7 @@ desk-mate/
 - **Windows: No new extended display is created (or only a manually selected physical monitor is shown)**:
   Install **[Parsec VDD](#step-2-optional-install-parsec-vdd-for-standalone-virtual-extended-displays)** and verify **Virtual Display Driver** is green in DeskMate **Settings**. Also close any manually opened `ParsecVDisplay` tray window and reconnect the cable. On hybrid-GPU (Optimus) laptops, the host automatically escalates `dxgi1 → dxgi0 → strict WGC`; if frames still do not arrive, set **`桌伴副屏.exe`** to **Power saving (integrated GPU)** in Windows Graphics Settings and retry.
 - **Device stays in "Waiting for confirmation" (`awaiting_client_hello`)**:
-  Make sure **DeskMate** is open in the foreground on your phone/tablet and tap **Allow** on the USB accessory permission dialog. The Android client reads the host serial number after permission is granted.
+  The host has claimed the USB interface and is waiting for the client handshake. Unlock the device, keep **DeskMate** in the foreground and tap **Allow** if prompted. If HarmonyOS shows neither a prompt nor a USB connection option, turn off USB tethering, then unplug and reconnect the cable. Retrying the handshake on the host does not re-enumerate the USB accessory. The Android client reads the host serial number after permission is granted.
 - **macOS: Black screen or no video frames after connecting**:
   Check **System Settings → Privacy & Security → Screen & System Audio Recording** and confirm DeskMate is enabled.
 - **macOS: Touch works visually in diagnostics, but Mac cursor doesn't move**:

@@ -311,13 +311,22 @@ pub fn classify_connection_fault(
         return finish_fault(signals, result);
     }
 
-    // Priority 3: Device switched to AOA and waiting for user consent >= 8s.
+    // Priority 3: A claimed USB interface does not tell us whether the device
+    // has published the accessory or displayed a permission dialog.
     if signals.in_awaiting_client_hello && signals.awaiting_client_hello_ms >= 8000 {
         result.kind = ConnectionFaultKind::DeviceAuthPending;
         result.is_warning = true;
         result.action = ConnectionFaultAction::RetryReconnect;
         result.action_label = "重新握手".to_string();
         let waited_sec = signals.awaiting_client_hello_ms / 1000;
+        if signals.platform == DiagnosticHostPlatform::MacOS {
+            result.title = "等待手机或平板响应 USB 连接".to_string();
+            result.message = format!(
+                "已等待 {waited_sec} 秒。请解锁设备并打开桌伴副屏。如有配件授权弹窗，请点「允许」。\
+若没有弹窗也看不到 USB 有线入口，请关闭「USB 网络共享」后拔下并重新插入数据线。"
+            );
+            return finish_fault(signals, result);
+        }
         result.title = "请在手机或平板上点击「允许访问」".to_string();
         result.message = format!(
             "有线配件通道已建立，正在等待移动设备确认 USB 配件授权并启动桌伴副屏（已等待 {waited_sec} 秒）。\

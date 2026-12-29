@@ -92,6 +92,8 @@ USB 和局域网任一链路收到 ClientHello 后，主机会用客户端平台
 必然不够）。超时只重建 `HostSession`，**不释放已 claim 的 USB 链路**：重新 claim
 会返回 `LIBUSB_ERROR_BUSY`，断开链路又会逼平板重新授权，两种情况都无法收敛。
 
+Mac 成功占用接口仅表示可等待 `ClientHello`，无法判断平板是否显示了授权弹窗。鸿蒙端没有弹窗也没有有线入口时，关闭平板的「USB 网络共享」后重新插线。排查时对照 `claimed interface` 日志的 `instance`（总线、地址、VID、PID）与 `recentAoaStartOnPort`（同一端口近期有 AOA START 记录）。该记录仅用于辅助判断重新枚举过程，不能证明本次授权状态。
+
 停止串流服务时，主机先向每个活动会话发送已有的 `PeerDisconnected` 通知，并限时等待 USB 写入完成，再释放链路。Android 收到通知后退出当前工作模式。
 
 退出时只做 `libusb_release_interface` + `libusb_close`。**不做** `set_configuration(0)`

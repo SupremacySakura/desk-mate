@@ -912,6 +912,40 @@ bool test_system_sleep_wake_and_connection_diagnostics() {
     return false;
   }
 
+  // An unanswered LAN hello must not produce USB permission advice. Simulate
+  // a running discovery worker without probing any real USB devices.
+  {
+    bridge->discovery_worker = std::thread([] {});
+    auto link = std::make_shared<DeviceLink>();
+    link->bridge = bridge;
+    link->link_id = 1;
+    link->cached_state = "awaiting_client_hello";
+    link->awaiting_client_hello_active = true;
+    link->awaiting_client_hello_since =
+        std::chrono::steady_clock::now() - std::chrono::seconds(33);
+    bridge->links[link->link_id] = link;
+    auto snapshot = [&] {
+      char *raw = dm_bridge_snapshot(bridge);
+      std::string result = raw ? raw : "";
+      std::free(raw);
+      return result;
+    };
+    link->is_lan_link = true;
+    const auto lan = snapshot();
+    link->is_lan_link = false;
+    const auto usb = snapshot();
+    bridge->links.clear();
+    bridge->discovery_worker.join();
+    if (lan.find("\"faultKind\":\"none\"") == std::string::npos ||
+        usb.find("\"faultKind\":\"device_auth_pending\"") == std::string::npos ||
+        usb.find("没有弹窗") == std::string::npos ||
+        usb.find("USB 网络共享") == std::string::npos) {
+      std::fprintf(stderr, "FAIL ClientHello diagnostics for LAN vs USB\n");
+      dm_bridge_destroy(bridge);
+      return false;
+    }
+  }
+
   // WillSleep must succeed and activate sleep guard even with zero links.
   if (dm_bridge_host_event(bridge, DM_HOST_EVENT_WILL_SLEEP) != 0 ||
       !bridge->system_sleeping.load()) {
