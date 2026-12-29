@@ -71,6 +71,20 @@ struct VirtualDisplayManagerTestAccess {
     std::lock_guard lock(manager.mutex_);
     return manager.mtt_managed_count_;
   }
+
+  // Must only be called from a DriverHooks callback while manager.mutex_ is
+  // already held (e.g., add_parsec) to deterministically simulate an exiting
+  // keepalive thread created by a concurrent destroy_display().
+  static void inject_exiting_keepalive_locked(VirtualDisplayManager& manager,
+                                              std::thread exiting_thread) {
+    manager.keepalive_stop_.store(true, std::memory_order_release);
+    manager.keepalive_thread_ = std::move(exiting_thread);
+  }
+
+  static bool keepalive_thread_joinable(const VirtualDisplayManager& manager) {
+    std::lock_guard lock(manager.mutex_);
+    return manager.keepalive_thread_.joinable();
+  }
 };
 
 #ifndef _WIN32
@@ -16835,6 +16849,242 @@ void test_windows_v250_smart_idle_presets_priority_and_readiness() {
   link.close_transport();
 }
 
+void test_w2a_rebind_pause_gate_policy() {
+  using deskmate::windows::RebindPauseDecision;
+  using deskmate::windows::evaluate_rebind_pause_result;
+
+  // Timeout while still running must abort rebind and skip cleanup_resources().
+  CHECK(evaluate_rebind_pause_result(false, false, true) ==
+        RebindPauseDecision::AbortAndTeardown);
+  // Concurrent stop woke wait_for before encoder thread confirmed pause:
+  // encoder thread may still be inside an MFT driver call, so must abort.
+  CHECK(evaluate_rebind_pause_result(true, false, false) ==
+        RebindPauseDecision::AbortAndTeardown);
+  // Concurrent stop while paused also wakes encoder_loop()'s wait, so abort.
+  CHECK(evaluate_rebind_pause_result(true, true, false) ==
+        RebindPauseDecision::AbortAndTeardown);
+  // Wait not satisfied must never proceed even if encoder_paused flag is set.
+  CHECK(evaluate_rebind_pause_result(false, true, true) ==
+        RebindPauseDecision::AbortAndTeardown);
+  // Only a satisfied wait with encoder confirmed paused and still running
+  // may safely enter cleanup_resources() for DXGI/WGC rebind.
+  CHECK(evaluate_rebind_pause_result(true, true, true) ==
+        RebindPauseDecision::Proceed);
+}
+
+void test_w2a_virtual_display_keepalive_join_concurrency() {
+  using deskmate::windows::MonitorInfo;
+  using deskmate::windows::VirtualDisplayManager;
+  using deskmate::windows::VirtualDisplayManagerTestAccess;
+
+  // Subcase A: concurrent create_display(same link_id) and create_display(other)
+  // during the unlocked exiting-keepalive join window must NOT trigger a
+  // duplicate VDD_IOCTL_ADD.
+  {
+    VirtualDisplayManager mgr;
+    std::atomic<int> add_count{0};
+    std::atomic<int> remove_count{0};
+    std::atomic<int> active_displays{0};
+    std::atomic<bool> add_entered{false};
+    std::atomic<bool> release_exiting{false};
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+
+    VirtualDisplayManagerTestAccess::DriverHooks hooks;
+    hooks.add_parsec = [&]() -> std::optional<int> {
+      const int idx = add_count.fetch_add(1, std::memory_order_acq_rel);
+      active_displays.fetch_add(1, std::memory_order_acq_rel);
+      if (idx == 0) {
+        std::thread exiting([&]() {
+          std::unique_lock lk(gate_mu);
+          gate_cv.wait(lk, [&] {
+            return release_exiting.load(std::memory_order_acquire);
+          });
+        });
+        VirtualDisplayManagerTestAccess::inject_exiting_keepalive_locked(
+            mgr, std::move(exiting));
+        add_entered.store(true, std::memory_order_release);
+      }
+      return idx;
+    };
+    hooks.remove_parsec = [&](std::uint16_t, std::uint32_t& err) {
+      err = 0;
+      remove_count.fetch_add(1, std::memory_order_acq_rel);
+      active_displays.fetch_sub(1, std::memory_order_acq_rel);
+      return true;
+    };
+    hooks.update_parsec = [](std::uint32_t& err) {
+      err = 0;
+      return true;
+    };
+    hooks.expose_monitor = []() {
+      MonitorInfo m;
+      m.handle = 0xABCD1ULL;
+      m.name = R"(\\.\DISPLAY9)";
+      m.width = 1920;
+      m.height = 1080;
+      m.refresh_hz = 60;
+      m.is_virtual = true;
+      return m;
+    };
+    VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+
+    std::uintptr_t created_handle = 0;
+    std::string create_log;
+    std::thread creator([&]() {
+      created_handle = mgr.create_display(1, 1920, 1080, 60, create_log);
+    });
+
+    // Wait deterministically until creator has moved keepalive_thread_ into
+    // its local `exiting` variable and unlocked mutex_ for exiting.join().
+    while (!add_entered.load(std::memory_order_acquire) ||
+           VirtualDisplayManagerTestAccess::keepalive_thread_joinable(mgr)) {
+      std::this_thread::yield();
+    }
+
+    std::string dup_log;
+    CHECK(mgr.create_display(1, 1920, 1080, 60, dup_log) == 0);
+    std::string other_log;
+    CHECK(mgr.create_display(2, 1920, 1080, 60, other_log) == 0);
+    CHECK(add_count.load(std::memory_order_acquire) == 1);
+
+    {
+      std::lock_guard lk(gate_mu);
+      release_exiting.store(true, std::memory_order_release);
+    }
+    gate_cv.notify_all();
+    creator.join();
+
+    CHECK(created_handle == 0xABCD1ULL);
+    CHECK(mgr.has_managed_display(1));
+    CHECK(add_count.load(std::memory_order_acquire) == 1);
+
+    std::string destroy_log;
+    mgr.destroy_all(destroy_log);
+    CHECK(remove_count.load(std::memory_order_acquire) == 1);
+    CHECK(active_displays.load(std::memory_order_acquire) == 0);
+  }
+
+  // Subcase B: concurrent destroy_all() during the unlocked exiting-keepalive
+  // join window must find and remove the in-flight display (no leaked ADD),
+  // and the resuming create_display() must abort and return 0.
+  {
+    VirtualDisplayManager mgr;
+    std::atomic<int> add_count{0};
+    std::atomic<int> remove_count{0};
+    std::atomic<int> active_displays{0};
+    std::atomic<bool> add_entered{false};
+    std::atomic<bool> release_exiting{false};
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+
+    VirtualDisplayManagerTestAccess::DriverHooks hooks;
+    hooks.add_parsec = [&]() -> std::optional<int> {
+      const int idx = add_count.fetch_add(1, std::memory_order_acq_rel);
+      active_displays.fetch_add(1, std::memory_order_acq_rel);
+      if (idx == 0) {
+        std::thread exiting([&]() {
+          std::unique_lock lk(gate_mu);
+          gate_cv.wait(lk, [&] {
+            return release_exiting.load(std::memory_order_acquire);
+          });
+        });
+        VirtualDisplayManagerTestAccess::inject_exiting_keepalive_locked(
+            mgr, std::move(exiting));
+        add_entered.store(true, std::memory_order_release);
+      }
+      return idx;
+    };
+    hooks.remove_parsec = [&](std::uint16_t, std::uint32_t& err) {
+      err = 0;
+      remove_count.fetch_add(1, std::memory_order_acq_rel);
+      active_displays.fetch_sub(1, std::memory_order_acq_rel);
+      return true;
+    };
+    hooks.update_parsec = [](std::uint32_t& err) {
+      err = 0;
+      return true;
+    };
+    hooks.expose_monitor = []() {
+      MonitorInfo m;
+      m.handle = 0xABCD2ULL;
+      m.name = R"(\\.\DISPLAY10)";
+      m.width = 1920;
+      m.height = 1080;
+      m.refresh_hz = 60;
+      m.is_virtual = true;
+      return m;
+    };
+    VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+
+    std::uintptr_t created_handle = 0xDEADULL;
+    std::string create_log;
+    std::thread creator([&]() {
+      created_handle = mgr.create_display(1, 1920, 1080, 60, create_log);
+    });
+
+    while (!add_entered.load(std::memory_order_acquire) ||
+           VirtualDisplayManagerTestAccess::keepalive_thread_joinable(mgr)) {
+      std::this_thread::yield();
+    }
+
+    std::string destroy_log;
+    mgr.destroy_all(destroy_log);
+    CHECK(remove_count.load(std::memory_order_acquire) == 1);
+    CHECK(active_displays.load(std::memory_order_acquire) == 0);
+    CHECK(!mgr.has_managed_display(1));
+
+    {
+      std::lock_guard lk(gate_mu);
+      release_exiting.store(true, std::memory_order_release);
+    }
+    gate_cv.notify_all();
+    creator.join();
+
+    CHECK(created_handle == 0);
+    CHECK(!mgr.has_managed_display(1));
+    CHECK(add_count.load(std::memory_order_acquire) == 1);
+    CHECK(remove_count.load(std::memory_order_acquire) == 1);
+    CHECK(active_displays.load(std::memory_order_acquire) == 0);
+  }
+}
+
+void test_w2a_updater_work_dir_validation() {
+  using deskmate::windows::resolve_update_work_dir;
+
+  std::filesystem::path out_dir;
+  std::string err;
+
+  // Error code set: must reject even if path is non-empty.
+  std::error_code ec;
+  const auto valid_tmp = std::filesystem::temp_directory_path(ec);
+  CHECK(!ec && !valid_tmp.empty() && valid_tmp.is_absolute());
+
+  const auto fail_ec = std::make_error_code(std::errc::no_such_file_or_directory);
+  CHECK(!resolve_update_work_dir(valid_tmp, fail_ec, 12345U, out_dir, err));
+  CHECK(out_dir.empty());
+  CHECK(!err.empty());
+
+  // Empty temp dir with clear error code: must reject (never build relative path).
+  CHECK(!resolve_update_work_dir({}, std::error_code{}, 12345U, out_dir, err));
+  CHECK(out_dir.empty());
+  CHECK(!err.empty());
+
+  // Relative temp dir: must reject (never pass relative path to remove_all).
+  CHECK(!resolve_update_work_dir(std::filesystem::path("relative/tmp"),
+                                 std::error_code{}, 12345U, out_dir, err));
+  CHECK(out_dir.empty());
+  CHECK(!err.empty());
+
+  // Valid absolute temp dir with no error code: returns <tmp>/DeskMateUpdate-<pid>.
+  CHECK(resolve_update_work_dir(valid_tmp, std::error_code{}, 12345U, out_dir,
+                                err));
+  CHECK(err.empty());
+  CHECK(out_dir.is_absolute());
+  CHECK(out_dir.parent_path() == valid_tmp);
+  CHECK(out_dir.filename() == std::filesystem::path(L"DeskMateUpdate-12345"));
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
   if (argc == 2 && std::string_view(argv[1]) == "--strict-dxgi-probe") {
@@ -16980,6 +17230,9 @@ int main(int argc, char** argv) {
   test_concurrent_mic_start_preemption_single_owner();
 #endif
   test_windows_v250_smart_idle_presets_priority_and_readiness();
+  test_w2a_rebind_pause_gate_policy();
+  test_w2a_virtual_display_keepalive_join_concurrency();
+  test_w2a_updater_work_dir_validation();
 
   if (failures != 0) {
     return 1;

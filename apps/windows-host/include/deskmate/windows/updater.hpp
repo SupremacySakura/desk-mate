@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace deskmate::windows {
@@ -252,6 +253,10 @@ void wait_for_previous_instance_to_exit(std::uint32_t wait_pid,
                                         bool explicit_wait);
 
 void ensure_installer_version_synced_on_startup(bool allow_elevation_fallback);
+
+[[nodiscard]] bool resolve_update_work_dir(
+    const std::filesystem::path& temp_dir, std::error_code temp_dir_ec,
+    std::uint32_t pid, std::filesystem::path& out_dir, std::string& error_out);
 
 [[nodiscard]] bool is_directory_writable(const std::filesystem::path& dir);
 

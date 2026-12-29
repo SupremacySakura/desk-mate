@@ -40,9 +40,11 @@ pub const K_MAX_QUEUED_TEXT_INPUT_MESSAGES: usize = 64;
 pub const K_MAX_QUEUED_READINESS_MESSAGES: usize = 64;
 pub const K_MAX_QUEUED_INPUT_SHARE_CONTROL_MESSAGES: usize = 64;
 pub const K_MAX_QUEUED_AUDIO_FRAMES: usize = 8;
+pub const K_MAX_QUEUED_VIDEO_FRAMES: usize = 64;
 
 pub(crate) const K_COMMIT_ACK_FIRST_IDR_STAGE: u8 = 2;
 pub(crate) const K_MAX_PENDING_LOW_PRIORITY_OUTBOUND: usize = 36;
+pub(crate) const K_MAX_PENDING_OUTBOUND: usize = 512;
 pub(crate) const K_MAX_QUEUED_CLIPBOARD_TEXTS: usize = 32;
 pub(crate) const K_MAX_QUEUED_V120_CONTROL_MESSAGES: usize = 64;
 const K_MAX_COALESCED_WRITE_BYTES: usize = 4096;
@@ -932,9 +934,21 @@ impl EndpointCore {
     }
 
     pub(crate) fn queue_outbound(&mut self, bytes: Vec<u8>) {
-        if !bytes.is_empty() {
-            self.outbound.push_back(bytes);
+        if bytes.is_empty() {
+            return;
         }
+        while self.outbound.len() >= K_MAX_PENDING_OUTBOUND {
+            if self.write_offset > 0 && self.outbound.len() > 1 {
+                // Preserve the partially written front frame to avoid corrupting wire framing.
+                let _ = self.outbound.remove(1);
+            } else if self.write_offset == 0 {
+                let _ = self.outbound.pop_front();
+                self.outbound_front_is_low_priority = false;
+            } else {
+                return;
+            }
+        }
+        self.outbound.push_back(bytes);
     }
 
     pub(crate) fn queue_low_priority_outbound(&mut self, bytes: Vec<u8>) {
@@ -1435,5 +1449,40 @@ impl EndpointCore {
     fn disarm_timeout(&mut self) {
         self.deadline_ns = None;
         self.timeout_failure = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_core_outbound_queue_is_bounded() {
+        let mut core = EndpointCore::new(SessionLimits::default(), 1);
+        let total = K_MAX_PENDING_OUTBOUND + 128;
+        for i in 0..total {
+            core.queue_outbound(i.to_le_bytes().to_vec());
+        }
+        assert_eq!(core.outbound.len(), K_MAX_PENDING_OUTBOUND);
+        // Oldest entries should have been dropped, preserving the newest packet.
+        assert_eq!(
+            core.outbound.front().unwrap(),
+            &(total - K_MAX_PENDING_OUTBOUND).to_le_bytes()
+        );
+        assert_eq!(core.outbound.back().unwrap(), &(total - 1).to_le_bytes());
+    }
+
+    #[test]
+    fn endpoint_core_outbound_preserves_partially_written_front_packet() {
+        let mut core = EndpointCore::new(SessionLimits::default(), 1);
+        let first = vec![0xAA; 16];
+        core.queue_outbound(first.clone());
+        core.write_offset = 4;
+        for i in 1..(K_MAX_PENDING_OUTBOUND + 32) {
+            core.queue_outbound(i.to_le_bytes().to_vec());
+        }
+        assert_eq!(core.outbound.len(), K_MAX_PENDING_OUTBOUND);
+        assert_eq!(core.outbound.front().unwrap(), &first);
+        assert_eq!(core.write_offset, 4);
     }
 }

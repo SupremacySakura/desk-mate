@@ -160,7 +160,9 @@ impl MicCapturer {
         if sample_rate_hz == 0 || channels == 0 {
             return false;
         }
+        let was_muted = self.muted.load(Ordering::Acquire);
         self.close();
+        self.muted.store(was_muted, Ordering::Release);
 
         let mut builder: *mut sys::OH_AudioStreamBuilder = ptr::null_mut();
         // SAFETY: valid out pointer passed to `OH_AudioStreamBuilder_Create`.
@@ -202,7 +204,6 @@ impl MicCapturer {
             chunk_bytes = MAX_MIC_CHUNK_BYTES - (MAX_MIC_CHUNK_BYTES % frame_bytes);
         }
 
-        self.muted.store(false, Ordering::Release);
         self.reset_accum.store(false, Ordering::Release);
         self.store_rms_level(0.0);
 
@@ -480,4 +481,26 @@ static MIC_API: deskmate_mobile_engine::mic_abi::MicApi =
 #[no_mangle]
 pub extern "C" fn dm_ohos_mic_v1() -> *const deskmate_mobile_engine::mic_abi::MicApi {
     &MIC_API
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_preserves_muted_state_across_reopen() {
+        let mut capturer = MicCapturer::new();
+        assert!(capturer.open(48_000, 1, false, Box::new(|_, _, _| {})));
+        capturer.set_muted(true);
+        assert!(capturer.is_muted());
+
+        // Reopen (e.g., toggling AEC/NS) must keep muted == true.
+        assert!(capturer.open(48_000, 1, true, Box::new(|_, _, _| {})));
+        assert!(capturer.is_muted());
+        assert!(capturer.aec_ns_enabled());
+
+        // Explicit close resets mute state.
+        capturer.close();
+        assert!(!capturer.is_muted());
+    }
 }

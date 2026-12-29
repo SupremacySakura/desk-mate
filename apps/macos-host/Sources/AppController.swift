@@ -449,7 +449,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if channel.captureWanted && videoEnabled && !channel.removedFromBridge {
                 channel.capturePausedForSystemState = true
             }
-            if channel.capture != nil {
+            if channel.capture != nil || channel.inFlightCapture != nil {
                 stopCapture(for: channel, destroyAutoDisplay: false)
             }
         }
@@ -704,7 +704,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             channel.destroyDisplayTask?.cancel()
         }
         let activeChannels = allChannels.filter {
-            $0.capture != nil || $0.captureStarting || $0.captureStopTask != nil
+            $0.capture != nil || $0.inFlightCapture != nil || $0.captureStarting || $0.captureStopTask != nil
         }
         guard !activeChannels.isEmpty else { return .terminateNow }
 
@@ -719,11 +719,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { finish() }
         Task { @MainActor in
             for channel in activeChannels {
+                let (capture, inFlight) = CaptureLifecyclePolicy.cancelAndBumpGeneration(
+                    generation: &channel.captureGeneration,
+                    active: &channel.capture,
+                    inFlight: &channel.inFlightCapture
+                )
+                capture?.requestStop()
+                inFlight?.requestStop()
                 await channel.waitForCaptureStartToFinish()
                 await channel.captureStopTask?.value
-                if let capture = channel.capture {
-                    channel.capture = nil
+                if let capture {
                     await capture.stop()
+                }
+                if let inFlight, inFlight !== capture {
+                    await inFlight.stop()
+                }
+                if let lateCapture = channel.capture {
+                    channel.capture = nil
+                    await lateCapture.stop()
                 }
             }
             finish()

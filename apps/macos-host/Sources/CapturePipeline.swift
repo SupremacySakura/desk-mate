@@ -108,6 +108,58 @@ struct StartupConfigSyncPlan: Equatable {
     }
 }
 
+struct CaptureStartTicket: Equatable {
+    let generation: UInt64
+}
+
+enum CaptureCommitAction<Pipeline: AnyObject> {
+    case commit(replacing: Pipeline?)
+    case rejectStale
+}
+
+enum CaptureLifecyclePolicy {
+    static func beginStart<Pipeline: AnyObject>(
+        generation: UInt64,
+        inFlight: inout Pipeline?,
+        pipeline: Pipeline
+    ) -> CaptureStartTicket {
+        inFlight = pipeline
+        return CaptureStartTicket(generation: generation)
+    }
+
+    static func cancelAndBumpGeneration<Pipeline: AnyObject>(
+        generation: inout UInt64,
+        active: inout Pipeline?,
+        inFlight: inout Pipeline?
+    ) -> (active: Pipeline?, inFlight: Pipeline?) {
+        generation &+= 1
+        let prevActive = active
+        let prevInFlight = inFlight
+        active = nil
+        inFlight = nil
+        return (prevActive, prevInFlight)
+    }
+
+    static func finishStart<Pipeline: AnyObject>(
+        ticket: CaptureStartTicket,
+        currentGeneration: UInt64,
+        isAllowed: Bool,
+        active: inout Pipeline?,
+        inFlight: inout Pipeline?,
+        pipeline: Pipeline
+    ) -> CaptureCommitAction<Pipeline> {
+        if inFlight === pipeline {
+            inFlight = nil
+        }
+        guard ticket.generation == currentGeneration, isAllowed else {
+            return .rejectStale
+        }
+        let previous = (active !== pipeline) ? active : nil
+        active = pipeline
+        return .commit(replacing: previous)
+    }
+}
+
 final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     let displayID: UInt32
     let width: Int
@@ -1080,118 +1132,348 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         failedEncoder?.stop()
     }
 
-    private func startStreamAttempt(target: SCDisplay, config: ResolvedStreamColorConfig, activeEncoder: VideoEncoderCore) async throws {
+    private func teardownCancelledStartAttempt(
+        stream cancelledStream: SCStream?,
+        wasStarted: Bool,
+        outputWasAdded: Bool,
+        encoder cancelledEncoder: VideoEncoderCore?
+    ) async {
+        let wasRegistered = locked { () -> Bool in
+            let reg = outputRegistered
+            if stream === cancelledStream || cancelledStream == nil {
+                stream = nil
+                outputRegistered = false
+            }
+            started = false
+            if encoder === cancelledEncoder || cancelledEncoder == nil {
+                encoder = nil
+            }
+            pendingEncodeFrame = nil
+            consecutiveIdleFrames = 0
+            return reg
+        }
+        if let cancelledStream {
+            if wasStarted {
+                do {
+                    try await cancelledStream.stopCapture()
+                } catch {
+                    NSLog("DeskMate: stopCapture ignored error during cancelled start: %@",
+                          error.localizedDescription)
+                }
+            }
+            if outputWasAdded || wasRegistered {
+                do {
+                    try cancelledStream.removeStreamOutput(self, type: .screen)
+                } catch {
+                    NSLog("DeskMate: removeStreamOutput ignored error during cancelled start: %@",
+                          error.localizedDescription)
+                }
+            }
+        }
+        captureQueue.sync {
+            self.stopIdleTimerOnCaptureQueue()
+            self.idlePacer.reset()
+            self.locked { self.cachedIsIdlePaced = false }
+        }
+        encodeQueue.sync {}
+        cancelledEncoder?.stop()
+    }
+
+    private func startStreamAttempt(target: SCDisplay, config: ResolvedStreamColorConfig, activeEncoder: VideoEncoderCore) async throws -> SCStream {
+        if locked({ stopping }) {
+            cleanupFailedStartAttempt(stream: nil, encoder: activeEncoder)
+            throw CancellationError()
+        }
         let configuration = makeStreamConfiguration(colorConfig: config)
         let filter = SCContentFilter(display: target, excludingWindows: [])
         let candidateStream = SCStream(filter: filter, configuration: configuration, delegate: self)
-        locked {
+        let attached = locked { () -> Bool in
+            guard !stopping else { return false }
             self.encoder = activeEncoder
             self.stream = candidateStream
             self.resolvedColorConfig = config
+            return true
+        }
+        guard attached else {
+            await teardownCancelledStartAttempt(stream: nil, wasStarted: false, outputWasAdded: false, encoder: activeEncoder)
+            throw CancellationError()
         }
         do {
             try candidateStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
-            locked { outputRegistered = true }
         } catch {
             cleanupFailedStartAttempt(stream: candidateStream, encoder: activeEncoder)
             throw CaptureError.outputRegistration(error.localizedDescription)
         }
+        let registered = locked { () -> Bool in
+            guard !stopping else { return false }
+            outputRegistered = true
+            return true
+        }
+        guard registered else {
+            await teardownCancelledStartAttempt(stream: candidateStream, wasStarted: false, outputWasAdded: true, encoder: activeEncoder)
+            throw CancellationError()
+        }
         do {
             try await candidateStream.startCapture()
         } catch {
+            if locked({ stopping }) {
+                await teardownCancelledStartAttempt(stream: candidateStream, wasStarted: false, outputWasAdded: true, encoder: activeEncoder)
+                throw CancellationError()
+            }
             cleanupFailedStartAttempt(stream: candidateStream, encoder: activeEncoder)
             throw CaptureError.start(error.localizedDescription)
+        }
+        if locked({ stopping }) {
+            await teardownCancelledStartAttempt(stream: candidateStream, wasStarted: true, outputWasAdded: true, encoder: activeEncoder)
+            throw CancellationError()
+        }
+        return candidateStream
+    }
+
+    internal static func executeStartWorkflow<Display, Stream, Encoder>(
+        isStopping: () -> Bool,
+        buildEncoder: () throws -> (encoder: Encoder, pixelFormat: StreamPixelFormat),
+        buildFallbackEncoder: (_ primaryError: Error) throws -> Encoder,
+        onEncoderBuilt: (_ encoder: Encoder, _ isFallback: Bool) -> Bool,
+        findDisplay: (_ attempt: Int) async -> (display: Display?, lastError: Error?),
+        sleepNanoseconds: (UInt64) async -> Void,
+        startStream: (_ target: Display, _ encoder: Encoder, _ isFallback: Bool) async throws -> Stream,
+        teardownCancelledStream: (Stream, Encoder) async -> Void,
+        cleanupEncoder: (Encoder) -> Void,
+        commitStarted: (_ stream: Stream, _ encoder: Encoder, _ usedFallback: Bool) -> Bool,
+        maxDisplayAttempts: Int = 25,
+        retryDelayNanoseconds: UInt64 = 100_000_000,
+        missingDisplayError: (Error?) -> Error
+    ) async throws -> (stream: Stream, usedFallback: Bool) {
+        if isStopping() {
+            throw CancellationError()
+        }
+
+        let built = try buildEncoder()
+        var activeEncoder = built.encoder
+        let initialPixelFormat = built.pixelFormat
+        if isStopping() || !onEncoderBuilt(activeEncoder, false) {
+            cleanupEncoder(activeEncoder)
+            throw CancellationError()
+        }
+
+        var targetDisplay: Display?
+        var lastContentError: Error?
+        for attempt in 0..<maxDisplayAttempts {
+            if isStopping() {
+                cleanupEncoder(activeEncoder)
+                throw CancellationError()
+            }
+            let result = await findDisplay(attempt)
+            if isStopping() {
+                cleanupEncoder(activeEncoder)
+                throw CancellationError()
+            }
+            if let found = result.display {
+                targetDisplay = found
+                break
+            }
+            if let err = result.lastError {
+                lastContentError = err
+            }
+            if attempt < maxDisplayAttempts - 1 {
+                await sleepNanoseconds(retryDelayNanoseconds)
+                if isStopping() {
+                    cleanupEncoder(activeEncoder)
+                    throw CancellationError()
+                }
+            }
+        }
+
+        guard let target = targetDisplay else {
+            cleanupEncoder(activeEncoder)
+            throw missingDisplayError(lastContentError)
+        }
+
+        if isStopping() {
+            cleanupEncoder(activeEncoder)
+            throw CancellationError()
+        }
+
+        let startedStream: Stream
+        var usedFallback = false
+        do {
+            startedStream = try await startStream(target, activeEncoder, false)
+        } catch is CancellationError {
+            cleanupEncoder(activeEncoder)
+            throw CancellationError()
+        } catch {
+            if isStopping() {
+                cleanupEncoder(activeEncoder)
+                throw CancellationError()
+            }
+            guard initialPixelFormat == .p010 else {
+                throw error
+            }
+            let fallbackEncoder = try buildFallbackEncoder(error)
+            if isStopping() || !onEncoderBuilt(fallbackEncoder, true) {
+                cleanupEncoder(fallbackEncoder)
+                throw CancellationError()
+            }
+            activeEncoder = fallbackEncoder
+            do {
+                startedStream = try await startStream(target, fallbackEncoder, true)
+            } catch is CancellationError {
+                cleanupEncoder(fallbackEncoder)
+                throw CancellationError()
+            } catch {
+                if isStopping() {
+                    cleanupEncoder(fallbackEncoder)
+                    throw CancellationError()
+                }
+                throw error
+            }
+            usedFallback = true
+        }
+
+        if isStopping() || !commitStarted(startedStream, activeEncoder, usedFallback) {
+            await teardownCancelledStream(startedStream, activeEncoder)
+            throw CancellationError()
+        }
+
+        return (startedStream, usedFallback)
+    }
+
+    func requestStop() {
+        locked {
+            stopping = true
+            colorUpdateToken &+= 1
+            colorUpdateInFlight = false
+            pendingEncodeFrame = nil
         }
     }
 
     func start() async throws {
-        let (preset, maxMbps, desiredConfig) = locked {
+        let (preset, maxMbps, desiredConfig, alreadyStopping) = locked { () -> (StreamQualityPreset, Int, ResolvedStreamColorConfig, Bool) in
+            if stopping {
+                return (qualityPreset, maxBitrateMbps, resolvedColorConfig, true)
+            }
             runtimeMain10FallbackOccurred = false
-            return (qualityPreset, maxBitrateMbps, resolvedColorConfig)
+            return (qualityPreset, maxBitrateMbps, resolvedColorConfig, false)
         }
-        var activeEncoder: VideoEncoderCore
-        var appliedConfig: ResolvedStreamColorConfig
+        guard !alreadyStopping else {
+            throw CancellationError()
+        }
+
+        var appliedConfig = desiredConfig
         var triggeredMain10Fallback = false
-        do {
-            let built = try buildEncoderWithFallback(
-                preset: preset,
-                maxMbps: maxMbps,
-                desiredConfig: desiredConfig
-            )
-            activeEncoder = built.encoder
-            let startToken = built.token
-            appliedConfig = built.appliedConfig
-            triggeredMain10Fallback = built.runtimeMain10Fallback
-            locked {
-                encoder = activeEncoder
-                encoderToken = startToken
-                resolvedColorConfig = appliedConfig
-            }
-        } catch {
-            throw CaptureError.encoderCreation("\(error)")
-        }
+        var startToken: UInt64 = 0
+        var fallbackConfig = Self.makeFallback8BitConfig(from: desiredConfig)
+        var fallbackToken: UInt64 = 0
 
-        var targetDisplay: SCDisplay?
-        var lastContentError: Error?
-        for attempt in 0..<25 {
-            do {
-                let content = try await SCShareableContent.current
-                if let found = content.displays.first(where: { $0.displayID == displayID }) {
-                    targetDisplay = found
-                    break
+        _ = try await Self.executeStartWorkflow(
+            isStopping: { self.locked { self.stopping } },
+            buildEncoder: {
+                do {
+                    let built = try self.buildEncoderWithFallback(
+                        preset: preset,
+                        maxMbps: maxMbps,
+                        desiredConfig: desiredConfig
+                    )
+                    startToken = built.token
+                    appliedConfig = built.appliedConfig
+                    triggeredMain10Fallback = built.runtimeMain10Fallback
+                    return (built.encoder, built.appliedConfig.pixelFormat)
+                } catch {
+                    throw CaptureError.encoderCreation("\(error)")
                 }
-            } catch {
-                lastContentError = error
-            }
-            if attempt < 24 {
-                try? await Task.sleep(nanoseconds: 100_000_000)
-            }
-        }
-        guard let target = targetDisplay else {
-            cleanupFailedStartAttempt(stream: nil, encoder: activeEncoder)
-            if let lastContentError {
-                throw CaptureError.start("SCShareableContent.current failed: \(lastContentError.localizedDescription)")
-            }
-            throw CaptureError.targetDisplayMissing(displayID)
-        }
-
-        do {
-            try await startStreamAttempt(target: target, config: appliedConfig, activeEncoder: activeEncoder)
-        } catch {
-            guard appliedConfig.pixelFormat == .p010 else {
-                throw error
-            }
-            NSLog(
-                "DeskMate: SCStream P010 start failed (%@); retrying once with 8-bit NV12 fallback",
-                "\(error)"
-            )
-            let fallbackConfig = Self.makeFallback8BitConfig(from: appliedConfig)
-            let fallbackEncoder: VideoEncoderCore
-            let fbToken = nextEncoderToken()
-            do {
-                fallbackEncoder = try makeNV12Encoder(
-                    preset: preset,
-                    maxMbps: maxMbps,
-                    token: fbToken,
-                    effectiveColorSpace: fallbackConfig.effectiveColorSpace
+            },
+            buildFallbackEncoder: { primaryError in
+                NSLog(
+                    "DeskMate: SCStream P010 start failed (%@); retrying once with 8-bit NV12 fallback",
+                    "\(primaryError)"
                 )
-            } catch let encError {
-                throw CaptureError.encoderCreation("\(encError)")
+                let nextFallbackConfig = Self.makeFallback8BitConfig(from: appliedConfig)
+                let fbToken = self.nextEncoderToken()
+                do {
+                    let enc = try self.makeNV12Encoder(
+                        preset: preset,
+                        maxMbps: maxMbps,
+                        token: fbToken,
+                        effectiveColorSpace: nextFallbackConfig.effectiveColorSpace
+                    )
+                    fallbackConfig = nextFallbackConfig
+                    fallbackToken = fbToken
+                    return enc
+                } catch let encError {
+                    throw CaptureError.encoderCreation("\(encError)")
+                }
+            },
+            onEncoderBuilt: { enc, isFallback in
+                self.locked {
+                    guard !self.stopping else { return false }
+                    self.encoder = enc
+                    if isFallback {
+                        self.encoderToken = fallbackToken
+                        self.resolvedColorConfig = fallbackConfig
+                    } else {
+                        self.encoderToken = startToken
+                        self.resolvedColorConfig = appliedConfig
+                    }
+                    return true
+                }
+            },
+            findDisplay: { _ in
+                do {
+                    let content = try await SCShareableContent.current
+                    let found = content.displays.first(where: { $0.displayID == self.displayID })
+                    return (found, nil)
+                } catch {
+                    return (nil, error)
+                }
+            },
+            sleepNanoseconds: { ns in
+                try? await Task.sleep(nanoseconds: ns)
+            },
+            startStream: { target, enc, isFallback in
+                let cfg = isFallback ? fallbackConfig : appliedConfig
+                let startedStream = try await self.startStreamAttempt(
+                    target: target,
+                    config: cfg,
+                    activeEncoder: enc
+                )
+                if isFallback {
+                    appliedConfig = fallbackConfig
+                    triggeredMain10Fallback = true
+                }
+                return startedStream
+            },
+            teardownCancelledStream: { cancelledStream, cancelledEncoder in
+                await self.teardownCancelledStartAttempt(
+                    stream: cancelledStream,
+                    wasStarted: true,
+                    outputWasAdded: true,
+                    encoder: cancelledEncoder
+                )
+            },
+            cleanupEncoder: { enc in
+                self.cleanupFailedStartAttempt(stream: nil, encoder: enc)
+            },
+            commitStarted: { _, _, _ in
+                self.locked {
+                    guard !self.stopping else { return false }
+                    self.started = true
+                    self.runtimeMain10FallbackOccurred = triggeredMain10Fallback
+                    return true
+                }
+            },
+            missingDisplayError: { lastContentError in
+                if let lastContentError {
+                    return CaptureError.start("SCShareableContent.current failed: \(lastContentError.localizedDescription)")
+                }
+                return CaptureError.targetDisplayMissing(self.displayID)
             }
-            locked { encoderToken = fbToken }
-            try await startStreamAttempt(target: target, config: fallbackConfig, activeEncoder: fallbackEncoder)
-            appliedConfig = fallbackConfig
-            triggeredMain10Fallback = true
-        }
+        )
 
-        locked {
-            started = true
-            runtimeMain10FallbackOccurred = triggeredMain10Fallback
-        }
         captureQueue.sync {
             self.startIdleTimerOnCaptureQueue()
         }
-        if appliedConfig != desiredConfig {
+        if appliedConfig != desiredConfig && !locked({ stopping }) {
             let cbRev = locked { activeColorProfileRevision }
             onColorConfigChanged?(appliedConfig, triggeredMain10Fallback, cbRev)
         }

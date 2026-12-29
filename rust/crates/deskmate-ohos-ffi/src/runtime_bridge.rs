@@ -116,6 +116,9 @@ pub extern "C" fn dm_ohos_runtime_create() -> *mut c_void {
 /// `handle` must be a live pointer returned by `dm_ohos_runtime_create`.
 #[no_mangle]
 pub unsafe extern "C" fn dm_ohos_runtime_destroy(handle: *mut c_void) {
+    if handle.is_null() {
+        return;
+    }
     let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
         if let Some(rt) = runtime_mut(handle) {
             rt.set_clipboard_callback(None);
@@ -743,9 +746,10 @@ pub unsafe extern "C" fn dm_ohos_rt_set_mic_aec_enabled(
             return false;
         };
         let was_running = rt.is_native_mic_running();
+        let was_muted = rt.is_native_mic_local_muted();
         rt.set_native_mic_aec_enabled(enabled);
         if was_running {
-            return rt.start_native_mic(48_000, 1, enabled, false);
+            return rt.start_native_mic(48_000, 1, enabled, was_muted);
         }
         true
     }))
@@ -1034,6 +1038,37 @@ mod tests {
             assert!(dm_ohos_rt_set_mic_aec_enabled(handle, true));
             dm_ohos_rt_set_clipboard_callback(handle, None, ptr::null_mut());
             let _cb_fn: Option<EngineClipboardCallbackFn> = Some(cb);
+            dm_ohos_runtime_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn runtime_destroy_null_handle_is_noop() {
+        unsafe {
+            dm_ohos_runtime_destroy(ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn toggling_mic_aec_preserves_muted_state() {
+        let handle = dm_ohos_runtime_create();
+        assert!(!handle.is_null());
+        unsafe {
+            assert!(dm_ohos_rt_start_mic_capture(handle, 1, 1, 0));
+            assert!(dm_ohos_rt_set_mic_local_muted(handle, true));
+            assert!(dm_ohos_rt_set_mic_aec_enabled(handle, true));
+            let rt = runtime_ref(handle).expect("live runtime");
+            assert!(
+                rt.is_native_mic_local_muted(),
+                "local mute state must be preserved when toggling AEC/NS"
+            );
+            assert!(
+                rt.snapshot_json().contains("\"mic_muted\":true")
+                    || rt.snapshot_json().contains("\"micMuted\":true"),
+                "snapshot must keep mic muted after toggling AEC/NS: {}",
+                rt.snapshot_json()
+            );
+            assert!(dm_ohos_rt_stop_mic_capture(handle));
             dm_ohos_runtime_destroy(handle);
         }
     }

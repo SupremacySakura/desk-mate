@@ -93,6 +93,21 @@ struct AcquireFailureCounts {
     CaptureBackend backend, std::uint32_t last_acquire_hr,
     const AcquireFailureCounts& counts);
 
+// Returns Proceed only when the encoder thread actually confirmed pause while
+// still running. On timeout or concurrent stop (!running), abort rebind so
+// outer teardown joins encoder_thread_ before destroying D3D/MFT resources.
+enum class RebindPauseDecision {
+  Proceed = 0,
+  AbortAndTeardown = 1,
+};
+
+[[nodiscard]] constexpr RebindPauseDecision evaluate_rebind_pause_result(
+    bool wait_satisfied, bool encoder_paused, bool running) noexcept {
+  return (wait_satisfied && encoder_paused && running)
+             ? RebindPauseDecision::Proceed
+             : RebindPauseDecision::AbortAndTeardown;
+}
+
 // Monotonic escalation state machine for DXGI hybrid-GPU (Optimus) failures:
 //   dxgi1 --(3 fatal AcquireNextFrame with cap=0)--> dxgi0 (recreate device)
 //   dxgi0 --(3 fatal AcquireNextFrame with cap=0)--> wgc

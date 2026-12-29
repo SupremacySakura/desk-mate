@@ -1440,6 +1440,388 @@ private func testConcurrentEncodeAndBitrateUpdates() {
     }
 }
 
+private final class MockPipelineToken: Equatable {
+    let id: Int
+    init(_ id: Int) { self.id = id }
+    static func == (lhs: MockPipelineToken, rhs: MockPipelineToken) -> Bool { lhs === rhs }
+}
+
+private func runAsyncTestOrFail(_ label: String, _ body: @escaping () async -> Void) {
+    var done = false
+    let lock = NSLock()
+    Task {
+        await body()
+        lock.lock()
+        done = true
+        lock.unlock()
+    }
+    let deadline = Date().addingTimeInterval(10.0)
+    while Date() < deadline {
+        lock.lock()
+        let finished = done
+        lock.unlock()
+        if finished { return }
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+    }
+    expect(false, "[\(label)] async test timed out")
+}
+
+private func testCaptureStartCancellationDuringStop() {
+    struct MockStartFailure: Error {}
+
+    // 1. Already stopping before start enters.
+    runAsyncTestOrFail("already-stopping") {
+        var buildCount = 0
+        var threwCancellation = false
+        do {
+            _ = try await CapturePipeline.executeStartWorkflow(
+                isStopping: { true },
+                buildEncoder: {
+                    buildCount += 1
+                    return (encoder: MockPipelineToken(1), pixelFormat: .nv12)
+                },
+                buildFallbackEncoder: { _ in MockPipelineToken(2) },
+                onEncoderBuilt: { _, _ in true },
+                findDisplay: { _ in (display: UInt32(1), lastError: nil) },
+                sleepNanoseconds: { _ in },
+                startStream: { _, _, _ in MockPipelineToken(10) },
+                teardownCancelledStream: { _, _ in },
+                cleanupEncoder: { _ in },
+                commitStarted: { _, _, _ in true },
+                missingDisplayError: { _ in MockStartFailure() }
+            )
+        } catch is CancellationError {
+            threwCancellation = true
+        } catch {
+            expect(false, "already-stopping threw unexpected error: \(error)")
+        }
+        expect(threwCancellation && buildCount == 0,
+               "already-stopping must throw CancellationError without building encoder")
+    }
+
+    // 2. Stop arrives during SCShareableContent.current lookup.
+    runAsyncTestOrFail("stop-during-findDisplay") {
+        var stopping = false
+        var cleanedEncoders: [Int] = []
+        var streamStarted = false
+        var committed = false
+        var threwCancellation = false
+        do {
+            _ = try await CapturePipeline.executeStartWorkflow(
+                isStopping: { stopping },
+                buildEncoder: { (encoder: MockPipelineToken(1), pixelFormat: .nv12) },
+                buildFallbackEncoder: { _ in MockPipelineToken(2) },
+                onEncoderBuilt: { _, _ in !stopping },
+                findDisplay: { _ in
+                    stopping = true
+                    return (display: UInt32(42), lastError: nil)
+                },
+                sleepNanoseconds: { _ in },
+                startStream: { _, _, _ in
+                    streamStarted = true
+                    return MockPipelineToken(10)
+                },
+                teardownCancelledStream: { _, _ in },
+                cleanupEncoder: { cleanedEncoders.append($0.id) },
+                commitStarted: { _, _, _ in
+                    committed = true
+                    return true
+                },
+                missingDisplayError: { _ in MockStartFailure() }
+            )
+        } catch is CancellationError {
+            threwCancellation = true
+        } catch {
+            expect(false, "stop-during-findDisplay threw unexpected error: \(error)")
+        }
+        expect(threwCancellation && !streamStarted && !committed && cleanedEncoders == [1],
+               "stop-during-findDisplay must cancel cleanly and stop encoder without starting stream")
+    }
+
+    // 3. Stop arrives during retry sleep between SCShareableContent attempts.
+    runAsyncTestOrFail("stop-during-sleep") {
+        var stopping = false
+        var attempts = 0
+        var cleanedEncoders: [Int] = []
+        var streamStarted = false
+        var threwCancellation = false
+        do {
+            _ = try await CapturePipeline.executeStartWorkflow(
+                isStopping: { stopping },
+                buildEncoder: { (encoder: MockPipelineToken(1), pixelFormat: .nv12) },
+                buildFallbackEncoder: { _ in MockPipelineToken(2) },
+                onEncoderBuilt: { _, _ in !stopping },
+                findDisplay: { _ in
+                    attempts += 1
+                    return (display: nil as UInt32?, lastError: nil)
+                },
+                sleepNanoseconds: { _ in stopping = true },
+                startStream: { _, _, _ in
+                    streamStarted = true
+                    return MockPipelineToken(10)
+                },
+                teardownCancelledStream: { _, _ in },
+                cleanupEncoder: { cleanedEncoders.append($0.id) },
+                commitStarted: { _, _, _ in true },
+                maxDisplayAttempts: 5,
+                retryDelayNanoseconds: 1,
+                missingDisplayError: { _ in MockStartFailure() }
+            )
+        } catch is CancellationError {
+            threwCancellation = true
+        } catch {
+            expect(false, "stop-during-sleep threw unexpected error: \(error)")
+        }
+        expect(threwCancellation && attempts == 1 && !streamStarted && cleanedEncoders == [1],
+               "stop-during-sleep must exit retry loop cleanly")
+    }
+
+    // 4. Stop arrives while startStreamAttempt is awaiting SCStream.startCapture().
+    runAsyncTestOrFail("stop-during-startStream") {
+        var stopping = false
+        var tornDownStreams: [Int] = []
+        var tornDownEncoders: [Int] = []
+        var committed = false
+        var threwCancellation = false
+        do {
+            _ = try await CapturePipeline.executeStartWorkflow(
+                isStopping: { stopping },
+                buildEncoder: { (encoder: MockPipelineToken(1), pixelFormat: .nv12) },
+                buildFallbackEncoder: { _ in MockPipelineToken(2) },
+                onEncoderBuilt: { _, _ in !stopping },
+                findDisplay: { _ in (display: UInt32(7), lastError: nil) },
+                sleepNanoseconds: { _ in },
+                startStream: { _, _, _ in
+                    stopping = true
+                    return MockPipelineToken(11)
+                },
+                teardownCancelledStream: { stream, encoder in
+                    tornDownStreams.append(stream.id)
+                    tornDownEncoders.append(encoder.id)
+                },
+                cleanupEncoder: { _ in },
+                commitStarted: { _, _, _ in
+                    committed = true
+                    return true
+                },
+                missingDisplayError: { _ in MockStartFailure() }
+            )
+        } catch is CancellationError {
+            threwCancellation = true
+        } catch {
+            expect(false, "stop-during-startStream threw unexpected error: \(error)")
+        }
+        expect(threwCancellation && !committed && tornDownStreams == [11] && tornDownEncoders == [1],
+               "stop-during-startStream must tear down newly started stream and encoder")
+    }
+
+    // 5. P010 primary start fails while stopping -> must NOT enter NV12 fallback.
+    runAsyncTestOrFail("stop-skips-p010-fallback") {
+        var stopping = false
+        var fallbackBuilt = false
+        var cleanedEncoders: [Int] = []
+        var threwCancellation = false
+        do {
+            _ = try await CapturePipeline.executeStartWorkflow(
+                isStopping: { stopping },
+                buildEncoder: { (encoder: MockPipelineToken(1), pixelFormat: .p010) },
+                buildFallbackEncoder: { _ in
+                    fallbackBuilt = true
+                    return MockPipelineToken(2)
+                },
+                onEncoderBuilt: { _, _ in !stopping },
+                findDisplay: { _ in (display: UInt32(7), lastError: nil) },
+                sleepNanoseconds: { _ in },
+                startStream: { _, _, _ in
+                    stopping = true
+                    throw MockStartFailure()
+                },
+                teardownCancelledStream: { _, _ in },
+                cleanupEncoder: { cleanedEncoders.append($0.id) },
+                commitStarted: { _, _, _ in true },
+                missingDisplayError: { _ in MockStartFailure() }
+            )
+        } catch is CancellationError {
+            threwCancellation = true
+        } catch {
+            expect(false, "stop-skips-p010-fallback threw unexpected error: \(error)")
+        }
+        expect(threwCancellation && !fallbackBuilt && cleanedEncoders == [1],
+               "stop-skips-p010-fallback must not build NV12 fallback when stopping")
+    }
+
+    // 6. P010 falls back to NV12, stop arrives right at commit -> fallback stream torn down.
+    runAsyncTestOrFail("stop-during-nv12-fallback") {
+        var fallbackBuilt = false
+        var tornDownStreams: [Int] = []
+        var tornDownEncoders: [Int] = []
+        var threwCancellation = false
+        do {
+            _ = try await CapturePipeline.executeStartWorkflow(
+                isStopping: { false },
+                buildEncoder: { (encoder: MockPipelineToken(1), pixelFormat: .p010) },
+                buildFallbackEncoder: { _ in
+                    fallbackBuilt = true
+                    return MockPipelineToken(2)
+                },
+                onEncoderBuilt: { _, _ in true },
+                findDisplay: { _ in (display: UInt32(7), lastError: nil) },
+                sleepNanoseconds: { _ in },
+                startStream: { _, _, isFallback in
+                    if !isFallback { throw MockStartFailure() }
+                    return MockPipelineToken(22)
+                },
+                teardownCancelledStream: { stream, encoder in
+                    tornDownStreams.append(stream.id)
+                    tornDownEncoders.append(encoder.id)
+                },
+                cleanupEncoder: { _ in },
+                commitStarted: { _, _, usedFallback in
+                    expect(usedFallback, "fallback flag must be true on NV12 retry")
+                    return false // Simulates stop() winning the commit lock
+                },
+                missingDisplayError: { _ in MockStartFailure() }
+            )
+        } catch is CancellationError {
+            threwCancellation = true
+        } catch {
+            expect(false, "stop-during-nv12-fallback threw unexpected error: \(error)")
+        }
+        expect(threwCancellation && fallbackBuilt && tornDownStreams == [22] && tornDownEncoders == [2],
+               "stop-during-nv12-fallback must tear down fallback stream and encoder")
+    }
+
+    // 7. CapturePipeline.start() rejects immediately after requestStop().
+    let stoppedPipeline = CapturePipeline(
+        displayID: 1,
+        width: 640,
+        height: 360,
+        frameRate: 30,
+        codec: "hevc",
+        onFrame: { _, _ in },
+        onFailure: { _, _ in }
+    )
+    stoppedPipeline.requestStop()
+    runAsyncTestOrFail("pipeline-start-after-requestStop") {
+        var threwCancellation = false
+        do {
+            try await stoppedPipeline.start()
+        } catch is CancellationError {
+            threwCancellation = true
+        } catch {
+            expect(false, "pipeline.start() after requestStop() threw unexpected error: \(error)")
+        }
+        expect(threwCancellation && !stoppedPipeline.isRunning && stoppedPipeline.encodedFrameCount == 0,
+               "pipeline.start() after requestStop() must throw CancellationError with no started stream/encoder")
+    }
+
+    print("PASS CapturePipeline stop-during-start cancellation checks")
+}
+
+private func testCaptureLifecycleGenerationTransitions() {
+    var generation: UInt64 = 0
+    var active: MockPipelineToken? = nil
+    var inFlight: MockPipelineToken? = nil
+
+    // Start p1, then stopCapture while p1 is still in flight.
+    let p1 = MockPipelineToken(1)
+    let t1 = CaptureLifecyclePolicy.beginStart(generation: generation, inFlight: &inFlight, pipeline: p1)
+    expect(t1.generation == 0 && inFlight === p1 && active == nil,
+           "beginStart must record inFlight and current generation")
+
+    let stopped1 = CaptureLifecyclePolicy.cancelAndBumpGeneration(
+        generation: &generation,
+        active: &active,
+        inFlight: &inFlight
+    )
+    expect(generation == 1 && stopped1.active == nil && stopped1.inFlight === p1 && inFlight == nil && active == nil,
+           "cancelAndBumpGeneration must bump generation and return inFlight pipeline to stop")
+
+    // Capture becomes wanted again; p2 starts and commits before stale p1 finishes.
+    let p2 = MockPipelineToken(2)
+    let t2 = CaptureLifecyclePolicy.beginStart(generation: generation, inFlight: &inFlight, pipeline: p2)
+    let commit2 = CaptureLifecyclePolicy.finishStart(
+        ticket: t2,
+        currentGeneration: generation,
+        isAllowed: true,
+        active: &active,
+        inFlight: &inFlight,
+        pipeline: p2
+    )
+    if case .commit(let replacing) = commit2 {
+        expect(replacing == nil && active === p2 && inFlight == nil,
+               "p2 must commit cleanly with no previous pipeline")
+    } else {
+        expect(false, "p2 must commit")
+    }
+
+    // Stale p1 finally finishes; must NOT touch active (p2) and must be rejected.
+    let p3 = MockPipelineToken(3)
+    inFlight = p3
+    let commit1 = CaptureLifecyclePolicy.finishStart(
+        ticket: t1,
+        currentGeneration: generation,
+        isAllowed: true,
+        active: &active,
+        inFlight: &inFlight,
+        pipeline: p1
+    )
+    if case .rejectStale = commit1 {
+        expect(active === p2 && inFlight === p3,
+               "stale p1 must be rejected without clobbering active p2 or newer inFlight p3")
+    } else {
+        expect(false, "stale p1 must be rejected")
+    }
+
+    // If a valid commit somehow encounters a different active pipeline, it returns it for teardown.
+    let t3 = CaptureLifecyclePolicy.beginStart(generation: generation, inFlight: &inFlight, pipeline: p3)
+    let commit3 = CaptureLifecyclePolicy.finishStart(
+        ticket: t3,
+        currentGeneration: generation,
+        isAllowed: true,
+        active: &active,
+        inFlight: &inFlight,
+        pipeline: p3
+    )
+    if case .commit(let replacing) = commit3 {
+        expect(replacing === p2 && active === p3 && inFlight == nil,
+               "replacing commit must return previous active pipeline so caller stops it")
+    } else {
+        expect(false, "p3 must commit and replace p2")
+    }
+
+    // Disallowed finishStart clears matching inFlight without changing active.
+    let p4 = MockPipelineToken(4)
+    let t4 = CaptureLifecyclePolicy.beginStart(generation: generation, inFlight: &inFlight, pipeline: p4)
+    let commit4 = CaptureLifecyclePolicy.finishStart(
+        ticket: t4,
+        currentGeneration: generation,
+        isAllowed: false,
+        active: &active,
+        inFlight: &inFlight,
+        pipeline: p4
+    )
+    if case .rejectStale = commit4 {
+        expect(active === p3 && inFlight == nil,
+               "disallowed finishStart must clear matching inFlight and preserve active")
+    } else {
+        expect(false, "disallowed finishStart must reject")
+    }
+
+    // cancelAndBumpGeneration returns both active and inFlight when both exist.
+    let p5 = MockPipelineToken(5)
+    _ = CaptureLifecyclePolicy.beginStart(generation: generation, inFlight: &inFlight, pipeline: p5)
+    let stopped2 = CaptureLifecyclePolicy.cancelAndBumpGeneration(
+        generation: &generation,
+        active: &active,
+        inFlight: &inFlight
+    )
+    expect(generation == 2 && stopped2.active === p3 && stopped2.inFlight === p5 && active == nil && inFlight == nil,
+           "cancelAndBumpGeneration must return both active and inFlight pipelines")
+
+    print("PASS CaptureLifecyclePolicy generation and in-flight cancellation checks")
+}
+
 @main
 private enum Hdr10PipelineTest {
     static func main() {
@@ -1456,5 +1838,7 @@ private enum Hdr10PipelineTest {
         testIdleBitrateClamp()
         testSoftwareFallbackQualityCompatibility()
         testConcurrentEncodeAndBitrateUpdates()
+        testCaptureStartCancellationDuringStop()
+        testCaptureLifecycleGenerationTransitions()
     }
 }

@@ -37,7 +37,7 @@ use crate::session::{
     ReceivedVideoFrame, ReconfigurationPhase, ReconfigurationStatus, SessionCommandStatus,
     SessionFailure, SessionState, K_HEARTBEAT_INTERVAL_NS, K_MAX_QUEUED_AUDIO_FRAMES,
     K_MAX_QUEUED_INPUT_SHARE_CONTROL_MESSAGES, K_MAX_QUEUED_READINESS_MESSAGES,
-    K_PEER_SILENCE_TIMEOUT_NS,
+    K_MAX_QUEUED_VIDEO_FRAMES, K_PEER_SILENCE_TIMEOUT_NS,
 };
 use crate::session_shared_methods::{
     dm_common_session_methods, dm_core_getters, dm_io_boundary_accessors,
@@ -1229,7 +1229,7 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
                     recovery_id: None,
                 };
                 self.last_good_frame = Some(frame.clone());
-                self.received_frames.push(frame);
+                self.push_received_frame(frame);
                 return;
             }
             if (header.flags & K_FLAG_KEY_FRAME) == 0 {
@@ -1272,7 +1272,7 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
                 recovery_id: None,
             };
             self.last_good_frame = Some(frame.clone());
-            self.received_frames.push(frame);
+            self.push_received_frame(frame);
             return;
         } else if self.core.state() != SessionState::Streaming {
             self.fail_with(SessionFailure::UnexpectedMessage, true);
@@ -1308,6 +1308,20 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
             recovery_id,
         };
         self.last_good_frame = Some(frame.clone());
+        self.push_received_frame(frame);
+    }
+
+    fn push_received_frame(&mut self, frame: ReceivedVideoFrame) {
+        if self.received_frames.len() >= K_MAX_QUEUED_VIDEO_FRAMES {
+            // Preserve keyframes when possible by dropping the oldest non-keyframe first;
+            // fall back to the oldest frame when all queued frames are keyframes.
+            let drop_idx = self
+                .received_frames
+                .iter()
+                .position(|f| (f.header.flags & K_FLAG_KEY_FRAME) == 0)
+                .unwrap_or(0);
+            self.received_frames.remove(drop_idx);
+        }
         self.received_frames.push(frame);
     }
 
@@ -1870,5 +1884,72 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
         if let Some(reason) = self.core.timeout_reason() {
             self.fail_with(reason, true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::{IoResult, SteadyClock};
+    use crate::session::NoopDeviceBoundary;
+
+    struct DummyIo;
+    impl ByteIo for DummyIo {
+        fn read(&mut self, _destination: &mut [u8]) -> IoResult {
+            IoResult::would_block()
+        }
+        fn write(&mut self, data: &[u8]) -> IoResult {
+            IoResult::ok(data.len())
+        }
+    }
+
+    fn make_frame(seq: u32, keyframe: bool) -> ReceivedVideoFrame {
+        ReceivedVideoFrame {
+            header: Header {
+                seq,
+                flags: if keyframe { K_FLAG_KEY_FRAME } else { 0 },
+                ..Header::default()
+            },
+            payload: vec![seq as u8],
+            surface_generation: 0,
+            recovery_id: None,
+        }
+    }
+
+    #[test]
+    fn received_frames_queue_is_bounded_and_preserves_keyframes() {
+        let mut session = DeviceSession::new(
+            DummyIo,
+            SteadyClock::new(),
+            DeviceSessionConfig::default(),
+            NoopDeviceBoundary,
+            None,
+        );
+        // First push a keyframe, then flood with non-keyframes beyond the cap.
+        session.push_received_frame(make_frame(0, true));
+        for seq in 1..=(K_MAX_QUEUED_VIDEO_FRAMES as u32 + 20) {
+            session.push_received_frame(make_frame(seq, false));
+        }
+        assert_eq!(session.received_frames.len(), K_MAX_QUEUED_VIDEO_FRAMES);
+        assert!(
+            session.received_frames.iter().any(|f| f.header.seq == 0),
+            "keyframe should be preserved when evicting non-keyframes"
+        );
+        assert_eq!(
+            session.received_frames.last().unwrap().header.seq,
+            K_MAX_QUEUED_VIDEO_FRAMES as u32 + 20
+        );
+
+        // When every queued frame is a keyframe, drop the oldest keyframe cleanly.
+        session.received_frames.clear();
+        for seq in 0..(K_MAX_QUEUED_VIDEO_FRAMES as u32 + 10) {
+            session.push_received_frame(make_frame(seq, true));
+        }
+        assert_eq!(session.received_frames.len(), K_MAX_QUEUED_VIDEO_FRAMES);
+        assert_eq!(session.received_frames.first().unwrap().header.seq, 10);
+        assert_eq!(
+            session.received_frames.last().unwrap().header.seq,
+            K_MAX_QUEUED_VIDEO_FRAMES as u32 + 9
+        );
     }
 }

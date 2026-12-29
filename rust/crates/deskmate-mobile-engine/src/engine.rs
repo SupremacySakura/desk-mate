@@ -65,6 +65,7 @@ pub struct MobileDeviceBoundary<V: VideoDecoderBackend> {
     last_error: String,
     decoder_opens: u64,
     pending_main10_fallback: bool,
+    reopen_pending: bool,
 }
 
 impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
@@ -84,6 +85,7 @@ impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
             last_error: String::new(),
             decoder_opens: 0,
             pending_main10_fallback: false,
+            reopen_pending: false,
         }
     }
 
@@ -143,6 +145,7 @@ impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
                     return Err(error);
                 }
                 self.decoder_opens = self.decoder_opens.saturating_add(1);
+                self.reopen_pending = false;
             } else if let Err(error) = unsafe { self.decoder.set_surface(native_window) } {
                 // Some codecs reject output-surface swaps. Recreate using the
                 // negotiated stream before the old window reference is released.
@@ -158,6 +161,7 @@ impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
                     return Err(open_error);
                 }
                 self.decoder_opens = self.decoder_opens.saturating_add(1);
+                self.reopen_pending = false;
             }
         }
         self.native_window = native_window;
@@ -200,6 +204,7 @@ impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
             self.decoder.close();
             self.last_error.clear();
             self.active_stream = Some(stream);
+            self.reopen_pending = false;
             return BoundaryResult::Ok;
         }
         match unsafe { self.decoder.open(&stream.config, self.native_window) } {
@@ -207,6 +212,7 @@ impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
                 self.last_error.clear();
                 self.decoder_opens = self.decoder_opens.saturating_add(1);
                 self.active_stream = Some(stream);
+                self.reopen_pending = false;
                 BoundaryResult::Ok
             }
             Err(error) => {
@@ -222,8 +228,15 @@ impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
     fn restore_previous_stream(&mut self) {
         self.decoder.close();
         self.active_stream = None;
+        self.reopen_pending = false;
         if let Some(stream) = self.previous_stream.take() {
-            let _ = self.open_stream(stream);
+            if self.open_stream(stream.clone()) != BoundaryResult::Ok {
+                // Keep stream metadata and mark reopen pending so render-stall
+                // recovery or surface reattachment can reopen the decoder
+                // instead of black-holing every subsequent frame permanently.
+                self.active_stream = Some(stream);
+                self.reopen_pending = true;
+            }
         }
     }
 
@@ -240,6 +253,7 @@ impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
             Ok(()) => {
                 self.last_error.clear();
                 self.decoder_opens = self.decoder_opens.saturating_add(1);
+                self.reopen_pending = false;
                 true
             }
             Err(error) => {
@@ -247,6 +261,7 @@ impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
                     self.pending_main10_fallback = true;
                 }
                 self.last_error = error;
+                self.reopen_pending = true;
                 false
             }
         }
@@ -313,6 +328,7 @@ impl<V: VideoDecoderBackend> DeviceBoundary for MobileDeviceBoundary<V> {
             self.decoder.close();
             self.active_stream = None;
             self.previous_stream = None;
+            self.reopen_pending = false;
         }
     }
 }
@@ -1146,6 +1162,7 @@ where
             .active_stream
             .as_ref()
             .is_some_and(|stream| stream.video_stream_id == stream_id)
+            && !boundary.reopen_pending
             && boundary.decoder.push(payload, pts_us, keyframe);
         if accepted {
             self.frames_rendered = self.frames_rendered.saturating_add(1);
@@ -1425,5 +1442,122 @@ where
 
     pub fn mic_mut(&mut self) -> &mut MicOrchestrator {
         &mut self.mic
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct ScriptedOpenDecoder {
+        open_results: std::collections::VecDeque<Result<(), String>>,
+        opened: bool,
+        open_calls: usize,
+        last_opened_width: i32,
+    }
+
+    impl VideoDecoderBackend for ScriptedOpenDecoder {
+        unsafe fn open(
+            &mut self,
+            config: &VideoDecoderConfig,
+            _native_window: *mut c_void,
+        ) -> Result<(), String> {
+            self.open_calls += 1;
+            self.last_opened_width = config.width;
+            let result = self.open_results.pop_front().unwrap_or(Ok(()));
+            self.opened = result.is_ok();
+            result
+        }
+
+        unsafe fn set_surface(&mut self, _native_window: *mut c_void) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn push(&mut self, _access_unit: &[u8], _pts_us: i64, _keyframe: bool) -> bool {
+            self.opened
+        }
+
+        fn flush(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn close(&mut self) {
+            self.opened = false;
+        }
+
+        fn consume_keyframe_request(&mut self) -> bool {
+            false
+        }
+
+        fn is_open(&self) -> bool {
+            self.opened
+        }
+    }
+
+    fn make_profile(width: u16, height: u16) -> StreamProfile {
+        StreamProfile {
+            encoder: VideoEncoder::H264,
+            pixel_format: PixelFormat::Nv12,
+            resolution: deskmate_protocol::protocol::DisplayResolution {
+                width,
+                height,
+                refresh_hz: 60,
+            },
+        }
+    }
+
+    #[test]
+    fn restore_previous_stream_keeps_metadata_for_reopen_after_rollback_open_failure() {
+        let mut decoder = ScriptedOpenDecoder::default();
+        // 1st open (initial stream) succeeds.
+        decoder.open_results.push_back(Ok(()));
+        // 2nd open (rollback reopen of previous stream) fails.
+        decoder
+            .open_results
+            .push_back(Err("rollback reopen failed".to_owned()));
+        // 3rd open (subsequent reopen_active_stream recovery) succeeds.
+        decoder.open_results.push_back(Ok(()));
+
+        let mut boundary = MobileDeviceBoundary::new(decoder);
+        unsafe {
+            boundary
+                .set_surface(0x1234usize as *mut c_void)
+                .expect("set_surface");
+        }
+
+        let prev_profile = make_profile(1920, 1200);
+        let next_profile = make_profile(2560, 1600);
+        assert_eq!(
+            boundary.commit_stream(&prev_profile, 1, 10),
+            BoundaryResult::Ok
+        );
+        assert!(boundary.decoder().is_open());
+
+        // Simulate reconfiguration rollback whose reopen fails.
+        boundary.previous_stream = boundary.active_stream.take();
+        boundary.active_stream = Some(DecoderStream {
+            config_id: 2,
+            video_stream_id: 20,
+            config: boundary.decoder_config(&next_profile),
+        });
+        boundary.rollback_stream(2, 20);
+
+        assert!(!boundary.decoder().is_open());
+        assert!(boundary.reopen_pending);
+        assert_eq!(boundary.last_error(), "rollback reopen failed");
+        assert!(
+            boundary.active_stream.is_some(),
+            "active_stream metadata must survive rollback open failure"
+        );
+        assert_eq!(boundary.active_stream.as_ref().unwrap().video_stream_id, 10);
+
+        // Subsequent recovery reopen succeeds on the preserved stream.
+        assert!(boundary.reopen_active_stream());
+        assert!(!boundary.reopen_pending);
+        assert!(boundary.decoder().is_open());
+        assert!(boundary.last_error().is_empty());
+        assert_eq!(boundary.decoder().last_opened_width, 1920);
+        assert_eq!(boundary.decoder().open_calls, 3);
     }
 }

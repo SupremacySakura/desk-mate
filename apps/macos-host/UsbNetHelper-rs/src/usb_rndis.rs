@@ -1215,7 +1215,7 @@ impl Session {
         self.finished.store(true, Ordering::Release);
     }
 
-    fn shutdown(&self) {
+    fn shutdown(&self) -> bool {
         self.stop_requested.store(true, Ordering::Release);
         let handle_join = self
             .io_thread
@@ -1260,11 +1260,19 @@ impl Session {
                 }
                 u.handle = SendPtr::null();
             }
+        } else {
+            let stuck_in = self.active_in_transfers.load(Ordering::Acquire);
+            let stuck_out = self.active_out_transfers.load(Ordering::Acquire);
+            eprintln!(
+                "DeskMateUsbNetHelper: WARNING: {} IN / {} OUT USB transfer(s) remained undrained after 1500ms; skipping libusb_release_interface/libusb_close",
+                stuck_in, stuck_out
+            );
         }
 
         self.clear_cached_bridge_names();
         self.bridge.lock().unwrap_or_else(|e| e.into_inner()).close();
         self.finished.store(true, Ordering::Release);
+        all_drained
     }
 }
 
@@ -1316,11 +1324,31 @@ struct Inner {
     usb_ctx: Mutex<SendPtr<LibusbContext>>,
     stop_requested: AtomicBool,
     reconnect_requested: AtomicBool,
+    had_undrained_transfers: AtomicBool,
     running: AtomicBool,
     state: Mutex<ManagerState>,
 }
 
+fn should_exit_libusb(had_undrained_transfers: bool, ctx_is_null: bool) -> bool {
+    !ctx_is_null && !had_undrained_transfers
+}
+
 impl Inner {
+    fn record_shutdown_result(&self, all_drained: bool) {
+        if !all_drained {
+            let was_set = self.had_undrained_transfers.swap(true, Ordering::AcqRel);
+            if !was_set {
+                eprintln!(
+                    "DeskMateUsbNetHelper: undrained USB transfers detected; libusb_exit will be skipped and daemon restart requested"
+                );
+            }
+            self.set_last_error(
+                "USB 传输未能在超时内排空，正在重启网络共享守护进程以释放接口".to_string(),
+            );
+            self.stop_requested.store(true, Ordering::Release);
+        }
+    }
+
     fn teardown_all_sessions(&self) {
         let to_close: Vec<Arc<Session>> = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1336,8 +1364,14 @@ impl Inner {
             st.refresh_status_summary(self.running.load(Ordering::Acquire));
             drained
         };
+        let mut any_undrained = false;
         for session in to_close {
-            session.shutdown();
+            if !session.shutdown() {
+                any_undrained = true;
+            }
+        }
+        if any_undrained {
+            self.record_shutdown_result(false);
         }
     }
 
@@ -1366,8 +1400,14 @@ impl Inner {
             }
             list
         };
+        let mut any_undrained = false;
         for s in to_close {
-            s.shutdown();
+            if !s.shutdown() {
+                any_undrained = true;
+            }
+        }
+        if any_undrained {
+            self.record_shutdown_result(false);
         }
     }
 
@@ -1535,7 +1575,11 @@ impl Inner {
                 libusb_claim_interface(handle, discovered.control_interface as i32)
             };
             if ctrl_rc != LIBUSB_SUCCESS {
-                session.shutdown();
+                let drained = session.shutdown();
+                if !drained {
+                    self.record_shutdown_result(false);
+                    break;
+                }
                 if ctrl_rc == LIBUSB_ERROR_BUSY || ctrl_rc == LIBUSB_ERROR_ACCESS {
                     self.set_last_error(format!(
                         "USB RNDIS 控制接口被占用 ({})，可能与第三方驱动冲突",
@@ -1560,7 +1604,11 @@ impl Inner {
                     libusb_claim_interface(handle, discovered.data_interface as i32)
                 };
                 if data_rc != LIBUSB_SUCCESS {
-                    session.shutdown();
+                    let drained = session.shutdown();
+                    if !drained {
+                        self.record_shutdown_result(false);
+                        break;
+                    }
                     if data_rc == LIBUSB_ERROR_BUSY || data_rc == LIBUSB_ERROR_ACCESS {
                         self.set_last_error(format!(
                             "USB RNDIS 数据接口被占用 ({})",
@@ -1582,7 +1630,11 @@ impl Inner {
             }
 
             if let Err(err) = self.initialize_rndis_device(&session) {
-                session.shutdown();
+                let drained = session.shutdown();
+                if !drained {
+                    self.record_shutdown_result(false);
+                    break;
+                }
                 self.set_last_error(err);
                 continue;
             }
@@ -1598,7 +1650,11 @@ impl Inner {
                 .unwrap_or_else(|e| e.into_inner())
                 .open(host_mac);
             if let Err(err) = open_res {
-                session.shutdown();
+                let drained = session.shutdown();
+                if !drained {
+                    self.record_shutdown_result(false);
+                    break;
+                }
                 self.set_last_error(err);
                 continue;
             }
@@ -1619,7 +1675,11 @@ impl Inner {
             }
 
             if !session.start_usb_transfers() {
-                session.shutdown();
+                let drained = session.shutdown();
+                if !drained {
+                    self.record_shutdown_result(false);
+                    break;
+                }
                 self.set_last_error("failed to submit USB bulk IN transfers".to_string());
                 continue;
             }
@@ -1754,6 +1814,7 @@ impl UsbRndisManager {
             usb_ctx: Mutex::new(SendPtr::null()),
             stop_requested: AtomicBool::new(false),
             reconnect_requested: AtomicBool::new(false),
+            had_undrained_transfers: AtomicBool::new(false),
             running: AtomicBool::new(false),
             state: Mutex::new(ManagerState {
                 config,
@@ -1807,6 +1868,10 @@ impl UsbRndisManager {
         Ok(())
     }
 
+    pub fn had_undrained_transfers(&self) -> bool {
+        self.inner.had_undrained_transfers.load(Ordering::Acquire)
+    }
+
     pub fn stop(&mut self) {
         let was_running = self.inner.running.swap(false, Ordering::AcqRel);
         let has_ctx = !self
@@ -1834,8 +1899,13 @@ impl UsbRndisManager {
             *guard = SendPtr::null();
             old
         };
-        if !ctx.is_null() {
+        let had_undrained = self.inner.had_undrained_transfers.load(Ordering::Acquire);
+        if should_exit_libusb(had_undrained, ctx.is_null()) {
             unsafe { libusb_exit(ctx.get()) };
+        } else if !ctx.is_null() && had_undrained {
+            eprintln!(
+                "DeskMateUsbNetHelper: skipping libusb_exit because USB transfers remained undrained"
+            );
         }
         FethBpfBridge::cleanup_orphaned_interfaces(&self.inner.managed_interfaces_path);
     }
@@ -1920,5 +1990,50 @@ mod tests {
         assert_eq!(find_iad_group_for_interface(&extra, 2), Some((2, 2)));
         assert_eq!(find_iad_group_for_interface(&extra, 3), Some((2, 2)));
         assert_eq!(find_iad_group_for_interface(&extra, 4), None);
+    }
+
+    #[test]
+    fn undrained_transfer_policy_skips_libusb_exit() {
+        assert!(should_exit_libusb(false, false));
+        assert!(!should_exit_libusb(true, false));
+        assert!(!should_exit_libusb(false, true));
+        assert!(!should_exit_libusb(true, true));
+    }
+
+    #[test]
+    fn undrained_transfer_state_transition_requests_restart() {
+        let dir = format!(
+            "/tmp/deskmate-usbnet-undrained-test-{}",
+            crate::sys::current_pid()
+        );
+        let cfg_path = format!("{}/config.json", dir);
+        let managed_path = format!("{}/managed_interfaces.txt", dir);
+        let mut manager = UsbRndisManager::new(cfg_path, managed_path, true);
+
+        assert!(!manager.had_undrained_transfers());
+        assert!(!manager.inner.stop_requested.load(Ordering::Acquire));
+
+        // Clean shutdown keeps healthy state.
+        manager.inner.record_shutdown_result(true);
+        assert!(!manager.had_undrained_transfers());
+        assert!(!manager.inner.stop_requested.load(Ordering::Acquire));
+
+        // Undrained shutdown latches flag, sets stop_requested, and records error.
+        manager.inner.record_shutdown_result(false);
+        assert!(manager.had_undrained_transfers());
+        assert!(manager.inner.stop_requested.load(Ordering::Acquire));
+        {
+            let st = manager.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!st.last_error.is_empty());
+        }
+
+        // Subsequent clean shutdown must not clear the sticky undrained flag.
+        manager.inner.record_shutdown_result(true);
+        assert!(manager.had_undrained_transfers());
+
+        // stop() must return cleanly without invoking libusb_exit.
+        manager.stop();
+        assert!(manager.had_undrained_transfers());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

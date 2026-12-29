@@ -1406,10 +1406,22 @@ void UpdateManager::download_and_install(
       return;
     }
     std::error_code ec;
-    const std::filesystem::path work_dir =
-        std::filesystem::temp_directory_path(ec) /
-        (L"DeskMateUpdate-" + std::to_wstring(GetCurrentProcessId()));
+    const auto temp_dir = std::filesystem::temp_directory_path(ec);
+    std::filesystem::path work_dir;
+    std::string work_dir_err;
+    if (!resolve_update_work_dir(temp_dir, ec, GetCurrentProcessId(), work_dir,
+                                 work_dir_err)) {
+      {
+        std::lock_guard lock(impl->mutex);
+        impl->state.phase = UpdatePhase::Failed;
+        impl->state.status_text = "安装更新失败";
+        impl->state.error_message = work_dir_err;
+      }
+      impl->notify_state_change();
+      return;
+    }
     std::filesystem::remove_all(work_dir, ec);
+    ec.clear();
     std::filesystem::create_directories(work_dir, ec);
 
     const auto fail_with = [&](const std::string& msg) {
@@ -2446,6 +2458,20 @@ bool parse_apply_update_args(int argc, const char* const* argv,
     error_out = "--zip 与 --dst 不能指向同一路径";
     return false;
   }
+  return true;
+}
+
+bool resolve_update_work_dir(const std::filesystem::path& temp_dir,
+                             std::error_code temp_dir_ec, std::uint32_t pid,
+                             std::filesystem::path& out_dir,
+                             std::string& error_out) {
+  out_dir.clear();
+  if (temp_dir_ec || temp_dir.empty() || !temp_dir.is_absolute()) {
+    error_out = "无法获取有效的系统临时目录，已中止更新下载";
+    return false;
+  }
+  out_dir = temp_dir / (L"DeskMateUpdate-" + std::to_wstring(pid));
+  error_out.clear();
   return true;
 }
 

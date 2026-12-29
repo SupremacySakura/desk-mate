@@ -454,7 +454,7 @@ extension AppController {
             channel.captureStarting = false
             if !channel.removedFromBridge && channel.captureWanted && videoEnabled && channel.videoEnabled &&
                !powerPolicy.isCaptureSuspended &&
-               channel.capture == nil && channel.captureRecoveryTask == nil &&
+               channel.capture == nil && channel.inFlightCapture == nil && channel.captureRecoveryTask == nil &&
                channel.captureError == nil && fatalError == nil &&
                (autoVirtualDisplay || channel.displaySession != nil || !displayChoices().isEmpty) {
                 Task { await self.startCaptureIfNeeded(for: channel) }
@@ -471,7 +471,9 @@ extension AppController {
             return
         }
         guard channel.captureWanted, videoEnabled, channel.videoEnabled, channel.capture == nil,
+              channel.inFlightCapture == nil,
               !channel.removedFromBridge, cachedScreenPermission else { return }
+        let startGen = channel.captureGeneration
 
         let isDryRun = (channel.linkID == 0)
         let negotiated = (!isDryRun ? withBridge { bridge in
@@ -624,7 +626,8 @@ extension AppController {
                             arrange: false
                         )
                     }
-                    guard channel.captureWanted, videoEnabled, channel.videoEnabled, autoVirtualDisplay, !channel.removedFromBridge else {
+                    guard channel.captureGeneration == startGen,
+                          channel.captureWanted, videoEnabled, channel.videoEnabled, autoVirtualDisplay, !channel.removedFromBridge else {
                         await DisplayConfigCoordinator.shared.run {
                             created.destroy()
                         }
@@ -795,18 +798,40 @@ extension AppController {
                 }
             }
         )
+        guard channel.captureGeneration == startGen,
+              channel.captureWanted, videoEnabled, channel.videoEnabled, !channel.removedFromBridge else {
+            return
+        }
         weakPipeline = pipeline
+        let startTicket = CaptureLifecyclePolicy.beginStart(
+            generation: startGen,
+            inFlight: &channel.inFlightCapture,
+            pipeline: pipeline
+        )
+        defer {
+            if channel.inFlightCapture === pipeline {
+                channel.inFlightCapture = nil
+            }
+        }
         do {
             try await pipeline.start()
             if powerPolicy.isCaptureSuspended {
+                if channel.inFlightCapture === pipeline {
+                    channel.inFlightCapture = nil
+                }
                 await pipeline.stop()
-                if channel.captureWanted && videoEnabled && channel.videoEnabled && !channel.removedFromBridge {
+                if channel.captureGeneration == startGen &&
+                   channel.captureWanted && videoEnabled && channel.videoEnabled && !channel.removedFromBridge {
                     channel.capturePausedForSystemState = true
                 }
                 channel.cancelCaptureRecoveryTask(resetRetry: true)
                 return
             }
-            guard channel.captureWanted, videoEnabled, channel.videoEnabled, !channel.removedFromBridge else {
+            guard channel.captureGeneration == startGen,
+                  channel.captureWanted, videoEnabled, channel.videoEnabled, !channel.removedFromBridge else {
+                if channel.inFlightCapture === pipeline {
+                    channel.inFlightCapture = nil
+                }
                 await pipeline.stop()
                 if !channel.captureWanted, let existing = channel.displaySession, existing.info.createdByUs {
                     scheduleDestroyDisplay(for: channel)
@@ -814,7 +839,11 @@ extension AppController {
                 return
             }
             if let earlyFailure = pipeline.currentFailure() {
+                if channel.inFlightCapture === pipeline {
+                    channel.inFlightCapture = nil
+                }
                 await pipeline.stop()
+                guard channel.captureGeneration == startGen else { return }
                 if powerPolicy.isCaptureSuspended {
                     channel.capturePausedForSystemState = true
                     channel.captureRetryCount = 0
@@ -824,11 +853,27 @@ extension AppController {
                 }
                 return
             }
+            let commitAction = CaptureLifecyclePolicy.finishStart(
+                ticket: startTicket,
+                currentGeneration: channel.captureGeneration,
+                isAllowed: !powerPolicy.isCaptureSuspended &&
+                    channel.captureWanted && videoEnabled && channel.videoEnabled && !channel.removedFromBridge,
+                active: &channel.capture,
+                inFlight: &channel.inFlightCapture,
+                pipeline: pipeline
+            )
+            guard case .commit(let previousPipeline) = commitAction else {
+                await pipeline.stop()
+                return
+            }
+            if let previousPipeline {
+                previousPipeline.requestStop()
+                Task { await previousPipeline.stop() }
+            }
             let appliedConfig = pipeline.activeColorConfig
             channel.cancelCaptureRecoveryTask()
             channel.captureRetryCount = 0
             channel.capturePausedForSystemState = false
-            channel.capture = pipeline
             channel.resolvedColorConfig = appliedConfig
             channel.effectiveColorSpace = appliedConfig.effectiveColorSpace
             channel.activeCaptureFrameRate = captureFrameRate
@@ -933,7 +978,14 @@ extension AppController {
                   captureWidth, captureHeight, captureFrameRate, captureCodec,
                   appliedConfig.diagnosticLabel)
             syncWindow()
+        } catch is CancellationError {
+            await pipeline.stop()
+            return
         } catch {
+            if channel.captureGeneration != startGen {
+                await pipeline.stop()
+                return
+            }
             if powerPolicy.isCaptureSuspended {
                 channel.capturePausedForSystemState = true
                 channel.cancelCaptureRecoveryTask(resetRetry: true)
@@ -956,22 +1008,39 @@ extension AppController {
         if powerPolicy.isCaptureSuspended {
             NSLog("DeskMate: [link %llu] capture paused for system lock/display sleep (%@); skipping retry storm",
                   channel.linkID, reason)
-            let oldPipeline = channel.capture
-            channel.capture = nil
+            let (oldPipeline, inFlightPipeline) = CaptureLifecyclePolicy.cancelAndBumpGeneration(
+                generation: &channel.captureGeneration,
+                active: &channel.capture,
+                inFlight: &channel.inFlightCapture
+            )
+            oldPipeline?.requestStop()
+            inFlightPipeline?.requestStop()
             channel.activeCaptureFrameRate = 0
             channel.liveFps = 0
             channel.capturePausedForSystemState = true
             channel.captureRetryCount = 0
             channel.captureError = nil
-            if let oldPipeline {
-                Task { await oldPipeline.stop() }
+            if oldPipeline != nil || inFlightPipeline != nil {
+                Task {
+                    if let oldPipeline {
+                        await oldPipeline.stop()
+                    }
+                    if let inFlightPipeline, inFlightPipeline !== oldPipeline {
+                        await inFlightPipeline.stop()
+                    }
+                }
             }
             return
         }
         if channel.captureRecoveryTask != nil { return }
 
-        let oldPipeline = channel.capture
-        channel.capture = nil
+        let (oldPipeline, inFlightPipeline) = CaptureLifecyclePolicy.cancelAndBumpGeneration(
+            generation: &channel.captureGeneration,
+            active: &channel.capture,
+            inFlight: &channel.inFlightCapture
+        )
+        oldPipeline?.requestStop()
+        inFlightPipeline?.requestStop()
         channel.activeCaptureFrameRate = 0
         channel.liveFps = 0
         channel.captureRetryCount += 1
@@ -994,6 +1063,9 @@ extension AppController {
         channel.captureRecoveryTask = Task { @MainActor [weak self, weak channel] in
             if let oldPipeline {
                 await oldPipeline.stop()
+            }
+            if let inFlightPipeline, inFlightPipeline !== oldPipeline {
+                await inFlightPipeline.stop()
             }
             try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
             guard let self, let channel, !Task.isCancelled else { return }
@@ -1083,8 +1155,13 @@ extension AppController {
         if destroyAutoDisplay && !channel.deviceID.isEmpty {
             windowSnapback.cancelPendingRestore(for: channel.deviceID)
         }
-        let pipeline = channel.capture
-        channel.capture = nil
+        let (pipeline, inFlightPipeline) = CaptureLifecyclePolicy.cancelAndBumpGeneration(
+            generation: &channel.captureGeneration,
+            active: &channel.capture,
+            inFlight: &channel.inFlightCapture
+        )
+        pipeline?.requestStop()
+        inFlightPipeline?.requestStop()
         channel.activeCaptureFrameRate = 0
         channel.liveFps = 0
         channel.cancelDestroyDisplayTask()
@@ -1107,6 +1184,9 @@ extension AppController {
             }
             if let pipeline {
                 await pipeline.stop()
+            }
+            if let inFlightPipeline, inFlightPipeline !== pipeline {
+                await inFlightPipeline.stop()
             }
             guard let self, let channel = keepChannelAlive ?? channel else { return }
             if destroyNow, let existing = channel.displaySession, existing.info.createdByUs {
@@ -1166,11 +1246,19 @@ extension AppController {
     }
 
     private func stopAndClearCapturePipeline(for channel: DeviceChannel) async {
-        let oldPipeline = channel.capture
-        channel.capture = nil
+        let (oldPipeline, inFlightPipeline) = CaptureLifecyclePolicy.cancelAndBumpGeneration(
+            generation: &channel.captureGeneration,
+            active: &channel.capture,
+            inFlight: &channel.inFlightCapture
+        )
+        oldPipeline?.requestStop()
+        inFlightPipeline?.requestStop()
         channel.activeCaptureFrameRate = 0
         if let oldPipeline {
             await oldPipeline.stop()
+        }
+        if let inFlightPipeline, inFlightPipeline !== oldPipeline {
+            await inFlightPipeline.stop()
         }
     }
 

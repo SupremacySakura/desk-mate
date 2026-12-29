@@ -1608,7 +1608,18 @@ std::uintptr_t VirtualDisplayManager::create_display(
     md.parsec_index = *parsec_index;
     std::uint32_t ignored_error = 0;
     (void)update_parsec_locked(ignored_error);
+    // Register the display before ensure_keepalive_started_locked() can unlock
+    // mutex_ to join an exiting keepalive thread, preventing duplicate ADD or
+    // orphaned displays under concurrent create_display() / destroy_all().
+    managed_.emplace(link_id, md);
     ensure_keepalive_started_locked();
+    const auto post_it = managed_.find(link_id);
+    if (post_it == managed_.end() || post_it->second.backend != md.backend ||
+        post_it->second.parsec_index != md.parsec_index ||
+        post_it->second.cleanup_pending) {
+      log_out = "虚拟屏创建期间实例已被并发清理或变更";
+      return 0;
+    }
   } else {
     const bool mtt_available = driver_hooks_ != nullptr
                                    ? driver_hooks_->mtt_available()
@@ -1632,8 +1643,8 @@ std::uintptr_t VirtualDisplayManager::create_display(
     }
     mtt_managed_count_ = target_count;
     md.backend = VirtualDisplayBackend::MttVdd;
+    managed_.emplace(link_id, md);
   }
-  managed_.emplace(link_id, md);
 
   // Parsec needs UPDATE every 100 ms during PnP exposure and mode changes.
   lock.unlock();
@@ -2462,6 +2473,7 @@ VirtualDisplayDestroyResult VirtualDisplayManager::cleanup_display_locked(
   managed_.erase(it);
   if (!has_parsec_displays_locked()) {
     keepalive_stop_.store(true, std::memory_order_release);
+    keepalive_generation_.fetch_add(1, std::memory_order_release);
   }
   return VirtualDisplayDestroyResult::Removed;
 }
@@ -3160,23 +3172,29 @@ AutoVirtualDisplayPrepareResult prepare_auto_virtual_display_for_capture(
 }
 
 void VirtualDisplayManager::ensure_keepalive_started_locked() {
+  if (!has_parsec_displays_locked()) {
+    return;
+  }
   if (keepalive_thread_.joinable()) {
     if (!keepalive_stop_.load(std::memory_order_acquire)) {
       return;
     }
     std::thread exiting = std::move(keepalive_thread_);
+    keepalive_generation_.fetch_add(1, std::memory_order_release);
     mutex_.unlock();
     struct RelockGuard {
       std::mutex& m;
       ~RelockGuard() { m.lock(); }
     } relock{mutex_};
     exiting.join();
-    if (keepalive_thread_.joinable()) {
+    if (keepalive_thread_.joinable() || !has_parsec_displays_locked()) {
       return;
     }
   }
   keepalive_stop_.store(false, std::memory_order_release);
-  keepalive_thread_ = std::thread([this] { keepalive_loop(); });
+  const std::uint64_t gen =
+      keepalive_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+  keepalive_thread_ = std::thread([this, gen] { keepalive_loop(gen); });
 }
 
 void VirtualDisplayManager::stop_keepalive() {
@@ -3184,6 +3202,7 @@ void VirtualDisplayManager::stop_keepalive() {
   {
     std::lock_guard lock(mutex_);
     keepalive_stop_.store(true, std::memory_order_release);
+    keepalive_generation_.fetch_add(1, std::memory_order_release);
     if (keepalive_thread_.joinable()) {
       to_join = std::move(keepalive_thread_);
     }
@@ -3193,14 +3212,17 @@ void VirtualDisplayManager::stop_keepalive() {
   }
 }
 
-void VirtualDisplayManager::keepalive_loop() {
-  while (!keepalive_stop_.load(std::memory_order_acquire)) {
+void VirtualDisplayManager::keepalive_loop(std::uint64_t generation) {
+  while (!keepalive_stop_.load(std::memory_order_acquire) &&
+         keepalive_generation_.load(std::memory_order_acquire) == generation) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    if (keepalive_stop_.load(std::memory_order_acquire)) {
+    if (keepalive_stop_.load(std::memory_order_acquire) ||
+        keepalive_generation_.load(std::memory_order_acquire) != generation) {
       break;
     }
     std::lock_guard lock(mutex_);
-    if (keepalive_stop_.load(std::memory_order_acquire)) {
+    if (keepalive_stop_.load(std::memory_order_acquire) ||
+        keepalive_generation_.load(std::memory_order_acquire) != generation) {
       break;
     }
     std::uint32_t ignored_error = 0;

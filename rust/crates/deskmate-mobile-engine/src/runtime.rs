@@ -155,6 +155,21 @@ fn is_lan_current<V, A, M>(shared: &RuntimeShared<V, A, M>, worker_gen: u64) -> 
     shared.active_lan_gen.load(Ordering::Acquire) == worker_gen
 }
 
+fn clear_transient_if_current<V, A, M>(
+    shared: &RuntimeShared<V, A, M>,
+    active_gen: &AtomicU64,
+    worker_gen: u64,
+) -> bool
+where
+    M: NativeMicCapturer,
+{
+    if active_gen.load(Ordering::Acquire) != worker_gen {
+        return false;
+    }
+    let _ = shared.clear_transient_session_state();
+    true
+}
+
 #[cfg(unix)]
 fn should_rebuild_on_terminal_failure(
     failure: Option<SessionFailure>,
@@ -680,7 +695,16 @@ impl RuntimeCommand {
                 | Self::RequestIdr
         )
     }
+
+    const fn is_droppable_on_overflow(&self) -> bool {
+        matches!(
+            self,
+            Self::SendInput(_) | Self::SendPenInput(_) | Self::SendUplinkMicPcm { .. }
+        )
+    }
 }
+
+const MAX_RUNTIME_COMMANDS: usize = 512;
 
 struct QueuedCommand {
     session_epoch: u64,
@@ -906,7 +930,8 @@ struct RuntimeBackends<V, A> {
 struct NativeMicState<M> {
     capturer: M,
     ring: Arc<MicPcmRing>,
-    running: AtomicBool,
+    running: Arc<AtomicBool>,
+    callback_token: Arc<AtomicU64>,
     local_muted: Arc<AtomicBool>,
     aec_enabled: AtomicBool,
     sample_rate_hz: AtomicU32,
@@ -919,7 +944,8 @@ impl<M: NativeMicCapturer> NativeMicState<M> {
         Self {
             capturer,
             ring: Arc::new(MicPcmRing::new()),
-            running: AtomicBool::new(false),
+            running: Arc::new(AtomicBool::new(false)),
+            callback_token: Arc::new(AtomicU64::new(0)),
             local_muted: Arc::new(AtomicBool::new(true)),
             aec_enabled: AtomicBool::new(true),
             sample_rate_hz: AtomicU32::new(48_000),
@@ -1039,6 +1065,17 @@ where
     fn enqueue_command(&self, cmd: RuntimeCommand) {
         {
             let mut q = self.commands.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() >= MAX_RUNTIME_COMMANDS {
+                if let Some(drop_idx) = q
+                    .iter()
+                    .position(|entry| entry.command.is_droppable_on_overflow())
+                {
+                    let _ = q.remove(drop_idx);
+                } else if cmd.is_droppable_on_overflow() {
+                    // Queue is full of non-droppable commands; shed high-rate input/mic data.
+                    return;
+                }
+            }
             let session_epoch = self.session_epoch.load(Ordering::Acquire);
             q.push_back(QueuedCommand {
                 session_epoch,
@@ -2322,6 +2359,11 @@ where
         let ch = channels.clamp(1, 2);
         let mut mic = self.shared.mic.lock().unwrap_or_else(|e| e.into_inner());
         mic.capturer.close_mic();
+        mic.running.store(false, Ordering::Release);
+        let cb_token = mic
+            .callback_token
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         mic.ring.clear();
         mic.sample_rate_hz.store(rate, Ordering::Release);
         mic.channels.store(ch, Ordering::Release);
@@ -2331,10 +2373,15 @@ where
 
         let shared_weak = Arc::downgrade(&self.shared);
         let ring = Arc::clone(&mic.ring);
+        let running = Arc::clone(&mic.running);
+        let callback_token = Arc::clone(&mic.callback_token);
         let local_muted = Arc::clone(&mic.local_muted);
         let rms_bits = Arc::clone(&mic.rms_bits);
         let cb: PcmCallback = Arc::new(move |pcm: &[u8], sr: u32, c: u8| {
-            if local_muted.load(Ordering::Acquire) {
+            if !running.load(Ordering::Acquire)
+                || callback_token.load(Ordering::Acquire) != cb_token
+                || local_muted.load(Ordering::Acquire)
+            {
                 return;
             }
             let Some(shared) = shared_weak.upgrade() else {
@@ -2346,8 +2393,14 @@ where
             } else {
                 0.0
             };
+            if !running.load(Ordering::Acquire)
+                || callback_token.load(Ordering::Acquire) != cb_token
+                || local_muted.load(Ordering::Acquire)
+            {
+                return;
+            }
             rms_bits.store(clamped.to_bits(), Ordering::Release);
-            let _ = ring.push(pcm, sr, c, 0);
+            let _ = ring.push(pcm, sr, c, cb_token);
             shared.wake.signal();
         });
 
@@ -2365,15 +2418,18 @@ where
             snap.mic_muted = start_muted;
         } else {
             mic.running.store(false, Ordering::Release);
+            mic.callback_token.fetch_add(1, Ordering::AcqRel);
+            mic.set_rms(0.0);
         }
         ok
     }
 
     pub fn stop_native_mic(&self) {
         let mut mic = self.shared.mic.lock().unwrap_or_else(|e| e.into_inner());
+        mic.running.store(false, Ordering::Release);
+        mic.callback_token.fetch_add(1, Ordering::AcqRel);
         mic.capturer.close_mic();
         mic.ring.clear();
-        mic.running.store(false, Ordering::Release);
         mic.set_rms(0.0);
         let mut snap = self
             .shared
@@ -2448,6 +2504,16 @@ where
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .running
+            .load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn is_native_mic_local_muted(&self) -> bool {
+        self.shared
+            .mic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .local_muted
             .load(Ordering::Acquire)
     }
 
@@ -3768,10 +3834,9 @@ fn usb_worker_main<V, A, M>(
         break 'session;
     }
 
-    let _ = shared.clear_transient_session_state();
     shared_io.stop_async_reader();
 
-    if is_usb_current(&shared, worker_gen) {
+    if clear_transient_if_current(&shared, &shared.active_usb_gen, worker_gen) {
         // Notify any pending surface detach waiters.
         {
             let mut ack = shared
@@ -4438,9 +4503,7 @@ fn lan_worker_main<V, A, M>(
         break 'connect;
     }
 
-    let _ = shared.clear_transient_session_state();
-
-    if is_lan_current(&shared, worker_gen) {
+    if clear_transient_if_current(&shared, &shared.active_lan_gen, worker_gen) {
         // Notify any pending surface detach waiters.
         {
             let mut ack = shared
@@ -5288,5 +5351,162 @@ mod tests {
             streaming_count >= 2 && final_snap.contains("\"session\":\"streaming\""),
             "failed to reconnect to streaming on same fd (count={streaming_count}, snap={final_snap})"
         );
+    }
+
+    #[test]
+    fn exiting_stale_worker_does_not_clear_new_session_state() {
+        let rt = MobileSessionRuntime::new(
+            TestDecoder::default(),
+            TestAudio,
+            NoopMicCapturer::default(),
+        );
+        let shared = Arc::clone(&rt.shared);
+        shared.active_usb_gen.store(2, Ordering::Release);
+        shared.active_lan_gen.store(2, Ordering::Release);
+
+        let initial_epoch = shared.session_epoch.load(Ordering::Acquire);
+        shared.enqueue_command(RuntimeCommand::SetSurface(RuntimeSurface::default()));
+        shared.enqueue_command(RuntimeCommand::RequestIdr);
+        shared.push_inbound_clipboard("new-session-clip");
+        let _ = shared
+            .mic
+            .lock()
+            .unwrap()
+            .ring
+            .push(&[1, 2, 3, 4], 48_000, 1, 2);
+
+        // Stale USB and LAN worker exits (gen 1 != current gen 2) must be no-ops.
+        assert!(!clear_transient_if_current(
+            &shared,
+            &shared.active_usb_gen,
+            1
+        ));
+        assert!(!clear_transient_if_current(
+            &shared,
+            &shared.active_lan_gen,
+            1
+        ));
+        assert_eq!(shared.session_epoch.load(Ordering::Acquire), initial_epoch);
+        assert_eq!(shared.commands.lock().unwrap().len(), 2);
+        assert_eq!(shared.clipboard_inbound.lock().unwrap().len(), 1);
+        assert!(!shared.mic.lock().unwrap().ring.is_empty());
+
+        // Current generation exit (gen 2) must clear transient state and bump epoch.
+        assert!(clear_transient_if_current(
+            &shared,
+            &shared.active_usb_gen,
+            2
+        ));
+        assert_eq!(
+            shared.session_epoch.load(Ordering::Acquire),
+            initial_epoch + 1
+        );
+        assert_eq!(shared.commands.lock().unwrap().len(), 1); // SetSurface preserved
+        assert!(shared.clipboard_inbound.lock().unwrap().is_empty());
+        assert!(shared.mic.lock().unwrap().ring.is_empty());
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturingMic {
+        callbacks: Arc<Mutex<Vec<PcmCallback>>>,
+    }
+
+    impl NativeMicCapturer for CapturingMic {
+        fn open_mic(
+            &mut self,
+            _sample_rate_hz: u32,
+            _channels: u8,
+            _aec_ns_enabled: bool,
+            callback: PcmCallback,
+        ) -> bool {
+            self.callbacks.lock().unwrap().push(callback);
+            true
+        }
+
+        fn close_mic(&mut self) {}
+
+        fn set_muted(&self, _muted: bool) {}
+
+        fn state(&self) -> crate::mic_abi::MicState {
+            crate::mic_abi::MicState::default()
+        }
+    }
+
+    #[test]
+    fn native_mic_rejects_stale_callbacks_after_stop_and_restart() {
+        let mic = CapturingMic::default();
+        let captured = Arc::clone(&mic.callbacks);
+        let rt = MobileSessionRuntime::new(TestDecoder::default(), TestAudio, mic);
+        let loud_pcm: Vec<u8> = [16_000i16; 16]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+
+        // Generation 1: unmuted.
+        assert!(rt.start_native_mic(48_000, 1, false, false));
+        let cb1 = captured.lock().unwrap()[0].clone();
+        rt.stop_native_mic();
+
+        // Late callback from stopped generation 1 must be ignored.
+        cb1(&loud_pcm, 48_000, 1);
+        assert!(rt.shared.mic.lock().unwrap().ring.is_empty());
+        assert_eq!(rt.get_native_mic_rms_level(), 0.0);
+
+        // Generation 2: restarted unmuted; gen 1 callback still ignored, gen 2 accepted.
+        assert!(rt.start_native_mic(48_000, 1, false, false));
+        let cb2 = captured.lock().unwrap()[1].clone();
+
+        cb1(&loud_pcm, 48_000, 1);
+        assert!(rt.shared.mic.lock().unwrap().ring.is_empty());
+        assert_eq!(rt.get_native_mic_rms_level(), 0.0);
+
+        cb2(&loud_pcm, 48_000, 1);
+        let pkt = rt
+            .shared
+            .mic
+            .lock()
+            .unwrap()
+            .ring
+            .pop()
+            .expect("gen 2 pcm accepted");
+        assert!(pkt.len == loud_pcm.len());
+        assert!(pkt.callback_token > 0);
+        assert!(rt.get_native_mic_rms_level() > 0.0);
+
+        rt.stop_native_mic();
+        assert_eq!(rt.get_native_mic_rms_level(), 0.0);
+    }
+
+    #[test]
+    fn runtime_commands_queue_bounds_input_flood_and_preserves_set_surface() {
+        let rt = MobileSessionRuntime::new(
+            TestDecoder::default(),
+            TestAudio,
+            NoopMicCapturer::default(),
+        );
+        let shared = Arc::clone(&rt.shared);
+
+        shared.enqueue_command(RuntimeCommand::SetSurface(RuntimeSurface {
+            address: 0xDEAD,
+            owner: None,
+        }));
+        for i in 0..(MAX_RUNTIME_COMMANDS + 200) {
+            shared.enqueue_command(RuntimeCommand::SendInput(InputEvent {
+                x: i as f32,
+                ..InputEvent::default()
+            }));
+        }
+
+        let q = shared.commands.lock().unwrap();
+        assert_eq!(q.len(), MAX_RUNTIME_COMMANDS);
+        assert!(matches!(
+            q.front().unwrap().command,
+            RuntimeCommand::SetSurface(ref s) if s.address == 0xDEAD
+        ));
+        let last_x = match q.back().unwrap().command {
+            RuntimeCommand::SendInput(ref ev) => ev.x,
+            _ => panic!("expected trailing SendInput"),
+        };
+        assert_eq!(last_x, (MAX_RUNTIME_COMMANDS + 199) as f32);
     }
 }

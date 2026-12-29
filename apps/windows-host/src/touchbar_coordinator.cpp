@@ -325,10 +325,18 @@ std::filesystem::path lyrics_cache_dir() {
     dir = std::filesystem::path(local_app_data) / L"DeskMate" / L"lyrics";
     CoTaskMemFree(local_app_data);
   } else {
-    dir = std::filesystem::temp_directory_path() / L"DeskMateLyrics";
+    std::error_code tmp_ec;
+    const auto tmp = std::filesystem::temp_directory_path(tmp_ec);
+    if (tmp_ec || tmp.empty()) {
+      return {};
+    }
+    dir = tmp / L"DeskMateLyrics";
   }
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
+  if (ec) {
+    return {};
+  }
   return dir;
 }
 
@@ -2159,10 +2167,13 @@ struct TouchBarCoordinator::Impl {
       }
     };
 
-    const auto cache_file =
-        lyrics_cache_dir() / (L"v4_" + std::to_wstring(track_id) + L".lrc");
+    const auto cache_dir = lyrics_cache_dir();
+    const std::filesystem::path cache_file =
+        cache_dir.empty()
+            ? std::filesystem::path{}
+            : (cache_dir / (L"v4_" + std::to_wstring(track_id) + L".lrc"));
     // 1. Local disk cache
-    {
+    if (!cache_file.empty()) {
       std::ifstream in(cache_file, std::ios::binary);
       if (in.is_open()) {
         std::ostringstream ss;
@@ -2629,7 +2640,7 @@ struct TouchBarCoordinator::Impl {
       if (!winner->cover_url.empty()) {
         res.cover_url = winner->cover_url;
       }
-      if (res.lines.size() >= 2) {
+      if (res.lines.size() >= 2 && !cache_file.empty()) {
         std::ofstream out(cache_file, std::ios::binary | std::ios::trunc);
         if (out.is_open()) {
           out << winner->main_lrc;

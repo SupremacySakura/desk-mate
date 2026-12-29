@@ -288,6 +288,8 @@ final class DeviceChannel {
     var manualDisplayID: UInt32? = nil
     var displaySession: DisplaySession? = nil
     var capture: CapturePipeline? = nil
+    var inFlightCapture: CapturePipeline? = nil
+    var captureGeneration: UInt64 = 0
     var activeCaptureFrameRate: Double = 0
     var activeCapturePixelFormat: StreamPixelFormat = .nv12
     var lastBridgeLinkSnapshot: BridgeLinkSnapshot? = nil

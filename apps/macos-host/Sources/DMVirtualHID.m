@@ -4,6 +4,7 @@
 #import <IOKit/hidsystem/IOHIDUserDevice.h>
 #import <dispatch/dispatch.h>
 #import <mach/mach_time.h>
+#import <os/lock.h>
 #import <string.h>
 
 static NSString * const DMVirtualHIDErrorDomain = @"dev.deskmate.host.virtual-hid";
@@ -172,6 +173,7 @@ static NSData *DMBuildTrackpadDescriptor(void) {
     DMVirtualHIDMode _mode;
     IOHIDUserDeviceRef _device;
     dispatch_queue_t _queue;
+    os_unfair_lock _lock;
     BOOL _invalidated;
     uint64_t _startMachTime;
     mach_timebase_info_data_t _timebase;
@@ -244,6 +246,7 @@ static NSData *DMBuildTrackpadDescriptor(void) {
     if (self != nil) {
         _mode = mode;
         _device = device;
+        _lock = OS_UNFAIR_LOCK_INIT;
         _queue = dispatch_queue_create("dev.deskmate.host.virtual-hid", DISPATCH_QUEUE_SERIAL);
         _startMachTime = mach_absolute_time();
         mach_timebase_info(&_timebase);
@@ -278,10 +281,6 @@ static NSData *DMBuildTrackpadDescriptor(void) {
 - (BOOL)sendContacts:(const DMVirtualHIDContact * _Nullable)contacts
                count:(NSInteger)count
        primaryButton:(BOOL)primaryButton {
-    if (_invalidated || _device == NULL) {
-        return NO;
-    }
-
     uint8_t report[65];
     memset(report, 0, sizeof(report));
     report[0] = kReportIDContacts;
@@ -323,19 +322,32 @@ static NSData *DMBuildTrackpadDescriptor(void) {
         reportSize = 65;
     }
 
+    // Hold _lock across HandleReport and invalidate's IOHIDUserDeviceCancel so
+    // report submission never races with cancel or the async CFRelease on _queue.
+    // The cancel handler and get-report block never acquire _lock.
+    os_unfair_lock_lock(&_lock);
+    if (_invalidated || _device == NULL) {
+        os_unfair_lock_unlock(&_lock);
+        return NO;
+    }
     IOReturn kr = IOHIDUserDeviceHandleReportWithTimeStamp(_device, now, report, reportSize);
+    os_unfair_lock_unlock(&_lock);
     return kr == kIOReturnSuccess;
 }
 
 - (void)invalidate {
+    os_unfair_lock_lock(&_lock);
     if (_invalidated) {
+        os_unfair_lock_unlock(&_lock);
         return;
     }
     _invalidated = YES;
-    if (_device != NULL) {
-        IOHIDUserDeviceCancel(_device);
-        _device = NULL;
+    IOHIDUserDeviceRef device = _device;
+    _device = NULL;
+    if (device != NULL) {
+        IOHIDUserDeviceCancel(device);
     }
+    os_unfair_lock_unlock(&_lock);
 }
 
 @end

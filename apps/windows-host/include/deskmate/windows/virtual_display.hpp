@@ -448,12 +448,13 @@ class VirtualDisplayManager {
 
   void ensure_keepalive_started_locked();
   void stop_keepalive();
-  void keepalive_loop();
+  void keepalive_loop(std::uint64_t generation);
 
 #ifdef _WIN32
   void* parsec_handle_{nullptr};
 #endif
   std::atomic<bool> keepalive_stop_{false};
+  std::atomic<std::uint64_t> keepalive_generation_{0};
   std::thread keepalive_thread_;
 };
 

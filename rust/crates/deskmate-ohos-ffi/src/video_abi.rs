@@ -134,7 +134,9 @@ extern "C" fn create(wake_fd: i32) -> *mut c_void {
     Box::into_raw(Box::new(RwLock::new(VideoDecoder::new(wake_fd)))).cast()
 }
 unsafe extern "C" fn destroy(handle: *mut c_void) {
-    drop(unsafe { Box::from_raw(handle.cast::<RwLock<VideoDecoder>>()) });
+    if !handle.is_null() {
+        drop(unsafe { Box::from_raw(handle.cast::<RwLock<VideoDecoder>>()) });
+    }
 }
 unsafe extern "C" fn open(
     handle: *const c_void,
@@ -142,13 +144,22 @@ unsafe extern "C" fn open(
     window: *mut OHNativeWindow,
     lan: bool,
 ) -> bool {
+    if handle.is_null() {
+        return false;
+    }
     unsafe { config(raw) }
         .is_some_and(|config| unsafe { exclusive(handle).open(&config, window, lan) })
 }
 unsafe extern "C" fn close(handle: *const c_void) {
+    if handle.is_null() {
+        return;
+    }
     unsafe { exclusive(handle) }.close();
 }
 unsafe extern "C" fn reconfigure(handle: *const c_void, raw: *const NativeDecoderConfig) -> bool {
+    if handle.is_null() {
+        return false;
+    }
     unsafe { config(raw) }.is_some_and(|config| unsafe { exclusive(handle) }.reconfigure(&config))
 }
 unsafe extern "C" fn push(
@@ -158,13 +169,16 @@ unsafe extern "C" fn push(
     pts: i64,
     keyframe: bool,
 ) -> bool {
-    if data.is_null() || size == 0 || size > K_MAX_VIDEO_FRAME_PAYLOAD {
+    if handle.is_null() || data.is_null() || size == 0 || size > K_MAX_VIDEO_FRAME_PAYLOAD {
         return false;
     }
     let frame = unsafe { std::slice::from_raw_parts(data, size) }.to_vec();
     unsafe { shared(handle) }.push(frame, pts, keyframe)
 }
 unsafe extern "C" fn set_surface(handle: *const c_void, window: *mut OHNativeWindow) -> bool {
+    if handle.is_null() {
+        return false;
+    }
     unsafe { exclusive(handle).set_surface(window) }
 }
 unsafe extern "C" fn set_color_profile(
@@ -173,18 +187,37 @@ unsafe extern "C" fn set_color_profile(
     range: i32,
     ten_bit: bool,
 ) {
+    if handle.is_null() {
+        return;
+    }
     unsafe { exclusive(handle) }.set_color_profile_state(color, range, ten_bit);
 }
 unsafe extern "C" fn set_color_mode(handle: *const c_void, mode: i32) {
+    if handle.is_null() {
+        return;
+    }
     unsafe { exclusive(handle) }.set_color_mode(mode);
 }
 unsafe extern "C" fn set_dynamic_range(handle: *const c_void, mode: i32) {
+    if handle.is_null() {
+        return;
+    }
     unsafe { exclusive(handle) }.set_dynamic_range_mode(mode);
 }
 unsafe extern "C" fn stats(handle: *const c_void, out: *mut DecoderStats) {
+    if handle.is_null() || out.is_null() {
+        return;
+    }
     unsafe { out.write(shared(handle).stats()) };
 }
 unsafe extern "C" fn state(handle: *const c_void) -> DecoderState {
+    if handle.is_null() {
+        return DecoderState {
+            open: false,
+            surface_attached: false,
+            attached_window: std::ptr::null_mut(),
+        };
+    }
     let decoder = unsafe { shared(handle) };
     DecoderState {
         open: decoder.is_open(),
@@ -193,27 +226,50 @@ unsafe extern "C" fn state(handle: *const c_void) -> DecoderState {
     }
 }
 unsafe extern "C" fn error(handle: *const c_void, out: *mut u8, size: usize) {
-    if !out.is_null() && size <= isize::MAX as usize {
-        let error = unsafe { shared(handle) }.last_error();
-        write_text(&error, unsafe { std::slice::from_raw_parts_mut(out, size) });
+    if out.is_null() || size == 0 || size > isize::MAX as usize {
+        return;
     }
+    if handle.is_null() {
+        write_text("", unsafe { std::slice::from_raw_parts_mut(out, size) });
+        return;
+    }
+    let error = unsafe { shared(handle) }.last_error();
+    write_text(&error, unsafe { std::slice::from_raw_parts_mut(out, size) });
 }
 unsafe extern "C" fn consume_keyframe(handle: *const c_void) -> bool {
+    if handle.is_null() {
+        return false;
+    }
     unsafe { shared(handle) }.consume_keyframe_request()
 }
 unsafe extern "C" fn consume_recovery(handle: *const c_void) -> bool {
+    if handle.is_null() {
+        return false;
+    }
     unsafe { shared(handle) }.consume_recovery_request()
 }
 unsafe extern "C" fn sync_throttle(handle: *const c_void, time_ns: i64) {
+    if handle.is_null() {
+        return;
+    }
     unsafe { shared(handle) }.sync_idr_throttle_anchor(time_ns);
 }
 unsafe extern "C" fn has_keyframe(handle: *const c_void, now: i64, last_idr: i64) -> bool {
+    if handle.is_null() {
+        return false;
+    }
     unsafe { shared(handle) }.has_pending_keyframe_request(now, last_idr)
 }
 unsafe extern "C" fn keyframe_source(handle: *const c_void) -> u8 {
+    if handle.is_null() {
+        return RecoveryRequestSource::Unknown as u8;
+    }
     unsafe { shared(handle) }.pending_keyframe_request_source() as u8
 }
 unsafe extern "C" fn complete_keyframe(handle: *const c_void, now: i64, result: u8, source: u8) {
+    if handle.is_null() {
+        return;
+    }
     let result = match result {
         0 => IdrRequestResult::Accepted,
         1 => IdrRequestResult::Duplicate,
@@ -237,6 +293,9 @@ unsafe extern "C" fn complete_keyframe(handle: *const c_void, now: i64, result: 
     unsafe { shared(handle) }.complete_keyframe_request(now, result, source);
 }
 unsafe extern "C" fn probe(out: *mut NativeCapabilities) {
+    if out.is_null() {
+        return;
+    }
     let capabilities = VideoDecoder::probe_hardware_capabilities();
     let mut result = NativeCapabilities {
         supports_hevc_main10: capabilities.supports_hevc_main10,
@@ -246,4 +305,50 @@ unsafe extern "C" fn probe(out: *mut NativeCapabilities) {
     };
     write_text(&capabilities.hevc_hw_codec_name, &mut result.codec_name);
     unsafe { out.write(result) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr;
+
+    #[test]
+    fn video_vtable_guards_null_handles_and_outputs() {
+        let api = unsafe { &*dm_ohos_video_v1() };
+        unsafe {
+            (api.destroy)(ptr::null_mut());
+            assert!(!(api.open)(
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                false
+            ));
+            (api.close)(ptr::null());
+            assert!(!(api.reconfigure)(ptr::null(), ptr::null()));
+            assert!(!(api.push)(ptr::null(), ptr::null(), 0, 0, false));
+            assert!(!(api.set_surface)(ptr::null(), ptr::null_mut()));
+            (api.set_color_profile)(ptr::null(), 0, 0, false);
+            (api.set_color_mode)(ptr::null(), 0);
+            (api.set_dynamic_range)(ptr::null(), 0);
+            (api.stats)(ptr::null(), ptr::null_mut());
+            let st = (api.state)(ptr::null());
+            assert!(!st.open);
+            assert!(!st.surface_attached);
+            assert!(st.attached_window.is_null());
+            (api.error)(ptr::null(), ptr::null_mut(), 0);
+            let mut err_buf = [0xFFu8; 8];
+            (api.error)(ptr::null(), err_buf.as_mut_ptr(), err_buf.len());
+            assert_eq!(err_buf[0], 0);
+            assert!(!(api.consume_keyframe)(ptr::null()));
+            assert!(!(api.consume_recovery)(ptr::null()));
+            (api.sync_throttle)(ptr::null(), 0);
+            assert!(!(api.has_keyframe)(ptr::null(), 0, 0));
+            assert_eq!(
+                (api.keyframe_source)(ptr::null()),
+                RecoveryRequestSource::Unknown as u8
+            );
+            (api.complete_keyframe)(ptr::null(), 0, 0, 0);
+            (api.probe)(ptr::null_mut());
+        }
+    }
 }

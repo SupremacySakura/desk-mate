@@ -1198,7 +1198,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       if (adapter_hr == DXGI_ERROR_NOT_FOUND) {
         break;
       }
-      if (FAILED(adapter_hr)) {
+      if (FAILED(adapter_hr) || !adapter) {
         return false;
       }
       for (UINT oi = 0;; ++oi) {
@@ -1207,7 +1207,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         if (output_hr == DXGI_ERROR_NOT_FOUND) {
           break;
         }
-        if (FAILED(output_hr)) {
+        if (FAILED(output_hr) || !output) {
           return false;
         }
         DXGI_OUTPUT_DESC desc{};
@@ -1251,7 +1251,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     bool first = true;
     for (UINT ai = 0;; ++ai) {
       ComPtr<IDXGIAdapter1> adapter;
-      if (factory->EnumAdapters1(ai, &adapter) == DXGI_ERROR_NOT_FOUND) {
+      const HRESULT adapter_hr = factory->EnumAdapters1(ai, &adapter);
+      if (FAILED(adapter_hr) || !adapter) {
         break;
       }
       DXGI_ADAPTER_DESC1 ad{};
@@ -1261,7 +1262,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       bool is_primary = false;
       for (UINT oi = 0;; ++oi) {
         ComPtr<IDXGIOutput> output;
-        if (adapter->EnumOutputs(oi, &output) == DXGI_ERROR_NOT_FOUND) {
+        const HRESULT output_hr = adapter->EnumOutputs(oi, &output);
+        if (FAILED(output_hr) || !output) {
           break;
         }
         DXGI_OUTPUT_DESC od{};
@@ -1513,16 +1515,27 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     return true;
   }
 
-  void pause_encoder_and_discard_pending() {
+  bool pause_encoder_and_discard_pending() {
     pause_encoder_for_rebind_.store(true, std::memory_order_release);
     signal_work();
+    bool proceed = false;
     {
       std::unique_lock rlock(rebind_mutex_);
-      (void)rebind_cv_.wait_for(rlock, std::chrono::seconds(2), [&] {
-        return encoder_paused_ || !running_.load(std::memory_order_acquire);
-      });
+      const bool woke =
+          rebind_cv_.wait_for(rlock, std::chrono::seconds(2), [&] {
+            return encoder_paused_ ||
+                   !running_.load(std::memory_order_acquire);
+          });
+      proceed = evaluate_rebind_pause_result(
+                    woke, encoder_paused_,
+                    running_.load(std::memory_order_acquire)) ==
+                RebindPauseDecision::Proceed;
+    }
+    if (!proceed) {
+      return false;
     }
     pending_frames_.discard();
+    return true;
   }
 
   void resume_encoder_after_rebind() {
@@ -1541,7 +1554,18 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         "DXGI DuplicateOutput1 连续 3 次 AcquireNextFrame 失败 (cap=0, lastHr=" +
         hex_hr(trigger_hr) + ")，降级至经典 DuplicateOutput 并重建 D3D11Device " +
         adapters_sum);
-    pause_encoder_and_discard_pending();
+    if (!pause_encoder_and_discard_pending()) {
+      push_diag_log(
+          "降级至 dxgi0 中止：编码线程在 2s 内未进入暂停态或正在停止，"
+          "交由外层销毁流程安全回收资源");
+      resume_encoder_after_rebind();
+      running_.store(false, std::memory_order_release);
+      signal_work();
+      if (on_failure_) {
+        on_failure_("encoder_pause_timeout_during_rebind");
+      }
+      return false;
+    }
     cleanup_resources();
     std::string err;
     const bool dup_ok = create_device_and_duplication(err);
@@ -1601,7 +1625,18 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         return false;
       }
     }
-    pause_encoder_and_discard_pending();
+    if (!pause_encoder_and_discard_pending()) {
+      push_diag_log(
+          "切换至 WGC 中止：编码线程在 2s 内未进入暂停态或正在停止，"
+          "交由外层销毁流程安全回收资源");
+      resume_encoder_after_rebind();
+      running_.store(false, std::memory_order_release);
+      signal_work();
+      if (on_failure_) {
+        on_failure_("encoder_pause_timeout_during_rebind");
+      }
+      return false;
+    }
     cleanup_resources();
     std::string wgc_err;
     const bool wgc_ok = start_wgc_backend(wgc_err, /*prefer_primary=*/true);
@@ -1685,8 +1720,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     auto search_output = [&](int strategy) {
       for (UINT adapter_idx = 0;; ++adapter_idx) {
         ComPtr<IDXGIAdapter1> adapter;
-        if (factory->EnumAdapters1(adapter_idx, &adapter) ==
-            DXGI_ERROR_NOT_FOUND) {
+        const HRESULT adapter_hr = factory->EnumAdapters1(adapter_idx, &adapter);
+        if (FAILED(adapter_hr) || !adapter) {
           break;
         }
         DXGI_ADAPTER_DESC1 adapter_desc{};
@@ -1694,7 +1729,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
             SUCCEEDED(adapter->GetDesc1(&adapter_desc));
         for (UINT out_idx = 0;; ++out_idx) {
           ComPtr<IDXGIOutput> output;
-          if (adapter->EnumOutputs(out_idx, &output) == DXGI_ERROR_NOT_FOUND) {
+          const HRESULT output_hr = adapter->EnumOutputs(out_idx, &output);
+          if (FAILED(output_hr) || !output) {
             break;
           }
           DXGI_OUTPUT_DESC desc{};
@@ -1858,6 +1894,22 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         factory_ = saved_factory;
         target_device_name_w_ = matched_desc.DeviceName;
         monitor_rect_ = matched_desc.DesktopCoordinates;
+        // Never assign a cross-adapter IDXGIOutput onto the recreated default
+        // D3D11 device. Re-match on the adapter owning device_, or leave
+        // output_ null if the target monitor lives on another adapter.
+        matched_output.Reset();
+        if (device_ != nullptr) {
+          ComPtr<IDXGIDevice> dxgi_device;
+          ComPtr<IDXGIAdapter> device_adapter;
+          if (SUCCEEDED(device_.As(&dxgi_device)) && dxgi_device != nullptr &&
+              SUCCEEDED(dxgi_device->GetAdapter(&device_adapter)) &&
+              device_adapter != nullptr) {
+            matched_output = find_matching_output_on_adapter(
+                device_adapter.Get(), matched_desc,
+                matched_desc.Monitor != nullptr ? matched_desc.Monitor
+                                                : target);
+          }
+        }
         {
           std::lock_guard lock(name_mutex_);
           matched_output_name_ = out_n;
@@ -1962,6 +2014,33 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     advanced_color_enabled_ = state.advanced_color_enabled;
   }
 
+  ComPtr<IDXGIOutput> find_matching_output_on_adapter(
+      IDXGIAdapter* adapter, const DXGI_OUTPUT_DESC& hint_desc,
+      HMONITOR hint_monitor) const {
+    if (adapter == nullptr) {
+      return nullptr;
+    }
+    for (UINT oi = 0;; ++oi) {
+      ComPtr<IDXGIOutput> out;
+      const HRESULT output_hr = adapter->EnumOutputs(oi, &out);
+      if (FAILED(output_hr) || !out) {
+        break;
+      }
+      DXGI_OUTPUT_DESC desc{};
+      if (SUCCEEDED(out->GetDesc(&desc))) {
+        const bool name_match =
+            hint_desc.DeviceName[0] != L'\0' &&
+            _wcsicmp(desc.DeviceName, hint_desc.DeviceName) == 0;
+        const bool mon_match =
+            hint_monitor != nullptr && desc.Monitor == hint_monitor;
+        if (name_match || mon_match) {
+          return out;
+        }
+      }
+    }
+    return nullptr;
+  }
+
   ComPtr<IDXGIOutput> find_matching_output_from_factory(
       IDXGIFactory1* factory) const {
     if (factory == nullptr) {
@@ -1969,12 +2048,14 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     }
     for (UINT ai = 0;; ++ai) {
       ComPtr<IDXGIAdapter1> adapter;
-      if (factory->EnumAdapters1(ai, &adapter) == DXGI_ERROR_NOT_FOUND) {
+      const HRESULT adapter_hr = factory->EnumAdapters1(ai, &adapter);
+      if (FAILED(adapter_hr) || !adapter) {
         break;
       }
       for (UINT oi = 0;; ++oi) {
         ComPtr<IDXGIOutput> out;
-        if (adapter->EnumOutputs(oi, &out) == DXGI_ERROR_NOT_FOUND) {
+        const HRESULT output_hr = adapter->EnumOutputs(oi, &out);
+        if (FAILED(output_hr) || !out) {
           break;
         }
         DXGI_OUTPUT_DESC desc{};

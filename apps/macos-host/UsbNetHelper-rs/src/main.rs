@@ -147,11 +147,18 @@ fn main() -> ExitCode {
         socket_path
     );
 
-    while !SHOULD_EXIT.load(Ordering::Acquire) {
+    while !SHOULD_EXIT.load(Ordering::Acquire) && !manager.had_undrained_transfers() {
         thread::sleep(Duration::from_millis(100));
     }
 
+    let restart_for_undrained = manager.had_undrained_transfers();
     ipc.stop();
     manager.stop();
+    if restart_for_undrained {
+        eprintln!(
+            "DeskMateUsbNetHelper exiting due to undrained USB transfers so launchd can respawn cleanly"
+        );
+        return ExitCode::from(1);
+    }
     ExitCode::SUCCESS
 }

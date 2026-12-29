@@ -19,24 +19,24 @@
 
 | 编号 | 标题 | 级别 / 证据 | 范围 | 下一步 | 状态 |
 |---|---|---|---|---|---|
-| B4-01 | `pause_encoder_and_discard_pending()` 丢弃 2s 超时返回值导致 `cleanup_resources()` 与 `encoder_thread_` 并发销毁 UAF | **P0** / 高可信风险 | `apps/windows-host/src/capture_encoder.cpp:1515-1605` | Wave 2A 优先修复并补回归测试 | 待修复 |
-| B1-01 | 过期退出 USB/LAN worker 在 `is_*_current()` 守卫外清空新会话瞬态状态 | **P1** / 高可信风险 | `rust/crates/deskmate-mobile-engine/src/runtime.rs:3771,4441` | Wave 2A 移入守卫内并补真实退出单测 | 待修复 |
-| B1-02 | 原生麦克风回调缺失代际令牌与 `running` 检查，`stop_native_mic` 后迟到回调仍写环缓冲 | **P1** / 高可信风险 | `rust/crates/deskmate-mobile-engine/src/runtime.rs:2314-2385,3120-3137` | Wave 2A 加代际令牌并补晚回调单测 | 待修复 |
-| B1-03 | `restore_previous_stream()` 忽略旧解码器重开失败导致 `Streaming` 下永久黑屏 | **P1** / 高可信风险 | `rust/crates/deskmate-mobile-engine/src/engine.rs:222-228,290-298` | Wave 2A 暴露失败/触发恢复并补单测 | 待修复 |
-| B1-04 | 4 处核心队列无界增长（`received_frames`/`commands`/`priority`/`outbound`） | **P1** / 高可信风险 | `deskmate-protocol`、`deskmate-mobile-engine` | Wave 2A 设界并补背压单测 | 待修复 |
-| B2-01 | `dm_ohos_runtime_destroy` 对 `NULL` 句柄仍执行 `Box::from_raw`（UB/崩溃） | **P1** / 高可信风险 | `rust/crates/deskmate-ohos-ffi/src/runtime_bridge.rs:118-127` | Wave 2A 判空早返并补单测 | 待修复 |
-| B2-02 | `deskmate-ohos-ffi/src/video_abi.rs` 全部 C ABI 入口缺少 `handle`/`out` 判空 | **P1** / 高可信风险 | `rust/crates/deskmate-ohos-ffi/src/video_abi.rs:95-249` | Wave 2A 补齐判空与空指针单测 | 待修复 |
-| B2-03 | 鸿蒙静音态切换 AEC/NS 硬编码 `start_muted = false` 静默开麦（隐私缺陷） | **P1** / 高可信风险 | `deskmate-ohos-ffi/src/runtime_bridge.rs:737-753`, `mic_capturer.rs:205` | Wave 2A 保留静音态并补单测 | 待修复 |
-| B2-04 | `LanClientSession::async_ready_frames` 无界增长（长稳 OOM 风险） | **P1** / 高可信风险 | `rust/crates/deskmate-transport/src/lan_client_service.rs:695,1845,2253` | Wave 2A 限流并补单测 | 待修复 |
-| B3-01 | `CapturePipeline.start()` 跨异步等待未检查 `stopping` 泄漏僵尸 `SCStream` | **P1** / 高可信风险 | `apps/macos-host/Sources/CapturePipeline.swift:1110-1200` | Wave 2A 补停机检查与并发测试 | 待修复 |
-| B3-02 | `startCaptureIfNeeded` 与 `stopCapture` 竞态覆写 `channel.capture` 未停旧管线 | **P1** / 高可信风险 | `apps/macos-host/Sources/AppControllerCapture.swift:442-460,825-835,1082-1120` | Wave 2A 补代际校验与旧管线停止 | 待修复 |
-| B3-03 | `DMVirtualHIDSession` `sendContacts` 与 `invalidate` 无同步（UAF） | **P1** / 高可信风险 | `apps/macos-host/Sources/DMVirtualHID.m:266-336` | Wave 2A 加串行同步与单测 | 待修复 |
-| B3-04 | `UsbNetHelper-rs` 1.5s 未排空传输时跳过释放接口/关闭句柄且竞态 `libusb_exit` | **P1** / 高可信风险 | `apps/macos-host/UsbNetHelper-rs/src/usb_rndis.rs:902-970,1218-1266,1838` | Wave 2A 确定性状态跟踪与退出防护 | 待修复 |
-| B4-02 | DXGI `EnumAdapters1`/`EnumOutputs` 未检查非 `NOT_FOUND` 错误致空解引用/死循环 | **P1** / 高可信风险 | `apps/windows-host/src/capture_encoder.cpp:1254-1266,1688-1701,1972-1979` | Wave 2A 补 `FAILED(hr)` 防护 | 待修复 |
-| B4-03 | 非严格模式 WGC 回退失败后 `output_` 与 `device_` 跨显卡失配 | **P1** / 高可信风险 | `apps/windows-host/src/capture_encoder.cpp:1844-1878` | Wave 2A 清理/重匹配输出 | 待修复 |
-| B4-04 | `VirtualDisplayManager::create_display()` 在 `managed_.emplace()` 前短暂解锁 | **P1** / 高可信风险 | `apps/windows-host/src/virtual_display.cpp:1611,1636,3164-3176` | Wave 2A 消除解锁窗口并补并发单测 | 待修复 |
-| B4-05 | `updater.cpp` 忽略 `temp_directory_path(ec)` 错误误删/写入 CWD 相对路径 | **P1** / 高可信风险 | `apps/windows-host/src/updater.cpp:1408-1414` | Wave 2A 检查 `ec` 与空路径并补单测 | 待修复 |
-| B4-06 | `touchbar_coordinator.cpp` 无 `try/catch` 调用抛异常 `temp_directory_path()` 致闪退 | **P1** / 高可信风险 | `apps/windows-host/src/touchbar_coordinator.cpp:319-332` | Wave 2A 改用非抛出重载并判空 | 待修复 |
+| B4-01 | `pause_encoder_and_discard_pending()` 丢弃 2s 超时返回值导致 `cleanup_resources()` 与 `encoder_thread_` 并发销毁 UAF | **P0** / 高可信风险 | `apps/windows-host/src/capture_encoder.cpp:1515-1605` | 已在 `fix/phase2-wave2a-core-stability` 修复（超时中止降级、加回归单测、MSVC 全编 + `--verify` 通过）；待双显卡真机复测 | 待验证 |
+| B1-01 | 过期退出 USB/LAN worker 在 `is_*_current()` 守卫外清空新会话瞬态状态 | **P1** / 高可信风险 | `rust/crates/deskmate-mobile-engine/src/runtime.rs:3771,4441` | 已移入 `clear_transient_if_current` 守卫内并补回归单测（`make test` / `make test-lint` 通过） | 已关闭 |
+| B1-02 | 原生麦克风回调缺失代际令牌与 `running` 检查，`stop_native_mic` 后迟到回调仍写环缓冲 | **P1** / 高可信风险 | `rust/crates/deskmate-mobile-engine/src/runtime.rs:2314-2385,3120-3137` | 已加 `callback_token` + `running` 守卫并补停麦/重启晚回调单测（`make test` 通过） | 已关闭 |
+| B1-03 | `restore_previous_stream()` 忽略旧解码器重开失败导致 `Streaming` 下永久黑屏 | **P1** / 高可信风险 | `rust/crates/deskmate-mobile-engine/src/engine.rs:222-228,290-298` | 已保留 `active_stream` 并置 `reopen_pending` 触发恢复，补回滚失败重开单测（`make test` 通过） | 已关闭 |
+| B1-04 | 4 处核心队列无界增长（`received_frames`/`commands`/`priority`/`outbound`） | **P1** / 高可信风险 | `deskmate-protocol`、`deskmate-mobile-engine` | 已设上限并保护关键帧/`SetSurface`/半写帧，补 4 项背压单测（`make test` 通过） | 已关闭 |
+| B2-01 | `dm_ohos_runtime_destroy` 对 `NULL` 句柄仍执行 `Box::from_raw`（UB/崩溃） | **P1** / 高可信风险 | `rust/crates/deskmate-ohos-ffi/src/runtime_bridge.rs:118-127` | 已加 `handle.is_null()` 早返并补空句柄单测（`make test` 通过） | 已关闭 |
+| B2-02 | `deskmate-ohos-ffi/src/video_abi.rs` 全部 C ABI 入口缺少 `handle`/`out` 判空 | **P1** / 高可信风险 | `rust/crates/deskmate-ohos-ffi/src/video_abi.rs:95-249` | 已补齐全部入口判空与空指针全表单测（`make test` 通过） | 已关闭 |
+| B2-03 | 鸿蒙静音态切换 AEC/NS 硬编码 `start_muted = false` 静默开麦（隐私缺陷） | **P1** / 高可信风险 | `deskmate-ohos-ffi/src/runtime_bridge.rs:737-753`, `mic_capturer.rs:205` | 已在桥接与 `MicCapturer::open` 保留静音态并补单测（`make test` 通过）；待鸿蒙真机抽测 | 待验证 |
+| B2-04 | `LanClientSession::async_ready_frames` 无界增长（长稳 OOM 风险） | **P1** / 高可信风险 | `rust/crates/deskmate-transport/src/lan_client_service.rs:695,1845,2253` | 已限 32 帧、丢帧置 `async_idr_needed` 并补单测（`make test` 通过） | 已关闭 |
+| B3-01 | `CapturePipeline.start()` 跨异步等待未检查 `stopping` 泄漏僵尸 `SCStream` | **P1** / 高可信风险 | `apps/macos-host/Sources/CapturePipeline.swift:1110-1200` | 已接入 `executeStartWorkflow`/`requestStop` 异步取消与清理，补单测并通过 `macOS test & app-test`；待真机插拔复测 | 待验证 |
+| B3-02 | `startCaptureIfNeeded` 与 `stopCapture` 竞态覆写 `channel.capture` 未停旧管线 | **P1** / 高可信风险 | `apps/macos-host/Sources/AppControllerCapture.swift:442-460,825-835,1082-1120` | 已引入 `CaptureLifecyclePolicy` 代际与 `inFlightCapture` 追踪，补单测并通过 `macOS test & app-test`；待真机复测 | 待验证 |
+| B3-03 | `DMVirtualHIDSession` `sendContacts` 与 `invalidate` 无同步（UAF） | **P1** / 高可信风险 | `apps/macos-host/Sources/DMVirtualHID.m:266-336` | 已加 `os_unfair_lock` 同步（`-Wall -Wextra -Werror` 零告警，通过 `macOS app-test`）；待签名虚拟 HID 真机复测 | 待验证 |
+| B3-04 | `UsbNetHelper-rs` 1.5s 未排空传输时跳过释放接口/关闭句柄且竞态 `libusb_exit` | **P1** / 高可信风险 | `apps/macos-host/UsbNetHelper-rs/src/usb_rndis.rs:902-970,1218-1266,1838` | 已传播未排空状态、跳过 `libusb_exit` 并触发 launchd 优雅重启，补 2 项单测并通过 clippy/`app-test`；待真机异常拔插复测 | 待验证 |
+| B4-02 | DXGI `EnumAdapters1`/`EnumOutputs` 未检查非 `NOT_FOUND` 错误致空解引用/死循环 | **P1** / 高可信风险 | `apps/windows-host/src/capture_encoder.cpp:1254-1266,1688-1701,1972-1979` | 已全量改用 `FAILED(hr) || !ptr` 并通过远程 MSVC 全编与冒烟校验 | 已关闭 |
+| B4-03 | 非严格模式 WGC 回退失败后 `output_` 与 `device_` 跨显卡失配 | **P1** / 高可信风险 | `apps/windows-host/src/capture_encoder.cpp:1844-1878` | 已按 `device_` 所属适配器重匹配 `output_` 并通过远程 MSVC 全编；待双显卡真机复测 | 待验证 |
+| B4-04 | `VirtualDisplayManager::create_display()` 在 `managed_.emplace()` 前短暂解锁 | **P1** / 高可信风险 | `apps/windows-host/src/virtual_display.cpp:1611,1636,3164-3176` | 已先登记再启动保活并加代际与并发回归单测（`ctest` + 远程 MSVC 全编通过）；待真机并发压测 | 待验证 |
+| B4-05 | `updater.cpp` 忽略 `temp_directory_path(ec)` 错误误删/写入 CWD 相对路径 | **P1** / 高可信风险 | `apps/windows-host/src/updater.cpp:1408-1414` | 已抽取 `resolve_update_work_dir` 判空/判绝对路径并补回归单测（`ctest` + 远程 MSVC 通过） | 已关闭 |
+| B4-06 | `touchbar_coordinator.cpp` 无 `try/catch` 调用抛异常 `temp_directory_path()` 致闪退 | **P1** / 高可信风险 | `apps/windows-host/src/touchbar_coordinator.cpp:319-332` | 已改用非抛出 `temp_directory_path(ec)` 并保护空缓存路径，通过远程 MSVC 全编 | 已关闭 |
 | B5-01 | OHOS `OH_VideoDecoder` 队列超限或瞬时 push 报错永久泄漏缓冲索引 | **P1** / 高可信风险 | `rust/crates/deskmate-ohos-ffi/src/video_decoder.rs:324-327,413-460,548-552` | Wave 2B 修复缓冲归还/恢复并补单测 | 待修复 |
 | B5-02 | OHOS 解码器重开未清零累计帧计数导致 `DisplayTransitionState` 提前撤除遮罩 | **P1** / 高可信风险 | `deskmate-ohos-ffi/src/video_decoder.rs`, `DisplayTransitionState.ets:576-620` | Wave 2B 修复增量/基线判定并补契约测试 | 待修复 |
 | B5-03 | OHOS `ControlCommand::Flush` 未清空已入队旧 `inner.events` | **P1** / 高可信风险 | `rust/crates/deskmate-ohos-ffi/src/video_decoder.rs:518-568` | Wave 2B 清空旧事件并补单测 | 待修复 |

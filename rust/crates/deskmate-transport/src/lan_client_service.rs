@@ -60,6 +60,26 @@ pub const K_LAN_UDP_RENEGOTIATE_BASE_DELAY_US: u64 = 600_000;
 pub const K_LAN_VIDEO_CONFIG_MAX_RETRIES: u8 = 6;
 
 const K_MAX_QUEUED_UDP_AUDIO_FRAMES: usize = 32;
+const K_MAX_ASYNC_READY_FRAMES: usize = 32;
+
+fn push_async_ready_frames(
+    queue: &mut VecDeque<LanReassembledFrame>,
+    frames: impl IntoIterator<Item = LanReassembledFrame>,
+    async_idr_needed: &AtomicBool,
+) -> bool {
+    let mut dropped = false;
+    for frame in frames {
+        while queue.len() >= K_MAX_ASYNC_READY_FRAMES {
+            let _ = queue.pop_front();
+            dropped = true;
+        }
+        queue.push_back(frame);
+    }
+    if dropped {
+        async_idr_needed.store(true, Ordering::Release);
+    }
+    dropped
+}
 
 /// Parsed `deskmate://pair?...` URI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1842,7 +1862,13 @@ impl LanClientSession {
                 if can_direct {
                     direct_frames = batch_frames;
                 } else {
-                    m.async_ready_frames.extend(batch_frames);
+                    if push_async_ready_frames(
+                        &mut m.async_ready_frames,
+                        batch_frames,
+                        async_idr_needed,
+                    ) {
+                        session_recovery_gated.store(true, Ordering::Release);
+                    }
                     need_wake = true;
                 }
             }
@@ -2250,7 +2276,13 @@ impl LanClientSession {
                                 if can_direct {
                                     direct_held = ready_held;
                                 } else {
-                                    m.async_ready_frames.extend(ready_held);
+                                    if push_async_ready_frames(
+                                        &mut m.async_ready_frames,
+                                        ready_held,
+                                        &idr_flag,
+                                    ) {
+                                        recovery_flag.store(true, Ordering::Release);
+                                    }
                                     need_wake = true;
                                 }
                             } else if batch_requests_idr {
@@ -2406,5 +2438,50 @@ impl LanClientService {
     #[must_use]
     pub fn stats(&self) -> LanClientStats {
         self.session.stats()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_reassembled(frame_seq: u32) -> LanReassembledFrame {
+        LanReassembledFrame {
+            video_stream_id: 1,
+            frame_seq,
+            timestamp_us: u64::from(frame_seq),
+            is_keyframe: false,
+            is_recovery_idr: false,
+            recovered_by_fec: false,
+            payload: vec![frame_seq as u8],
+        }
+    }
+
+    #[test]
+    fn async_ready_frames_queue_is_bounded_and_requests_idr_on_drop() {
+        let mut queue = VecDeque::new();
+        let idr_flag = AtomicBool::new(false);
+
+        let frames: Vec<_> = (0..(K_MAX_ASYNC_READY_FRAMES as u32))
+            .map(make_reassembled)
+            .collect();
+        let dropped = push_async_ready_frames(&mut queue, frames, &idr_flag);
+        assert!(!dropped);
+        assert!(!idr_flag.load(Ordering::Acquire));
+        assert_eq!(queue.len(), K_MAX_ASYNC_READY_FRAMES);
+
+        let overflow: Vec<_> = ((K_MAX_ASYNC_READY_FRAMES as u32)
+            ..(K_MAX_ASYNC_READY_FRAMES as u32 + 5))
+            .map(make_reassembled)
+            .collect();
+        let dropped = push_async_ready_frames(&mut queue, overflow, &idr_flag);
+        assert!(dropped);
+        assert!(idr_flag.load(Ordering::Acquire));
+        assert_eq!(queue.len(), K_MAX_ASYNC_READY_FRAMES);
+        assert_eq!(queue.front().unwrap().frame_seq, 5);
+        assert_eq!(
+            queue.back().unwrap().frame_seq,
+            K_MAX_ASYNC_READY_FRAMES as u32 + 4
+        );
     }
 }

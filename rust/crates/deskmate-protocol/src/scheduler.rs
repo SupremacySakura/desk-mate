@@ -16,6 +16,7 @@ pub const K_DEFAULT_MAX_VIDEO_URBS: usize = 2;
 pub const K_DEFAULT_MAX_PENDING_VIDEO_BYTES: usize = 512 * 1024;
 pub const K_DEFAULT_MAX_PENDING_AUDIO_PACKETS: usize = 6;
 pub const K_DEFAULT_MAX_PENDING_LOW_PRIORITY_PACKETS: usize = 36;
+pub const K_MAX_PENDING_PRIORITY_PACKETS: usize = 256;
 pub const K_DEFAULT_MAX_UNSENT_FRAME_AGE_NS: u64 = 18_000_000;
 pub const K_DEFAULT_RECOVERY_RETRY_NS: u64 = 150_000_000;
 
@@ -1046,6 +1047,9 @@ impl<C: MonotonicClock> HostSendScheduler<C> {
         if self.stopping || packet.is_empty() {
             return;
         }
+        while self.priority.len() >= K_MAX_PENDING_PRIORITY_PACKETS {
+            self.priority.pop_front();
+        }
         self.priority.push_back(packet);
     }
 
@@ -1762,5 +1766,30 @@ impl<C: MonotonicClock> HostSendScheduler<C> {
 impl<C: MonotonicClock> Drop for HostSendScheduler<C> {
     fn drop(&mut self) {
         self.recovery_diag.invalidate(false, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::SteadyClock;
+
+    #[test]
+    fn priority_queue_is_bounded_under_flood() {
+        let mut scheduler =
+            HostSendScheduler::new(SteadyClock::new(), SendSchedulerConfig::default());
+        let total = K_MAX_PENDING_PRIORITY_PACKETS + 100;
+        for i in 0..total {
+            scheduler.enqueue_priority(i.to_le_bytes().to_vec());
+        }
+        assert_eq!(scheduler.priority.len(), K_MAX_PENDING_PRIORITY_PACKETS);
+        assert_eq!(
+            scheduler.priority.front().unwrap(),
+            &(total - K_MAX_PENDING_PRIORITY_PACKETS).to_le_bytes()
+        );
+        assert_eq!(
+            scheduler.priority.back().unwrap(),
+            &(total - 1).to_le_bytes()
+        );
     }
 }
