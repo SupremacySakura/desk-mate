@@ -359,7 +359,7 @@ impl RecoveryDiagInner {
             .current_record
             .as_ref()
             .is_some_and(|cur| Arc::ptr_eq(cur, record_arc));
-        let mut rec = record_arc.lock().unwrap();
+        let mut rec = record_arc.lock().unwrap_or_else(|e| e.into_inner());
         if rec.generation != self.generation || rec.invalidation_epoch != self.invalidation_epoch {
             rec.counted_active = false;
             return;
@@ -380,13 +380,13 @@ impl RecoveryDiagInner {
 
     fn find_attachable_record(&self, recovery_id: u32) -> Option<Arc<Mutex<RecoveryRecord>>> {
         if let Some(ref cur) = self.current_record {
-            let rec = cur.lock().unwrap();
+            let rec = cur.lock().unwrap_or_else(|e| e.into_inner());
             if rec.recovery_id == recovery_id && self.is_record_valid(&rec) && !rec.has_completed {
                 return Some(Arc::clone(cur));
             }
         }
         for arc in self.active_records.iter().rev() {
-            let rec = arc.lock().unwrap();
+            let rec = arc.lock().unwrap_or_else(|e| e.into_inner());
             if rec.recovery_id == recovery_id && self.is_record_valid(&rec) && !rec.has_completed {
                 return Some(Arc::clone(arc));
             }
@@ -395,7 +395,7 @@ impl RecoveryDiagInner {
     }
 
     fn record_first_write(&mut self, record_arc: &Arc<Mutex<RecoveryRecord>>, now_ns: u64) {
-        let mut rec = record_arc.lock().unwrap();
+        let mut rec = record_arc.lock().unwrap_or_else(|e| e.into_inner());
         if !self.is_record_valid(&rec) || rec.has_first_write {
             return;
         }
@@ -418,7 +418,7 @@ impl RecoveryDiagInner {
         while i < self.active_records.len() {
             let arc = Arc::clone(&self.active_records[i]);
             self.update_record_active(&arc);
-            if arc.lock().unwrap().counted_active {
+            if arc.lock().unwrap_or_else(|e| e.into_inner()).counted_active {
                 i += 1;
             } else {
                 self.active_records.remove(i);
@@ -439,7 +439,7 @@ impl RecoveryDiagInner {
         }
         if let Some(cur) = self.current_record.clone() {
             let drop_cur = {
-                let rec = cur.lock().unwrap();
+                let rec = cur.lock().unwrap_or_else(|e| e.into_inner());
                 (!self.pending_request_active || !self.is_record_valid(&rec) || rec.has_completed)
                     && rec.frame_refs == 0
             };
@@ -469,7 +469,7 @@ impl RecoveryDiagState {
         reason: IdrRequestReason,
         requested_at_ns: u64,
     ) -> Arc<Mutex<RecoveryRecord>> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let seq_id = inner.next_sequence_id;
         inner.next_sequence_id += 1;
         let rec = Arc::new(Mutex::new(RecoveryRecord {
@@ -514,9 +514,12 @@ impl RecoveryDiagState {
 
     fn attach_record(&self, recovery_id: Option<u32>) -> Option<Arc<Mutex<RecoveryRecord>>> {
         let rid = recovery_id?;
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let selected = inner.find_attachable_record(rid)?;
-        selected.lock().unwrap().frame_refs += 1;
+        selected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .frame_refs += 1;
         inner.update_record_active(&selected);
         inner.stats.active_records = inner.live_active_records as u64;
         Some(selected)
@@ -530,7 +533,7 @@ impl RecoveryDiagState {
         let Some(rid) = recovery_id else {
             return;
         };
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(selected) = inner.find_attachable_record(rid) else {
             return;
         };
@@ -539,27 +542,30 @@ impl RecoveryDiagState {
         }
         if let Some(prev) = bound.take() {
             {
-                let mut r = prev.lock().unwrap();
+                let mut r = prev.lock().unwrap_or_else(|e| e.into_inner());
                 r.frame_refs = r.frame_refs.saturating_sub(1);
             }
             inner.update_record_active(&prev);
         }
-        selected.lock().unwrap().frame_refs += 1;
+        selected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .frame_refs += 1;
         inner.update_record_active(&selected);
         *bound = Some(selected);
         inner.prune();
     }
 
     fn on_frame_started(&self, record: &Arc<Mutex<RecoveryRecord>>) {
-        let inner = self.inner.lock().unwrap();
-        let mut rec = record.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rec = record.lock().unwrap_or_else(|e| e.into_inner());
         if inner.is_record_valid(&rec) {
             rec.in_flight = true;
         }
     }
 
     fn on_first_write(&self, record: &Arc<Mutex<RecoveryRecord>>, now_ns: u64) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.record_first_write(record, now_ns);
     }
 
@@ -570,9 +576,9 @@ impl RecoveryDiagState {
         has_frame_first_write: bool,
         frame_first_write_at_ns: u64,
     ) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (is_valid, has_fw, has_done) = {
-            let rec = record.lock().unwrap();
+            let rec = record.lock().unwrap_or_else(|e| e.into_inner());
             (
                 inner.is_record_valid(&rec),
                 rec.has_first_write,
@@ -585,7 +591,7 @@ impl RecoveryDiagState {
             }
             if !has_done {
                 let completion = {
-                    let mut rec = record.lock().unwrap();
+                    let mut rec = record.lock().unwrap_or_else(|e| e.into_inner());
                     rec.has_completed = true;
                     rec.completed_at_ns = completed_at_ns;
                     let wait_ns = if rec.has_first_write {
@@ -619,7 +625,7 @@ impl RecoveryDiagState {
             }
         }
         {
-            let mut rec = record.lock().unwrap();
+            let mut rec = record.lock().unwrap_or_else(|e| e.into_inner());
             rec.frame_refs = rec.frame_refs.saturating_sub(1);
         }
         inner.update_record_active(record);
@@ -627,9 +633,9 @@ impl RecoveryDiagState {
     }
 
     fn release_frame_ref(&self, record: &Arc<Mutex<RecoveryRecord>>) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         {
-            let mut rec = record.lock().unwrap();
+            let mut rec = record.lock().unwrap_or_else(|e| e.into_inner());
             rec.frame_refs = rec.frame_refs.saturating_sub(1);
         }
         inner.update_record_active(record);
@@ -637,10 +643,10 @@ impl RecoveryDiagState {
     }
 
     fn complete_external(&self, recovery_id: u32, completed_at_ns: u64) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cur) = inner.current_record.clone() {
             let (matches, has_fw, has_done) = {
-                let rec = cur.lock().unwrap();
+                let rec = cur.lock().unwrap_or_else(|e| e.into_inner());
                 (
                     rec.recovery_id == recovery_id && inner.is_record_valid(&rec),
                     rec.has_first_write,
@@ -653,7 +659,7 @@ impl RecoveryDiagState {
                 }
                 if !has_done {
                     let (wait_ns, completion) = {
-                        let mut rec = cur.lock().unwrap();
+                        let mut rec = cur.lock().unwrap_or_else(|e| e.into_inner());
                         rec.has_completed = true;
                         rec.completed_at_ns = completed_at_ns;
                         let wait_ns = if rec.has_first_write {
@@ -696,7 +702,7 @@ impl RecoveryDiagState {
     }
 
     fn sync_pending(&self, has_pending: bool, pending_id: u32) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.pending_request_active = has_pending;
         inner.pending_recovery_id = pending_id;
         if let Some(cur) = inner.current_record.clone() {
@@ -706,15 +712,15 @@ impl RecoveryDiagState {
     }
 
     fn invalidate(&self, advance_generation: bool, clear_last_completion: bool) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.invalidation_epoch += 1;
         for arc in &inner.active_records {
-            let mut rec = arc.lock().unwrap();
+            let mut rec = arc.lock().unwrap_or_else(|e| e.into_inner());
             rec.invalidated = true;
             rec.counted_active = false;
         }
         if let Some(ref cur) = inner.current_record {
-            let mut rec = cur.lock().unwrap();
+            let mut rec = cur.lock().unwrap_or_else(|e| e.into_inner());
             rec.invalidated = true;
             rec.counted_active = false;
         }
@@ -738,24 +744,30 @@ impl RecoveryDiagState {
     }
 
     fn snapshot_stats(&self) -> SchedulerRecoveryStats {
-        self.inner.lock().unwrap().stats
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).stats
     }
 
     fn snapshot_last_completion(&self) -> Option<SchedulerRecoveryCompletion> {
-        self.inner.lock().unwrap().last_completion
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_completion
     }
 
     fn active_record_count(&self) -> usize {
-        self.inner.lock().unwrap().live_active_records
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live_active_records
     }
 
     fn snapshot_records(&self) -> Vec<SchedulerRecoveryRecord> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .active_records
             .iter()
             .map(|arc| {
-                let rec = arc.lock().unwrap();
+                let rec = arc.lock().unwrap_or_else(|e| e.into_inner());
                 SchedulerRecoveryRecord {
                     recovery_id: rec.recovery_id,
                     reason: rec.reason,
@@ -816,7 +828,13 @@ impl FrameWriteState {
 
     fn release_recovery_ref(&self) {
         if !self.recovery_ref_released.swap(true, Ordering::AcqRel) {
-            if let Some(rec) = self.recovery.lock().unwrap().as_ref().cloned() {
+            if let Some(rec) = self
+                .recovery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .cloned()
+            {
                 self.diag.release_frame_ref(&rec);
             }
         }
@@ -824,7 +842,13 @@ impl FrameWriteState {
 
     fn complete_recovery_ref(&self, completed_at_ns: u64) {
         if !self.recovery_ref_released.swap(true, Ordering::AcqRel) {
-            if let Some(rec) = self.recovery.lock().unwrap().as_ref().cloned() {
+            if let Some(rec) = self
+                .recovery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .cloned()
+            {
                 self.diag.on_frame_completed_and_release(
                     &rec,
                     completed_at_ns,
@@ -893,7 +917,13 @@ impl FrameWriteState {
             self.observation
                 .video_frames_submitted
                 .fetch_add(1, Ordering::Relaxed);
-            if let Some(rec) = self.recovery.lock().unwrap().as_ref().cloned() {
+            if let Some(rec) = self
+                .recovery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .cloned()
+            {
                 self.diag.on_frame_started(&rec);
             }
         }
@@ -934,7 +964,13 @@ impl FrameWriteState {
             if !self.has_first_write.swap(true, Ordering::AcqRel) {
                 self.first_write_at_ns.store(now_ns, Ordering::Release);
             }
-            if let Some(rec) = self.recovery.lock().unwrap().as_ref().cloned() {
+            if let Some(rec) = self
+                .recovery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .cloned()
+            {
                 self.diag.on_first_write(&rec, now_ns);
             }
             if !self.has_last_completion.swap(true, Ordering::AcqRel) {
@@ -1626,7 +1662,11 @@ impl<C: MonotonicClock> HostSendScheduler<C> {
                 .recovery_ref_released
                 .load(Ordering::Acquire)
         {
-            let mut bound = frame.observation.recovery.lock().unwrap();
+            let mut bound = frame
+                .observation
+                .recovery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             self.recovery_diag
                 .rebind_record(&mut bound, Some(recovery_id));
         }
@@ -1703,7 +1743,7 @@ impl<C: MonotonicClock> HostSendScheduler<C> {
         if recovery_id.is_none() {
             return;
         }
-        let mut bound = frame.recovery.lock().unwrap();
+        let mut bound = frame.recovery.lock().unwrap_or_else(|e| e.into_inner());
         if bound.is_some() {
             return;
         }

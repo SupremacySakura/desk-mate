@@ -76,7 +76,7 @@ impl NativeDisplay {
 #[derive(Debug, Clone)]
 pub enum HostBackendEvent {
     DisplaysChanged(Vec<NativeDisplay>),
-    PerfSample(PerfSample),
+    PerfSample(Box<PerfSample>),
     SystemAppearanceChanged { is_dark: bool },
     StateDirty { revision: u32 },
     ClipboardToast { message: String, is_warning: bool },

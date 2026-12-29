@@ -230,19 +230,20 @@ impl SurfaceLease {
         if self.released {
             return;
         }
+        self.released = true;
         let Some(state) = self.state.take() else {
-            self.released = true;
             return;
         };
-        if let Ok(mut guard) = state.lock() {
+        let ops = {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.reference_count != 0 {
                 guard.reference_count -= 1;
             }
-            if let Some(ref ops) = guard.reference_ops {
-                ops.remove_reference();
-            }
+            guard.reference_ops.clone()
+        };
+        if let Some(ops) = ops {
+            ops.remove_reference();
         }
-        self.released = true;
     }
 
     #[must_use]
@@ -255,8 +256,9 @@ impl SurfaceLease {
         };
         state
             .lock()
-            .map(|guard| guard.reference_count != 0)
-            .unwrap_or(false)
+            .unwrap_or_else(|e| e.into_inner())
+            .reference_count
+            != 0
     }
 
     #[must_use]
@@ -267,10 +269,8 @@ impl SurfaceLease {
         let Some(ref state) = self.state else {
             return false;
         };
-        state
-            .lock()
-            .map(|guard| guard.available && guard.generation == self.generation)
-            .unwrap_or(false)
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.available && guard.generation == self.generation
     }
 
     #[must_use]
@@ -322,52 +322,64 @@ impl SurfaceOwner {
     pub fn available(&self) -> bool {
         self.state
             .lock()
-            .map(|guard| guard.available)
-            .unwrap_or(false)
+            .unwrap_or_else(|e| e.into_inner())
+            .available
     }
 
     #[must_use]
     pub fn generation(&self) -> u64 {
-        self.state.lock().map(|guard| guard.generation).unwrap_or(0)
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
     }
 
     #[must_use]
     pub fn reference_count(&self) -> usize {
         self.state
             .lock()
-            .map(|guard| guard.reference_count)
-            .unwrap_or(0)
+            .unwrap_or_else(|e| e.into_inner())
+            .reference_count
     }
 
     #[must_use]
     pub fn acquire(&self) -> Option<SurfaceLease> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.available {
-            return None;
-        }
-        if let Some(ref ops) = guard.reference_ops {
+        let (ops, gen) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.available {
+                return None;
+            }
+            guard.reference_count += 1;
+            (guard.reference_ops.clone(), guard.generation)
+        };
+        if let Some(ops) = ops {
+            struct ReferenceRollback<'a>(&'a Mutex<SurfaceState>);
+            impl Drop for ReferenceRollback<'_> {
+                fn drop(&mut self) {
+                    let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.reference_count = guard.reference_count.saturating_sub(1);
+                }
+            }
+            let rollback = ReferenceRollback(&self.state);
             ops.add_reference();
+            std::mem::forget(rollback);
         }
-        guard.reference_count += 1;
-        let gen = guard.generation;
-        drop(guard);
         Some(SurfaceLease::new(Arc::clone(&self.state), gen))
     }
 
     #[must_use]
     pub fn can_render(&self, generation: u64) -> bool {
-        self.state
-            .lock()
-            .map(|guard| guard.available && guard.generation == generation)
-            .unwrap_or(false)
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.available && guard.generation == generation
     }
 }
 
 impl Drop for SurfaceOwner {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.available = false;
-        }
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .available = false;
     }
 }
 
@@ -409,5 +421,100 @@ impl BorrowedAccessoryFd {
     #[must_use]
     pub const fn valid(&self) -> bool {
         self.descriptor >= 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct ReentrantOps {
+        owner: Mutex<Option<Arc<SurfaceOwner>>>,
+        adds: AtomicUsize,
+        removes: AtomicUsize,
+        seen_ref_on_add: AtomicUsize,
+        seen_ref_on_remove: AtomicUsize,
+        seen_available: AtomicBool,
+    }
+
+    impl ReentrantOps {
+        fn new() -> Self {
+            Self {
+                owner: Mutex::new(None),
+                adds: AtomicUsize::new(0),
+                removes: AtomicUsize::new(0),
+                seen_ref_on_add: AtomicUsize::new(0),
+                seen_ref_on_remove: AtomicUsize::new(0),
+                seen_available: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl SurfaceReferenceOps for ReentrantOps {
+        fn add_reference(&self) {
+            self.adds.fetch_add(1, Ordering::Relaxed);
+            if let Some(owner) = self.owner.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                // Re-entering SurfaceOwner must not deadlock.
+                self.seen_available
+                    .store(owner.available(), Ordering::Relaxed);
+                self.seen_ref_on_add
+                    .store(owner.reference_count(), Ordering::Relaxed);
+            }
+        }
+
+        fn remove_reference(&self) {
+            self.removes.fetch_add(1, Ordering::Relaxed);
+            if let Some(owner) = self.owner.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                // Re-entering SurfaceOwner must not deadlock.
+                self.seen_ref_on_remove
+                    .store(owner.reference_count(), Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[test]
+    fn surface_reference_ops_callbacks_do_not_hold_state_lock() {
+        let ops = Arc::new(ReentrantOps::new());
+        let owner = Arc::new(SurfaceOwner::new(Some(ops.clone())));
+        *ops.owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&owner));
+
+        let gen = owner.attach();
+        let mut lease = owner.acquire().expect("lease acquired");
+        assert_eq!(ops.adds.load(Ordering::Relaxed), 1);
+        assert!(ops.seen_available.load(Ordering::Relaxed));
+        assert_eq!(ops.seen_ref_on_add.load(Ordering::Relaxed), 1);
+        assert!(lease.can_render());
+        assert_eq!(lease.generation(), gen);
+
+        lease.release();
+        assert_eq!(ops.removes.load(Ordering::Relaxed), 1);
+        assert_eq!(ops.seen_ref_on_remove.load(Ordering::Relaxed), 0);
+        assert_eq!(owner.reference_count(), 0);
+        assert!(!lease.holds_reference());
+        assert!(!lease.can_render());
+
+        // Break Arc cycle cleanly for test hygiene.
+        *ops.owner.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    struct PanickingAddOps;
+
+    impl SurfaceReferenceOps for PanickingAddOps {
+        fn add_reference(&self) {
+            panic!("simulated add_reference failure");
+        }
+
+        fn remove_reference(&self) {}
+    }
+
+    #[test]
+    fn surface_owner_acquire_rolls_back_reference_count_on_callback_panic() {
+        let owner = SurfaceOwner::new(Some(Arc::new(PanickingAddOps)));
+        let _ = owner.attach();
+        let result = catch_unwind(AssertUnwindSafe(|| owner.acquire()));
+        assert!(result.is_err());
+        assert_eq!(owner.reference_count(), 0);
     }
 }

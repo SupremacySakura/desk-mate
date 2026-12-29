@@ -299,12 +299,24 @@ jobs:
           )
 
           upload_to_existing_release() {
-            if gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' |
-                grep -qx "$ZIP_FILE"; then
-              echo "Release $RELEASE_TAG already contains $ZIP_FILE; skipping upload to preserve manifest hashes."
+            local existing_assets
+            existing_assets="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
+            local missing=()
+            local asset name
+            for asset in "${ASSETS[@]}"; do
+              name="$(basename "$asset")"
+              if printf '%s\n' "$existing_assets" | grep -Fxq "$name"; then
+                echo "Release $RELEASE_TAG already contains $name; skipping to preserve existing asset."
+              else
+                missing+=("$asset")
+              fi
+            done
+            if [[ "${#missing[@]}" -eq 0 ]]; then
+              echo "Release $RELEASE_TAG already contains all Windows assets; nothing to upload."
               return 0
             fi
-            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber
+            echo "Uploading missing Windows assets to $RELEASE_TAG: ${missing[*]}"
+            gh release upload "$RELEASE_TAG" "${missing[@]}"
           }
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then

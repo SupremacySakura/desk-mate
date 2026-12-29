@@ -540,6 +540,11 @@ struct DmHostHandle {
     uint64_t last_state_hash{0};
     uint64_t last_clipboard_toast_seq{0};
     std::chrono::steady_clock::time_point last_perf_emit{};
+    uint64_t idle_unchanged_polls{0};
+    // Protected by `mutex`: caches the latest serialized JSON matching `revision`.
+    std::string cached_state_json;
+    uint64_t cached_state_revision{0};
+    size_t cached_state_applied_count{0};
 #else
     bool service_running{true};
     bool lan_enabled{true};
@@ -600,10 +605,64 @@ void emit_event(DmHostHandle* handle,
 uint64_t bump_revision(DmHostHandle* handle) {
     std::lock_guard<std::mutex> lock(handle->mutex);
     ++handle->revision;
+#ifdef DESKMATE_WIN_SHIM_REAL_BACKEND
+    handle->cached_state_revision = 0;
+    handle->cached_state_json.clear();
+#endif
     return handle->revision;
 }
 
 #ifdef DESKMATE_WIN_SHIM_REAL_BACKEND
+constexpr bool kUseEdidDisplayOverride = true;
+
+bool find_top_level_revision_span(const std::string& json,
+                                  size_t* value_start,
+                                  size_t* value_end) {
+    constexpr const char* kKey = "\"revision\":";
+    const size_t pos = json.find(kKey);
+    if (pos == std::string::npos || pos > 64) {
+        return false;
+    }
+    const size_t start = pos + std::strlen(kKey);
+    size_t end = start;
+    while (end < json.size() && json[end] >= '0' && json[end] <= '9') {
+        ++end;
+    }
+    if (end == start) {
+        return false;
+    }
+    *value_start = start;
+    *value_end = end;
+    return true;
+}
+
+uint64_t hash_state_json_canonical(const std::string& json) {
+    size_t start = 0;
+    size_t end = 0;
+    if (!find_top_level_revision_span(json, &start, &end)) {
+        return fnv1a_64(json);
+    }
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < start; ++i) {
+        h ^= static_cast<uint64_t>(static_cast<unsigned char>(json[i]));
+        h *= 1099511628211ULL;
+    }
+    for (size_t i = end; i < json.size(); ++i) {
+        h ^= static_cast<uint64_t>(static_cast<unsigned char>(json[i]));
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+std::string with_revision(std::string json, uint64_t new_rev) {
+    size_t start = 0;
+    size_t end = 0;
+    if (find_top_level_revision_span(json, &start, &end)) {
+        json.replace(start, end - start, std::to_string(new_rev));
+    }
+    return json;
+}
+
 void wake_poll_thread(DmHostHandle* handle) {
     if (handle == nullptr) return;
     {
@@ -615,16 +674,24 @@ void wake_poll_thread(DmHostHandle* handle) {
 
 void run_poll_loop(DmHostHandle* handle) {
     while (true) {
+        bool woke = false;
+        const auto wait_ms = handle->idle_unchanged_polls >= 4
+                                 ? std::chrono::milliseconds(1000)
+                                 : std::chrono::milliseconds(250);
         {
             std::unique_lock<std::mutex> lock(handle->poll_mutex);
             handle->poll_cv.wait_for(
-                lock, std::chrono::milliseconds(250), [handle] {
+                lock, wait_ms, [handle] {
                     return handle->poll_stop || handle->poll_wake;
                 });
             if (handle->poll_stop) {
                 return;
             }
+            woke = handle->poll_wake;
             handle->poll_wake = false;
+        }
+        if (woke) {
+            handle->idle_unchanged_polls = 0;
         }
 
         if (handle->controller == nullptr) {
@@ -692,7 +759,8 @@ void run_poll_loop(DmHostHandle* handle) {
                        ch.transport_label.c_str(), &perf);
         }
 
-        // Detect state mutations via FNV-1a hash of the serialized snapshot.
+        // Detect state mutations via canonical FNV-1a hash (ignoring `revision`)
+        // using the same `kUseEdidDisplayOverride` flag as dm_host_get_state_json().
         uint64_t rev = 0;
         size_t applied = 0;
         {
@@ -701,19 +769,63 @@ void run_poll_loop(DmHostHandle* handle) {
             rev = handle->revision;
             applied = handle->last_applied_placement_count;
         }
-        const std::string json =
-            serialize_host_ui_state_json(snap, rev, applied, /*has_edid_override=*/false);
-        const uint64_t h = fnv1a_64(json);
+        std::string json =
+            serialize_host_ui_state_json(snap, rev, applied, kUseEdidDisplayOverride);
+        const uint64_t h = hash_state_json_canonical(json);
         if (handle->last_state_hash == 0) {
             handle->last_state_hash = h;
+            handle->idle_unchanged_polls = 0;
+            std::lock_guard<std::mutex> lock(handle->mutex);
+            if (!handle->closing && handle->revision == rev &&
+                handle->last_applied_placement_count == applied) {
+                handle->cached_state_json = std::move(json);
+                handle->cached_state_revision = rev;
+                handle->cached_state_applied_count = applied;
+            }
         } else if (h != handle->last_state_hash) {
             handle->last_state_hash = h;
-            const uint64_t new_rev = bump_revision(handle);
+            handle->idle_unchanged_polls = 0;
+            uint64_t new_rev = 0;
+            {
+                std::lock_guard<std::mutex> lock(handle->mutex);
+                if (handle->closing) return;
+                const uint64_t prev_rev = handle->revision;
+                ++handle->revision;
+                new_rev = handle->revision;
+                if (prev_rev == rev &&
+                    handle->last_applied_placement_count == applied) {
+                    handle->cached_state_json =
+                        with_revision(std::move(json), new_rev);
+                    handle->cached_state_revision = new_rev;
+                    handle->cached_state_applied_count = applied;
+                } else {
+                    handle->cached_state_revision = 0;
+                    handle->cached_state_json.clear();
+                }
+            }
             char msg[64]{};
             std::snprintf(msg, sizeof(msg), "revision=%llu",
                           static_cast<unsigned long long>(new_rev));
             emit_event(handle, DM_HOST_EVENT_STATE_DIRTY,
                        static_cast<uint32_t>(new_rev & 0xFFFFFFFFu), msg);
+        } else {
+            {
+                std::lock_guard<std::mutex> lock(handle->mutex);
+                if (!handle->closing && handle->revision == rev &&
+                    handle->last_applied_placement_count == applied &&
+                    handle->cached_state_revision != rev) {
+                    handle->cached_state_json = std::move(json);
+                    handle->cached_state_revision = rev;
+                    handle->cached_state_applied_count = applied;
+                }
+            }
+            if (snap.active_sessions.empty()) {
+                if (handle->idle_unchanged_polls < 1000) {
+                    ++handle->idle_unchanged_polls;
+                }
+            } else {
+                handle->idle_unchanged_polls = 0;
+            }
         }
     }
 }
@@ -1084,6 +1196,38 @@ DmHostStatus dm_host_get_state_json(
     }
     uint64_t rev = 0;
     size_t applied_count = 0;
+#ifdef DESKMATE_WIN_SHIM_REAL_BACKEND
+    std::string json;
+    {
+        std::lock_guard<std::mutex> lock(handle->mutex);
+        if (handle->closing) {
+            *out_len = 0;
+            return DM_HOST_ERR_CLOSED;
+        }
+        rev = handle->revision;
+        applied_count = handle->last_applied_placement_count;
+        if (handle->cached_state_revision == rev &&
+            handle->cached_state_applied_count == applied_count &&
+            !handle->cached_state_json.empty()) {
+            json = handle->cached_state_json;
+        }
+    }
+    if (out_revision != nullptr) {
+        *out_revision = rev;
+    }
+    if (json.empty()) {
+        const auto snap = handle->controller->snapshot_ui_state();
+        json = serialize_host_ui_state_json(snap, rev, applied_count,
+                                            kUseEdidDisplayOverride);
+        std::lock_guard<std::mutex> lock(handle->mutex);
+        if (!handle->closing && handle->revision == rev &&
+            handle->last_applied_placement_count == applied_count) {
+            handle->cached_state_json = json;
+            handle->cached_state_revision = rev;
+            handle->cached_state_applied_count = applied_count;
+        }
+    }
+#else
     {
         std::lock_guard<std::mutex> lock(handle->mutex);
         if (handle->closing) {
@@ -1093,15 +1237,6 @@ DmHostStatus dm_host_get_state_json(
         rev = handle->revision;
         applied_count = handle->last_applied_placement_count;
     }
-
-#ifdef DESKMATE_WIN_SHIM_REAL_BACKEND
-    if (out_revision != nullptr) {
-        *out_revision = rev;
-    }
-    const auto snap = handle->controller->snapshot_ui_state();
-    const std::string json =
-        serialize_host_ui_state_json(snap, rev, applied_count, /*has_edid_override=*/true);
-#else
     (void)rev;
     (void)applied_count;
     const std::string json = build_lightweight_state_json(handle, out_revision);

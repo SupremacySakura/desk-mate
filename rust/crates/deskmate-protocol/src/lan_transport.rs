@@ -208,7 +208,7 @@ impl<C: MonotonicClock> PinAttemptGuard<C> {
 
     #[must_use]
     pub fn is_locked_out(&self) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .lockout_until_ns
             .is_some_and(|until| self.clock.now_ns() < until)
@@ -216,7 +216,7 @@ impl<C: MonotonicClock> PinAttemptGuard<C> {
 
     #[must_use]
     pub fn can_attempt(&self) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let locked = state
             .lockout_until_ns
             .is_some_and(|until| self.clock.now_ns() < until);
@@ -225,17 +225,23 @@ impl<C: MonotonicClock> PinAttemptGuard<C> {
 
     #[must_use]
     pub fn pin_invalidated(&self) -> bool {
-        self.state.lock().unwrap().pin_invalidated
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pin_invalidated
     }
 
     #[must_use]
     pub fn failed_attempts(&self) -> u32 {
-        self.state.lock().unwrap().failed_attempts
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .failed_attempts
     }
 
     #[must_use]
     pub fn cooldown_remaining_ns(&self) -> u64 {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(until) = state.lockout_until_ns else {
             return 0;
         };
@@ -244,7 +250,7 @@ impl<C: MonotonicClock> PinAttemptGuard<C> {
 
     /// Returns `true` if this failure triggered lockout / PIN invalidation.
     pub fn record_failure(&self) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.failed_attempts = state.failed_attempts.saturating_add(1);
         if state.failed_attempts >= self.max_failures {
             state.pin_invalidated = true;
@@ -255,14 +261,14 @@ impl<C: MonotonicClock> PinAttemptGuard<C> {
     }
 
     pub fn record_success(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.failed_attempts = 0;
         state.pin_invalidated = false;
         state.lockout_until_ns = None;
     }
 
     pub fn reset_for_new_pin(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.failed_attempts = 0;
         state.pin_invalidated = false;
         if let Some(until) = state.lockout_until_ns {

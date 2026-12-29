@@ -64,6 +64,7 @@ jobs:
             rm -f "$CERT_PATH"
             echo "CODESIGN_IDENTITY=DeskMate Local Signer" >> "$GITHUB_ENV"
           else
+            echo "::warning title=macOS Ad-Hoc Signing Fallback::MACOS_CERT_P12 is unset; falling back to ad-hoc signing (CODESIGN_IDENTITY=-). This breaks macOS Screen Recording, Accessibility, and Audio TCC permission continuity across upgrades."
             echo "CODESIGN_IDENTITY=-" >> "$GITHUB_ENV"
           fi
 

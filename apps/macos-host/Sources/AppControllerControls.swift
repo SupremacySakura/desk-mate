@@ -1257,25 +1257,60 @@ extension AppController {
     }
 
     func refreshPairedDevices() {
-        guard let raw = dm_bridge_scan_devices(nil) else { return }
-        defer { free(raw) }
-        let jsonString = String(cString: raw)
-        guard let data = jsonString.data(using: .utf8),
-              let scanned = try? JSONDecoder().decode([ScannedUsbDevice].self, from: data) else {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.refreshPairedDevices()
+            }
             return
         }
-        onlineDeviceIDs = Set(scanned.map(\.id))
-        for item in scanned {
-            pairedStore.recordSeenDevice(
-                id: item.id,
-                name: item.name,
-                manufacturer: item.manufacturer,
-                serial: item.serial,
-                markConnected: false
-            )
+        guard !terminationPending, !isEmbeddedStopping else { return }
+        if pairedDeviceScanInFlight {
+            pairedDeviceScanPending = true
+            return
         }
-        syncBlockedDevicesToBridge()
-        syncWindow()
+        pairedDeviceScanInFlight = true
+        pairedDeviceScanPending = false
+        let expectedBridge = bridgeHandle
+        pairedDeviceScanQueue.async { [weak self] in
+            let scanned: [ScannedUsbDevice]? = {
+                guard let raw = dm_bridge_scan_devices(nil) else { return nil }
+                defer { free(raw) }
+                let jsonString = String(cString: raw)
+                guard let data = jsonString.data(using: .utf8) else { return nil }
+                return try? JSONDecoder().decode([ScannedUsbDevice].self, from: data)
+            }()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pairedDeviceScanInFlight = false
+                let shouldRescan = self.pairedDeviceScanPending
+                self.pairedDeviceScanPending = false
+                guard !self.terminationPending, !self.isEmbeddedStopping else { return }
+                // Ignore stale completion if the bridge instance was torn down or replaced mid-scan.
+                if let expectedBridge, !expectedBridge.isValid || self.bridgeHandle !== expectedBridge {
+                    if shouldRescan {
+                        self.refreshPairedDevices()
+                    }
+                    return
+                }
+                if let scanned {
+                    self.onlineDeviceIDs = Set(scanned.map(\.id))
+                    for item in scanned {
+                        self.pairedStore.recordSeenDevice(
+                            id: item.id,
+                            name: item.name,
+                            manufacturer: item.manufacturer,
+                            serial: item.serial,
+                            markConnected: false
+                        )
+                    }
+                    self.syncBlockedDevicesToBridge()
+                    self.syncWindow()
+                }
+                if shouldRescan {
+                    self.refreshPairedDevices()
+                }
+            }
+        }
     }
 
     func setDeviceAllowed(id: String, allowed: Bool) {

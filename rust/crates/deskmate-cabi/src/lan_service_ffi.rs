@@ -328,8 +328,12 @@ pub extern "C" fn dm_lan_shutdown_raw_socket_for_interrupt(handle: i64) {
 // ---------------------------------------------------------------------------
 
 pub struct DmTcpByteIo {
+    // `TcpByteIo` implements `ByteIo`, whose `read`/`write` take `&mut self`
+    // (tracking `cancelled` state alongside the non-blocking `TcpStream`).
+    // Callers therefore serialize `read`/`write`/`close` on `inner`, while
+    // cross-thread wakeup goes through the decoupled `interrupt_stream`.
     inner: Mutex<Option<TcpByteIo>>,
-    interrupt_stream: Mutex<Option<TcpStream>>,
+    interrupt_stream: Mutex<Option<Arc<TcpStream>>>,
     raw_handle: AtomicI64,
     cancelled: AtomicBool,
     rx_bytes: AtomicU64,
@@ -341,7 +345,7 @@ pub struct DmTcpByteIo {
 impl DmTcpByteIo {
     fn from_tcp(tcp: TcpByteIo) -> Self {
         let raw_handle = raw_handle_to_i64(tcp.raw_handle());
-        let interrupt_stream = tcp.try_clone_stream().ok();
+        let interrupt_stream = tcp.try_clone_stream().ok().map(Arc::new);
         let peer_ip = tcp.peer_ip();
         let peer_port = tcp.peer_port();
         Self {
@@ -426,7 +430,7 @@ dm_handle_mut! {
                 bytes: 0,
             };
         }
-        let mut guard = io.inner.lock().unwrap();
+        let mut guard = io.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(tcp) = guard.as_mut() else {
             return DmIoResult {
                 status: io_status_to_u8(deskmate_protocol::io::IoStatus::Closed),
@@ -471,7 +475,7 @@ dm_handle_mut! {
                 bytes: 0,
             };
         };
-        let mut guard = io.inner.lock().unwrap();
+        let mut guard = io.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(tcp) = guard.as_mut() else {
             return DmIoResult {
                 status: io_status_to_u8(deskmate_protocol::io::IoStatus::Closed),
@@ -494,7 +498,12 @@ pub unsafe extern "C" fn dm_lan_tcp_cancel(io: *mut DmTcpByteIo) {
     }
     let obj = unsafe { &*io };
     obj.cancelled.store(true, Ordering::Release);
-    if let Some(stream) = obj.interrupt_stream.lock().unwrap().as_ref() {
+    let stream = obj
+        .interrupt_stream
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(stream) = stream {
         let _ = stream.shutdown(Shutdown::Both);
     }
 }
@@ -505,7 +514,12 @@ pub unsafe extern "C" fn dm_lan_tcp_shutdown_for_interrupt(io: *const DmTcpByteI
         return;
     }
     let obj = unsafe { &*io };
-    if let Some(stream) = obj.interrupt_stream.lock().unwrap().as_ref() {
+    let stream = obj
+        .interrupt_stream
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(stream) = stream {
         let _ = stream.shutdown(Shutdown::Both);
     }
 }
@@ -517,8 +531,10 @@ pub unsafe extern "C" fn dm_lan_tcp_close(io: *mut DmTcpByteIo) {
     }
     let obj = unsafe { &*io };
     obj.cancelled.store(true, Ordering::Release);
-    *obj.interrupt_stream.lock().unwrap() = None;
-    let mut guard = obj.inner.lock().unwrap();
+    *obj.interrupt_stream
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    let mut guard = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
     obj.raw_handle
         .store(invalid_raw_handle_i64(), Ordering::Release);
     *guard = None;
@@ -560,7 +576,7 @@ dm_handle_const! {
 // ---------------------------------------------------------------------------
 
 pub struct DmTcpListener {
-    inner: Mutex<Option<TcpListener>>,
+    inner: Mutex<Option<Arc<TcpListener>>>,
     local_port: AtomicU16,
 }
 
@@ -595,9 +611,9 @@ dm_handle_mut! {
         match TcpListener::bind_with_reuse(SocketAddr::new(ip, port), effective_loopback) {
             Ok(l) => {
                 let local_port = l.local_addr().map_or(0, |a| a.port());
-                let mut guard = listener.inner.lock().unwrap();
+                let mut guard = listener.inner.lock().unwrap_or_else(|e| e.into_inner());
                 listener.local_port.store(local_port, Ordering::Release);
-                *guard = Some(l);
+                *guard = Some(Arc::new(l));
                 true
             }
             Err(_) => false,
@@ -611,14 +627,14 @@ pub unsafe extern "C" fn dm_lan_tcp_listener_close(listener: *mut DmTcpListener)
         return;
     }
     let obj = unsafe { &*listener };
-    let mut guard = obj.inner.lock().unwrap();
+    let mut guard = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
     obj.local_port.store(0, Ordering::Release);
     *guard = None;
 }
 
 dm_handle_const! {
     dm_lan_tcp_listener_is_open(listener: DmTcpListener) -> bool = false => |listener| {
-        listener.inner.lock().unwrap().is_some()
+        listener.inner.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     dm_lan_tcp_listener_local_port(listener: DmTcpListener) -> u16 = 0 => |listener| {
@@ -630,8 +646,12 @@ dm_handle_mut! {
     dm_lan_tcp_listener_accept(
         listener: DmTcpListener,
     ) -> *mut DmTcpByteIo = ptr::null_mut() => |listener| {
-        let guard = listener.inner.lock().unwrap();
-        let Some(l) = guard.as_ref() else {
+        let Some(l) = listener
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
             return ptr::null_mut();
         };
         match l.accept() {
@@ -693,8 +713,8 @@ dm_handle_mut! {
                 let raw = raw_handle_to_i64(s.raw_handle());
                 let local_port = s.local_addr().map_or(0, |a| a.port());
                 let arc = Arc::new(s);
-                *sock.interrupt_sock.lock().unwrap() = Some(Arc::clone(&arc));
-                let mut guard = sock.inner.lock().unwrap();
+                *sock.interrupt_sock.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&arc));
+                let mut guard = sock.inner.lock().unwrap_or_else(|e| e.into_inner());
                 sock.raw_handle.store(raw, Ordering::Release);
                 sock.local_port.store(local_port, Ordering::Release);
                 *guard = Some(arc);
@@ -711,8 +731,8 @@ pub unsafe extern "C" fn dm_lan_udp_socket_close(sock: *mut DmUdpSocket) {
         return;
     }
     let obj = unsafe { &*sock };
-    *obj.interrupt_sock.lock().unwrap() = None;
-    let mut guard = obj.inner.lock().unwrap();
+    *obj.interrupt_sock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let mut guard = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
     obj.raw_handle
         .store(invalid_raw_handle_i64(), Ordering::Release);
     obj.local_port.store(0, Ordering::Release);
@@ -725,7 +745,12 @@ pub unsafe extern "C" fn dm_lan_udp_socket_shutdown_for_interrupt(sock: *const D
         return;
     }
     let obj = unsafe { &*sock };
-    if let Some(s) = obj.interrupt_sock.lock().unwrap().as_ref() {
+    let sock_arc = obj
+        .interrupt_sock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(s) = sock_arc {
         s.shutdown_for_interrupt();
     }
 }
@@ -768,8 +793,13 @@ pub unsafe extern "C" fn dm_lan_udp_socket_send_to(
     if !allow_loopback && peer_addr.ip().is_loopback() {
         return err;
     }
-    let guard = unsafe { (*sock).inner.lock().unwrap() };
-    let Some(s) = guard.as_ref() else {
+    let Some(s) = (unsafe {
+        (*sock)
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }) else {
         return DmIoResult {
             status: io_status_to_u8(deskmate_protocol::io::IoStatus::Closed),
             bytes: 0,
@@ -804,8 +834,13 @@ pub unsafe extern "C" fn dm_lan_udp_socket_send_limited_broadcast(
     let Ok(bytes) = (unsafe { data.as_bytes() }) else {
         return err;
     };
-    let guard = unsafe { (*sock).inner.lock().unwrap() };
-    let Some(s) = guard.as_ref() else {
+    let Some(s) = (unsafe {
+        (*sock)
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }) else {
         return DmIoResult {
             status: io_status_to_u8(deskmate_protocol::io::IoStatus::Closed),
             bytes: 0,
@@ -848,8 +883,13 @@ pub unsafe extern "C" fn dm_lan_udp_socket_recv_from(
     } else {
         unsafe { std::slice::from_raw_parts_mut(out, out_len) }
     };
-    let guard = unsafe { (*sock).inner.lock().unwrap() };
-    let Some(s) = guard.as_ref() else {
+    let Some(s) = (unsafe {
+        (*sock)
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }) else {
         return DmIoResult {
             status: io_status_to_u8(deskmate_protocol::io::IoStatus::Closed),
             bytes: 0,
@@ -931,7 +971,7 @@ dm_handle_mut! {
         let Ok(p) = (unsafe { path.as_str() }) else {
             return false;
         };
-        let mut guard = store.inner.lock().unwrap();
+        let mut guard = store.inner.lock().unwrap_or_else(|e| e.into_inner());
         match guard.store.load_or_create(p) {
             Ok(()) => {
                 guard.last_error.clear();
@@ -947,7 +987,7 @@ dm_handle_mut! {
 
 dm_handle_const! {
     dm_lan_identity_store_save(store: DmLanIdentityStore) -> bool = false => |store| {
-        let mut guard = store.inner.lock().unwrap();
+        let mut guard = store.inner.lock().unwrap_or_else(|e| e.into_inner());
         match guard.store.save() {
             Ok(()) => {
                 guard.last_error.clear();
@@ -961,7 +1001,7 @@ dm_handle_const! {
     }
 
     dm_lan_identity_store_is_loaded(store: DmLanIdentityStore) -> bool = false => |store| {
-        store.inner.lock().unwrap().store.is_loaded()
+        store.inner.lock().unwrap_or_else(|e| e.into_inner()).store.is_loaded()
     }
 }
 
@@ -977,7 +1017,7 @@ pub unsafe extern "C" fn dm_lan_identity_store_storage_path(
         (*store)
             .inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .store
             .storage_path()
             .to_string()
@@ -994,7 +1034,14 @@ pub unsafe extern "C" fn dm_lan_identity_store_last_error(
     if store.is_null() || out.is_null() {
         return false;
     }
-    let s = unsafe { (*store).inner.lock().unwrap().last_error.clone() };
+    let s = unsafe {
+        (*store)
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_error
+            .clone()
+    };
     unsafe { *out = DmOwnedBytes::from_string(s) };
     true
 }
@@ -1007,7 +1054,14 @@ pub unsafe extern "C" fn dm_lan_identity_store_host_seed(
     if store.is_null() || out_seed.is_null() {
         return false;
     }
-    let seed = unsafe { (*store).inner.lock().unwrap().store.host_seed() };
+    let seed = unsafe {
+        (*store)
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .store
+            .host_seed()
+    };
     unsafe { ptr::copy_nonoverlapping(seed.as_ptr(), out_seed, 32) };
     true
 }
@@ -1020,7 +1074,14 @@ pub unsafe extern "C" fn dm_lan_identity_store_host_public_key(
     if store.is_null() || out_pub.is_null() {
         return false;
     }
-    let pubk = unsafe { (*store).inner.lock().unwrap().store.host_public_key() };
+    let pubk = unsafe {
+        (*store)
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .store
+            .host_public_key()
+    };
     unsafe { ptr::copy_nonoverlapping(pubk.as_ptr(), out_pub, ED25519_PUBLIC_KEY_SIZE) };
     true
 }
@@ -1037,7 +1098,7 @@ pub unsafe extern "C" fn dm_lan_identity_store_host_fingerprint(
         (*store)
             .inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .store
             .host_fingerprint()
             .to_string()
@@ -1056,7 +1117,14 @@ pub unsafe extern "C" fn dm_lan_identity_store_is_trusted(
     }
     let key: &[u8; ED25519_PUBLIC_KEY_SIZE] =
         unsafe { &*(ed25519_pub as *const [u8; ED25519_PUBLIC_KEY_SIZE]) };
-    unsafe { (*store).inner.lock().unwrap().store.is_trusted(key) }
+    unsafe {
+        (*store)
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .store
+            .is_trusted(key)
+    }
 }
 
 fn emit_trusted_devices(
@@ -1093,7 +1161,7 @@ pub unsafe extern "C" fn dm_lan_identity_store_trusted_devices(
         return;
     }
     let devices: Vec<TrustedLanDevice> = {
-        let guard = unsafe { (*store).inner.lock().unwrap() };
+        let guard = unsafe { (*store).inner.lock().unwrap_or_else(|e| e.into_inner()) };
         guard.store.trusted_devices().to_vec()
     };
     emit_trusted_devices(&devices, ctx, cb);
@@ -1101,7 +1169,7 @@ pub unsafe extern "C" fn dm_lan_identity_store_trusted_devices(
 
 dm_handle_const! {
     dm_lan_identity_store_trusted_count(store: DmLanIdentityStore) -> usize = 0 => |store| {
-        store.inner.lock().unwrap().store.trusted_count()
+        store.inner.lock().unwrap_or_else(|e| e.into_inner()).store.trusted_count()
     }
 }
 
@@ -1125,7 +1193,7 @@ pub unsafe extern "C" fn dm_lan_identity_store_trust_device(
             .to_string(),
         platform: client_platform_from_u8(p.platform),
     };
-    let mut guard = unsafe { (*store).inner.lock().unwrap() };
+    let mut guard = unsafe { (*store).inner.lock().unwrap_or_else(|e| e.into_inner()) };
     match guard.store.trust_device(&rust_peer, last_seen_epoch_s) {
         Ok(()) => {
             guard.last_error.clear();
@@ -1146,7 +1214,7 @@ dm_handle_mut! {
         let Ok(fp) = (unsafe { fingerprint.as_str() }) else {
             return false;
         };
-        let mut guard = store.inner.lock().unwrap();
+        let mut guard = store.inner.lock().unwrap_or_else(|e| e.into_inner());
         match guard.store.revoke_device(fp) {
             Ok(removed) => {
                 guard.last_error.clear();
@@ -1162,7 +1230,7 @@ dm_handle_mut! {
     dm_lan_identity_store_clear_trusted_devices(
         store: DmLanIdentityStore,
     ) -> bool = false => |store| {
-        let mut guard = store.inner.lock().unwrap();
+        let mut guard = store.inner.lock().unwrap_or_else(|e| e.into_inner());
         match guard.store.clear_trusted_devices() {
             Ok(()) => {
                 guard.last_error.clear();
@@ -1216,7 +1284,7 @@ dm_handle_mut! {
         let now_ns = mgr.clock.now_ns();
         mgr.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .refresh_pairing_random(now_ns)
             .is_ok()
     }
@@ -1230,7 +1298,14 @@ pub unsafe extern "C" fn dm_lan_pairing_manager_current_pin(
     if mgr.is_null() || out.is_null() {
         return false;
     }
-    let pin = unsafe { (*mgr).inner.lock().unwrap().current_pin().to_string() };
+    let pin = unsafe {
+        (*mgr)
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_pin()
+            .to_string()
+    };
     unsafe { *out = DmOwnedBytes::from_string(pin) };
     true
 }
@@ -1241,7 +1316,7 @@ dm_handle_const! {
         out_pin: *mut DmOwnedBytes,
         out_generation: *mut u64,
     ) -> bool = false => |mgr| {
-        let Some((pin, generation)) = mgr.inner.lock().unwrap().current_pin_if_valid()
+        let Some((pin, generation)) = mgr.inner.lock().unwrap_or_else(|e| e.into_inner()).current_pin_if_valid()
         else {
             return false;
         };
@@ -1255,7 +1330,7 @@ dm_handle_const! {
     }
 
     dm_lan_pairing_manager_pairing_generation(mgr: DmLanPairingSessionManager) -> u64 = 0 => |mgr| {
-        mgr.inner.lock().unwrap().pairing_generation()
+        mgr.inner.lock().unwrap_or_else(|e| e.into_inner()).pairing_generation()
     }
 }
 
@@ -1267,7 +1342,13 @@ pub unsafe extern "C" fn dm_lan_pairing_manager_current_qr_token(
     if mgr.is_null() || out_token.is_null() {
         return false;
     }
-    let tok = unsafe { (*mgr).inner.lock().unwrap().current_qr_token() };
+    let tok = unsafe {
+        (*mgr)
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_qr_token()
+    };
     unsafe { ptr::copy_nonoverlapping(tok.as_ptr(), out_token, 16) };
     true
 }
@@ -1280,36 +1361,42 @@ pub unsafe extern "C" fn dm_lan_pairing_manager_current_qr_token_hex(
     if mgr.is_null() || out.is_null() {
         return false;
     }
-    let hex = unsafe { (*mgr).inner.lock().unwrap().current_qr_token_hex() };
+    let hex = unsafe {
+        (*mgr)
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_qr_token_hex()
+    };
     unsafe { *out = DmOwnedBytes::from_string(hex) };
     true
 }
 
 dm_handle_const! {
     dm_lan_pairing_manager_is_pin_valid(mgr: DmLanPairingSessionManager) -> bool = false => |mgr| {
-        mgr.inner.lock().unwrap().is_pin_valid()
+        mgr.inner.lock().unwrap_or_else(|e| e.into_inner()).is_pin_valid()
     }
 
     dm_lan_pairing_manager_is_pin_locked_out(
         mgr: DmLanPairingSessionManager,
-    ) -> bool = false => |mgr| { mgr.inner.lock().unwrap().is_pin_locked_out() }
+    ) -> bool = false => |mgr| { mgr.inner.lock().unwrap_or_else(|e| e.into_inner()).is_pin_locked_out() }
 
     dm_lan_pairing_manager_pin_cooldown_remaining_ns(
         mgr: DmLanPairingSessionManager,
-    ) -> u64 = 0 => |mgr| { mgr.inner.lock().unwrap().pin_cooldown_remaining_ns() }
+    ) -> u64 = 0 => |mgr| { mgr.inner.lock().unwrap_or_else(|e| e.into_inner()).pin_cooldown_remaining_ns() }
 
     dm_lan_pairing_manager_is_qr_token_valid(
         mgr: DmLanPairingSessionManager,
     ) -> bool = false => |mgr| {
         let now_ns = mgr.clock.now_ns();
-        mgr.inner.lock().unwrap().is_qr_token_valid(now_ns)
+        mgr.inner.lock().unwrap_or_else(|e| e.into_inner()).is_qr_token_valid(now_ns)
     }
 
     dm_lan_pairing_manager_qr_remaining_seconds(
         mgr: DmLanPairingSessionManager,
     ) -> u64 = 0 => |mgr| {
         let now_ns = mgr.clock.now_ns();
-        mgr.inner.lock().unwrap().qr_remaining_seconds(now_ns)
+        mgr.inner.lock().unwrap_or_else(|e| e.into_inner()).qr_remaining_seconds(now_ns)
     }
 }
 
@@ -1320,7 +1407,7 @@ dm_handle_mut! {
         out_generation: *mut u64,
     ) -> bool = false => |mgr| {
         let now_ns = mgr.clock.now_ns();
-        let Some((tok, generation)) = mgr.inner.lock().unwrap().try_acquire_qr_token(now_ns) else {
+        let Some((tok, generation)) = mgr.inner.lock().unwrap_or_else(|e| e.into_inner()).try_acquire_qr_token(now_ns) else {
             return false;
         };
         if !out_token.is_null() {
@@ -1341,7 +1428,7 @@ pub unsafe extern "C" fn dm_lan_pairing_manager_release_qr_token(
     if mgr.is_null() {
         return;
     }
-    let mut guard = unsafe { (*mgr).inner.lock().unwrap() };
+    let mut guard = unsafe { (*mgr).inner.lock().unwrap_or_else(|e| e.into_inner()) };
     let gen_id = if generation == 0 {
         guard.pairing_generation()
     } else {
@@ -1358,7 +1445,7 @@ pub unsafe extern "C" fn dm_lan_pairing_manager_consume_qr_token(
     if mgr.is_null() {
         return;
     }
-    let mut guard = unsafe { (*mgr).inner.lock().unwrap() };
+    let mut guard = unsafe { (*mgr).inner.lock().unwrap_or_else(|e| e.into_inner()) };
     let gen_id = if generation == 0 {
         guard.pairing_generation()
     } else {
@@ -1391,7 +1478,7 @@ pub unsafe extern "C" fn dm_lan_pairing_manager_build_qr_uri(
         (*mgr)
             .inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .build_pairing_qr_uri(ip, tcp_port, name, fp, allow_loopback)
     };
     unsafe { *out = DmOwnedBytes::from_string(uri) };
@@ -1438,7 +1525,7 @@ dm_handle_mut! {
         };
         r.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .start(
                 udp_port,
                 name.to_string(),
@@ -1457,7 +1544,7 @@ pub unsafe extern "C" fn dm_lan_discovery_responder_stop(r: *mut DmLanDiscoveryR
     if r.is_null() {
         return;
     }
-    unsafe { (*r).inner.lock().unwrap().stop() };
+    unsafe { (*r).inner.lock().unwrap_or_else(|e| e.into_inner()).stop() };
 }
 
 #[no_mangle]
@@ -1478,7 +1565,7 @@ pub unsafe extern "C" fn dm_lan_discovery_responder_update_advertisement(
     unsafe {
         (*r).inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .update_advertisement(name.to_string(), fp.to_string(), tcp_port);
     }
 }
@@ -1504,22 +1591,27 @@ pub unsafe extern "C" fn dm_lan_discovery_responder_set_usb_ips(
             }
         }
     }
-    unsafe { (*r).inner.lock().unwrap().set_usb_ips(list) };
+    unsafe {
+        (*r).inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_usb_ips(list)
+    };
 }
 
 dm_handle_mut! {
     dm_lan_discovery_responder_pump(r: DmLanDiscoveryResponder) -> usize = 0 => |r| {
-        r.inner.lock().unwrap().pump()
+        r.inner.lock().unwrap_or_else(|e| e.into_inner()).pump()
     }
 }
 
 dm_handle_const! {
     dm_lan_discovery_responder_is_running(r: DmLanDiscoveryResponder) -> bool = false => |r| {
-        r.inner.lock().unwrap().is_running()
+        r.inner.lock().unwrap_or_else(|e| e.into_inner()).is_running()
     }
 
     dm_lan_discovery_responder_local_port(r: DmLanDiscoveryResponder) -> u16 = 0 => |r| {
-        r.inner.lock().unwrap().local_port()
+        r.inner.lock().unwrap_or_else(|e| e.into_inner()).local_port()
     }
 }
 
@@ -2432,13 +2524,26 @@ pub unsafe extern "C" fn dm_lan_host_server_start(
         max_bitrate_kbps: c.max_bitrate_kbps,
         min_bitrate_kbps: c.min_bitrate_kbps,
     };
-    unsafe { (*server).inner.lock().unwrap().start(cfg).is_ok() }
+    unsafe {
+        (*server)
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .start(cfg)
+            .is_ok()
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dm_lan_host_server_stop(server: *mut DmLanHostServer) {
     if !server.is_null() {
-        unsafe { (*server).inner.lock().unwrap().stop() };
+        unsafe {
+            (*server)
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .stop()
+        };
     }
 }
 
@@ -2455,7 +2560,7 @@ pub unsafe extern "C" fn dm_lan_host_server_set_host_name(
             (*server)
                 .inner
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .set_host_name(name.to_string());
         }
     }
@@ -2468,23 +2573,26 @@ pub unsafe extern "C" fn dm_lan_host_server_pump(server: *mut DmLanHostServer) {
     }
     let obj = unsafe { &*server };
     let now_ns = obj.clock.now_ns();
-    let mut srv = obj.inner.lock().unwrap();
-    let mut id_guard = obj.identity_store.lock().unwrap();
-    let mut pm_guard = obj.pairing_manager.lock().unwrap();
+    let mut srv = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let mut id_guard = obj.identity_store.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pm_guard = obj
+        .pairing_manager
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     srv.pump(&mut id_guard.store, &mut pm_guard, now_ns);
 }
 
 dm_handle_const! {
     dm_lan_host_server_is_running(server: DmLanHostServer) -> bool = false => |server| {
-        server.inner.lock().unwrap().is_running()
+        server.inner.lock().unwrap_or_else(|e| e.into_inner()).is_running()
     }
 
     dm_lan_host_server_local_tcp_port(server: DmLanHostServer) -> u16 = 0 => |server| {
-        server.inner.lock().unwrap().local_tcp_port()
+        server.inner.lock().unwrap_or_else(|e| e.into_inner()).local_tcp_port()
     }
 
     dm_lan_host_server_pending_handshake_count(server: DmLanHostServer) -> usize = 0 => |server| {
-        server.inner.lock().unwrap().pending_handshake_count()
+        server.inner.lock().unwrap_or_else(|e| e.into_inner()).pending_handshake_count()
     }
 }
 
@@ -2497,7 +2605,13 @@ pub unsafe extern "C" fn dm_lan_host_server_take_accepted_peers(
     if server.is_null() {
         return;
     }
-    let peers = unsafe { (*server).inner.lock().unwrap().take_accepted_peers() };
+    let peers = unsafe {
+        (*server)
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_accepted_peers()
+    };
     emit_accepted_peers(peers, ctx, cb);
 }
 
@@ -2628,13 +2742,13 @@ dm_free_fn! {
 
 dm_handle_mut! {
     dm_lan_host_service_start(svc: DmLanHostService) -> bool = false => |svc| {
-        match svc.inner.lock().unwrap().start() {
+        match svc.inner.lock().unwrap_or_else(|e| e.into_inner()).start() {
             Ok(()) => {
-                svc.last_error.lock().unwrap().clear();
+                svc.last_error.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 true
             }
             Err(e) => {
-                *svc.last_error.lock().unwrap() = e;
+                *svc.last_error.lock().unwrap_or_else(|e| e.into_inner()) = e;
                 false
             }
         }
@@ -2644,41 +2758,53 @@ dm_handle_mut! {
 #[no_mangle]
 pub unsafe extern "C" fn dm_lan_host_service_stop(svc: *mut DmLanHostService) {
     if !svc.is_null() {
-        unsafe { (*svc).inner.lock().unwrap().stop() };
+        unsafe {
+            (*svc)
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .stop()
+        };
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dm_lan_host_service_pump(svc: *mut DmLanHostService) {
     if !svc.is_null() {
-        unsafe { (*svc).inner.lock().unwrap().pump() };
+        unsafe {
+            (*svc)
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pump()
+        };
     }
 }
 
 dm_handle_const! {
     dm_lan_host_service_is_running(svc: DmLanHostService) -> bool = false => |svc| {
-        svc.inner.lock().unwrap().is_running()
+        svc.inner.lock().unwrap_or_else(|e| e.into_inner()).is_running()
     }
 
     dm_lan_host_service_tcp_port(svc: DmLanHostService) -> u16 = 0 => |svc| {
-        svc.inner.lock().unwrap().tcp_port()
+        svc.inner.lock().unwrap_or_else(|e| e.into_inner()).tcp_port()
     }
 
     dm_lan_host_service_udp_port(svc: DmLanHostService) -> u16 = 0 => |svc| {
-        svc.inner.lock().unwrap().udp_port()
+        svc.inner.lock().unwrap_or_else(|e| e.into_inner()).udp_port()
     }
 
     dm_lan_host_service_discovery_port(svc: DmLanHostService) -> u16 = 0 => |svc| {
-        svc.inner.lock().unwrap().discovery_port()
+        svc.inner.lock().unwrap_or_else(|e| e.into_inner()).discovery_port()
     }
 }
 
 dm_handle_mut! {
     dm_lan_host_service_refresh_pairing(svc: DmLanHostService) -> bool = false => |svc| {
-        match svc.inner.lock().unwrap().refresh_pairing() {
+        match svc.inner.lock().unwrap_or_else(|e| e.into_inner()).refresh_pairing() {
             Ok(()) => true,
             Err(e) => {
-                *svc.last_error.lock().unwrap() = e;
+                *svc.last_error.lock().unwrap_or_else(|e| e.into_inner()) = e;
                 false
             }
         }
@@ -2695,7 +2821,11 @@ pub unsafe extern "C" fn dm_lan_host_service_set_host_name(
     }
     if let Ok(name) = unsafe { host_name.as_str() } {
         unsafe {
-            (*svc).inner.lock().unwrap().set_host_name(name.to_string());
+            (*svc)
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_host_name(name.to_string());
         }
     }
 }
@@ -2721,7 +2851,13 @@ pub unsafe extern "C" fn dm_lan_host_service_set_usb_ips(
             }
         }
     }
-    unsafe { (*svc).inner.lock().unwrap().set_usb_ips(list) };
+    unsafe {
+        (*svc)
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_usb_ips(list)
+    };
 }
 
 dm_handle_mut! {
@@ -2734,13 +2870,13 @@ dm_handle_mut! {
         };
         svc.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .revoke_device(fp)
             .unwrap_or(false)
     }
 
     dm_lan_host_service_clear_trusted_devices(svc: DmLanHostService) -> bool = false => |svc| {
-        svc.inner.lock().unwrap().clear_trusted_devices().is_ok()
+        svc.inner.lock().unwrap_or_else(|e| e.into_inner()).clear_trusted_devices().is_ok()
     }
 }
 
@@ -2755,7 +2891,7 @@ pub unsafe extern "C" fn dm_lan_host_service_trusted_devices(
         return;
     }
     let devices: Vec<TrustedLanDevice> = {
-        let guard = unsafe { (*svc).inner.lock().unwrap() };
+        let guard = unsafe { (*svc).inner.lock().unwrap_or_else(|e| e.into_inner()) };
         guard.trusted_devices().to_vec()
     };
     emit_trusted_devices(&devices, ctx, cb);
@@ -2770,7 +2906,13 @@ pub unsafe extern "C" fn dm_lan_host_service_take_accepted_peers(
     if svc.is_null() {
         return;
     }
-    let peers = unsafe { (*svc).inner.lock().unwrap().take_accepted_peers() };
+    let peers = unsafe {
+        (*svc)
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_accepted_peers()
+    };
     emit_accepted_peers(peers, ctx, cb);
 }
 
@@ -2786,7 +2928,13 @@ pub unsafe extern "C" fn dm_lan_host_service_status(
     let Some(cb) = cb else {
         return;
     };
-    let st = unsafe { (*svc).inner.lock().unwrap().status() };
+    let st = unsafe {
+        (*svc)
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status()
+    };
     let view = DmLanHostStatus {
         running: st.running,
         tcp_port: st.tcp_port,
@@ -2815,7 +2963,13 @@ pub unsafe extern "C" fn dm_lan_host_service_last_error(
     if svc.is_null() || out.is_null() {
         return false;
     }
-    let s = unsafe { (*svc).last_error.lock().unwrap().clone() };
+    let s = unsafe {
+        (*svc)
+            .last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    };
     unsafe { *out = DmOwnedBytes::from_string(s) };
     true
 }
@@ -2824,4 +2978,279 @@ pub unsafe extern "C" fn dm_lan_host_service_last_error(
 #[allow(dead_code)]
 fn _keep_borrow_bytes() {
     let _ = borrow_bytes;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpStream as StdTcpStream;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    #[test]
+    fn udp_socket_ffi_lifecycle_and_null_handles() {
+        let ok = io_status_to_u8(deskmate_protocol::io::IoStatus::Ok);
+        let would_block = io_status_to_u8(deskmate_protocol::io::IoStatus::WouldBlock);
+        let closed = io_status_to_u8(deskmate_protocol::io::IoStatus::Closed);
+        let err = io_status_to_u8(deskmate_protocol::io::IoStatus::Error);
+
+        // Null-handle guards must never crash or claim success.
+        unsafe {
+            assert!(!dm_lan_udp_socket_is_open(ptr::null()));
+            assert_eq!(dm_lan_udp_socket_local_port(ptr::null()), 0);
+            assert_eq!(
+                dm_lan_udp_socket_native_handle(ptr::null()),
+                invalid_raw_handle_i64()
+            );
+            assert!(!dm_lan_udp_socket_bind(
+                ptr::null_mut(),
+                0,
+                false,
+                DmSlice::from_str("127.0.0.1"),
+                false,
+                true,
+            ));
+            let res = dm_lan_udp_socket_send_to(
+                ptr::null(),
+                DmSlice::from_bytes(b"hi"),
+                DmSlice::from_str("127.0.0.1"),
+                12345,
+                true,
+            );
+            assert_eq!(res.status, err);
+            let mut buf = [0u8; 16];
+            let res = dm_lan_udp_socket_recv_from(
+                ptr::null(),
+                buf.as_mut_ptr(),
+                buf.len(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                true,
+            );
+            assert_eq!(res.status, err);
+            dm_lan_udp_socket_shutdown_for_interrupt(ptr::null());
+            dm_lan_udp_socket_close(ptr::null_mut());
+            dm_lan_udp_socket_free(ptr::null_mut());
+        }
+
+        let s1 = dm_lan_udp_socket_new();
+        let s2 = dm_lan_udp_socket_new();
+        assert!(!s1.is_null() && !s2.is_null());
+
+        unsafe {
+            assert!(!dm_lan_udp_socket_is_open(s1));
+            assert!(dm_lan_udp_socket_bind(
+                s1,
+                0,
+                false,
+                DmSlice::from_str("127.0.0.1"),
+                false,
+                true,
+            ));
+            assert!(dm_lan_udp_socket_bind(
+                s2,
+                0,
+                false,
+                DmSlice::from_str("127.0.0.1"),
+                false,
+                true,
+            ));
+            assert!(dm_lan_udp_socket_is_open(s1));
+            assert_ne!(
+                dm_lan_udp_socket_native_handle(s1),
+                invalid_raw_handle_i64()
+            );
+            let port1 = dm_lan_udp_socket_local_port(s1);
+            let port2 = dm_lan_udp_socket_local_port(s2);
+            assert!(port1 > 0 && port2 > 0);
+
+            // Empty recv returns WouldBlock.
+            let mut buf = [0u8; 64];
+            let r_empty = dm_lan_udp_socket_recv_from(
+                s2,
+                buf.as_mut_ptr(),
+                buf.len(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                true,
+            );
+            assert_eq!(r_empty.status, would_block);
+
+            // Roundtrip send_to -> recv_from.
+            let payload = b"deskmate-udp-test";
+            let sent = dm_lan_udp_socket_send_to(
+                s1,
+                DmSlice::from_bytes(payload),
+                DmSlice::from_str("127.0.0.1"),
+                port2,
+                true,
+            );
+            assert_eq!(sent.status, ok);
+            assert_eq!(sent.bytes, payload.len());
+
+            let mut peer_ip = DmOwnedBytes::EMPTY;
+            let mut peer_port: u16 = 0;
+            let mut recvd = DmIoResult {
+                status: would_block,
+                bytes: 0,
+            };
+            for _ in 0..50 {
+                recvd = dm_lan_udp_socket_recv_from(
+                    s2,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &mut peer_ip,
+                    &mut peer_port,
+                    true,
+                );
+                if recvd.status == ok {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(recvd.status, ok);
+            assert_eq!(&buf[..recvd.bytes], payload);
+            assert_eq!(peer_port, port1);
+            let ip_bytes = std::slice::from_raw_parts(peer_ip.ptr, peer_ip.len);
+            assert_eq!(ip_bytes, b"127.0.0.1");
+            crate::ffi_util::dm_cabi_bytes_free(peer_ip);
+
+            // Poisoning inner mutex must not abort subsequent FFI operations.
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let _g = (*s1).inner.lock().unwrap();
+                panic!("poison inner udp mutex");
+            }));
+            assert!((*s1).inner.is_poisoned());
+            let after_poison = dm_lan_udp_socket_send_to(
+                s1,
+                DmSlice::from_bytes(b"still-works"),
+                DmSlice::from_str("127.0.0.1"),
+                port2,
+                true,
+            );
+            assert_eq!(after_poison.status, ok);
+
+            // Interrupt & close semantics.
+            dm_lan_udp_socket_shutdown_for_interrupt(s1);
+            dm_lan_udp_socket_close(s1);
+            assert!(!dm_lan_udp_socket_is_open(s1));
+            assert_eq!(dm_lan_udp_socket_local_port(s1), 0);
+            let after_close_send = dm_lan_udp_socket_send_to(
+                s1,
+                DmSlice::from_bytes(b"x"),
+                DmSlice::from_str("127.0.0.1"),
+                port2,
+                true,
+            );
+            assert_eq!(after_close_send.status, closed);
+            let after_close_recv = dm_lan_udp_socket_recv_from(
+                s1,
+                buf.as_mut_ptr(),
+                buf.len(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                true,
+            );
+            assert_eq!(after_close_recv.status, closed);
+
+            dm_lan_udp_socket_close(s2);
+            dm_lan_udp_socket_free(s1);
+            dm_lan_udp_socket_free(s2);
+        }
+    }
+
+    #[test]
+    fn tcp_listener_and_io_ffi_lifecycle() {
+        let ok = io_status_to_u8(deskmate_protocol::io::IoStatus::Ok);
+        let closed = io_status_to_u8(deskmate_protocol::io::IoStatus::Closed);
+
+        // Null-handle guards.
+        unsafe {
+            assert!(!dm_lan_tcp_listener_is_open(ptr::null()));
+            assert_eq!(dm_lan_tcp_listener_local_port(ptr::null()), 0);
+            assert!(!dm_lan_tcp_listener_listen(
+                ptr::null_mut(),
+                0,
+                DmSlice::from_str("127.0.0.1"),
+                true,
+            ));
+            assert!(dm_lan_tcp_listener_accept(ptr::null_mut()).is_null());
+            dm_lan_tcp_listener_close(ptr::null_mut());
+            dm_lan_tcp_listener_free(ptr::null_mut());
+        }
+
+        let listener = dm_lan_tcp_listener_new();
+        assert!(!listener.is_null());
+        unsafe {
+            assert!(!dm_lan_tcp_listener_is_open(listener));
+            assert!(dm_lan_tcp_listener_listen(
+                listener,
+                0,
+                DmSlice::from_str("127.0.0.1"),
+                true,
+            ));
+            assert!(dm_lan_tcp_listener_is_open(listener));
+            let port = dm_lan_tcp_listener_local_port(listener);
+            assert!(port > 0);
+
+            // Non-blocking accept returns null when idle.
+            assert!(dm_lan_tcp_listener_accept(listener).is_null());
+
+            // Connect from a client socket and accept via FFI.
+            let mut client = StdTcpStream::connect(("127.0.0.1", port)).expect("connect loopback");
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+
+            let mut server_io: *mut DmTcpByteIo = ptr::null_mut();
+            for _ in 0..100 {
+                server_io = dm_lan_tcp_listener_accept(listener);
+                if !server_io.is_null() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(!server_io.is_null());
+            assert!(dm_lan_tcp_is_open(server_io));
+
+            // Write from client -> read via DmTcpByteIo.
+            client.write_all(b"ping").unwrap();
+            let mut buf = [0u8; 16];
+            let mut r = DmIoResult {
+                status: closed,
+                bytes: 0,
+            };
+            for _ in 0..100 {
+                r = dm_lan_tcp_read(server_io, buf.as_mut_ptr(), buf.len());
+                if r.status == ok && r.bytes > 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(r.status, ok);
+            assert_eq!(&buf[..r.bytes], b"ping");
+
+            // Write via DmTcpByteIo -> read on client.
+            let w = dm_lan_tcp_write(server_io, DmSlice::from_bytes(b"pong"));
+            assert_eq!(w.status, ok);
+            assert_eq!(w.bytes, 4);
+            let mut reply = [0u8; 4];
+            client.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply, b"pong");
+
+            // Cancel + close semantics.
+            dm_lan_tcp_cancel(server_io);
+            let after_cancel = dm_lan_tcp_read(server_io, buf.as_mut_ptr(), buf.len());
+            assert_eq!(after_cancel.status, closed);
+            dm_lan_tcp_close(server_io);
+            assert!(!dm_lan_tcp_is_open(server_io));
+            dm_lan_tcp_free(server_io);
+
+            dm_lan_tcp_listener_close(listener);
+            assert!(!dm_lan_tcp_listener_is_open(listener));
+            assert_eq!(dm_lan_tcp_listener_local_port(listener), 0);
+            assert!(dm_lan_tcp_listener_accept(listener).is_null());
+            dm_lan_tcp_listener_free(listener);
+        }
+    }
 }

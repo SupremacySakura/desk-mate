@@ -5,7 +5,7 @@ use crate::dhcp::{
     build_arp_request_frame, build_gratuitous_arp_frame, handle_arp_request_for_ip,
     is_dhcp_ethernet_frame, DhcpAction, DhcpClient, RoutingMode,
 };
-use crate::feth_bpf::FethBpfBridge;
+use crate::feth_bpf::{BpfFrameWriter, FethBpfBridge};
 use crate::ipc::{
     load_helper_config, save_helper_config, ActiveInterfaceStatus, HelperConfig, HelperIpcHandlers,
     HelperStatusSnapshot,
@@ -51,10 +51,89 @@ const BM_REQ_CLASS_IFACE_OUT: u8 =
 const BM_REQ_CLASS_IFACE_IN: u8 =
     LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE | LIBUSB_ENDPOINT_IN;
 const CONTROL_TIMEOUT_MS: u32 = 2000;
+const CONTROL_SLEEP_SLICE_MS: u64 = 5;
 const BULK_IN_POOL_SIZE: usize = 16;
 const BULK_OUT_POOL_SIZE: usize = 8;
 const MAX_TX_QUEUE_FRAMES: usize = 512;
 const MAX_PENDING_DHCP_RX_FRAMES: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RndisControlPolicy {
+    send_timeout_ms: u32,
+    recv_timeout_ms: u32,
+    max_attempts: usize,
+    retry_delay_ms: u64,
+    total_budget_ms: u64,
+}
+
+const RNDIS_INIT_CONTROL_POLICY: RndisControlPolicy = RndisControlPolicy {
+    send_timeout_ms: CONTROL_TIMEOUT_MS,
+    recv_timeout_ms: 500,
+    max_attempts: 25,
+    retry_delay_ms: 20,
+    total_budget_ms: 6_000,
+};
+
+const RNDIS_KEEPALIVE_CONTROL_POLICY: RndisControlPolicy = RndisControlPolicy {
+    send_timeout_ms: 500,
+    recv_timeout_ms: 400,
+    max_attempts: 5,
+    retry_delay_ms: 20,
+    total_budget_ms: 2_500,
+};
+
+fn sleep_interruptible(total_ms: u64, stop_requested: &AtomicBool) -> bool {
+    let mut remaining = total_ms;
+    while remaining > 0 {
+        if stop_requested.load(Ordering::Acquire) {
+            return false;
+        }
+        let step = remaining.min(CONTROL_SLEEP_SLICE_MS);
+        thread::sleep(Duration::from_millis(step));
+        remaining -= step;
+    }
+    !stop_requested.load(Ordering::Acquire)
+}
+
+fn run_rndis_control_poll_loop<FRecv, FSleep>(
+    policy: RndisControlPolicy,
+    stop_requested: &AtomicBool,
+    mut recv_once: FRecv,
+    mut sleep_fn: FSleep,
+) -> Result<Vec<u8>, String>
+where
+    FRecv: FnMut(u32, &mut [u8]) -> i32,
+    FSleep: FnMut(u64, &AtomicBool) -> bool,
+{
+    let started = Instant::now();
+    let mut buf = [0u8; 1024];
+    for attempt in 0..policy.max_attempts {
+        if stop_requested.load(Ordering::Acquire) {
+            return Err("RNDIS control transfer cancelled".to_string());
+        }
+        if attempt > 0 && started.elapsed().as_millis() as u64 >= policy.total_budget_ms {
+            return Err("GET_ENCAPSULATED_RESPONSE timed out".to_string());
+        }
+        let recv_rc = recv_once(policy.recv_timeout_ms, &mut buf);
+        if recv_rc >= 0 {
+            let candidate = &buf[..recv_rc as usize];
+            if !is_rndis_control_response_pending(candidate) {
+                return Ok(candidate.to_vec());
+            }
+        } else if recv_rc == LIBUSB_ERROR_NO_DEVICE {
+            return Err("device disconnected during RNDIS control transfer".to_string());
+        }
+        if attempt + 1 < policy.max_attempts {
+            if started.elapsed().as_millis() as u64 >= policy.total_budget_ms {
+                return Err("GET_ENCAPSULATED_RESPONSE timed out".to_string());
+            }
+            if !sleep_fn(policy.retry_delay_ms, stop_requested) {
+                return Err("RNDIS control transfer cancelled".to_string());
+            }
+        }
+    }
+    Err("GET_ENCAPSULATED_RESPONSE timed out".to_string())
+}
 
 static MONOTONIC_ORIGIN: OnceLock<Instant> = OnceLock::new();
 static RNG_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -392,6 +471,7 @@ struct Session {
     request_id: AtomicU32,
 
     bridge: Mutex<FethBpfBridge>,
+    bpf_writer: BpfFrameWriter,
     dhcp: Mutex<DhcpStateBox>,
     mode: Mutex<ModeState>,
     status: Mutex<SessionStatus>,
@@ -419,6 +499,8 @@ impl Session {
         seed: u32,
     ) -> Arc<Self> {
         let initial_mac = [0x02, 0x44, 0x4D, 0x00, 0x00, 0x01];
+        let bridge = FethBpfBridge::new(managed_path);
+        let bpf_writer = bridge.writer();
         Arc::new(Self {
             usb: Mutex::new(UsbParams {
                 handle: SendPtr(handle),
@@ -432,7 +514,8 @@ impl Session {
                 host_mac: initial_mac,
             }),
             request_id: AtomicU32::new(1),
-            bridge: Mutex::new(FethBpfBridge::new(managed_path)),
+            bridge: Mutex::new(bridge),
+            bpf_writer,
             dhcp: Mutex::new(DhcpStateBox {
                 client: DhcpClient::new(initial_mac, seed),
                 pending_rx_frames: VecDeque::new(),
@@ -772,8 +855,10 @@ impl Session {
                 }
             }
         }
-        let bridge = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = bridge.write_frame(frame);
+        // Write via the lock-free-from-`bridge` writer handle so RX frames on
+        // the shared usb_event_thread never stall behind `read_frames(20, ...)`
+        // or `ifconfig`/`ipconfig` subprocesses.
+        let _ = self.bpf_writer.write_frame(frame);
     }
 
     fn apply_dhcp_action(self: &Arc<Self>, action: DhcpAction) {
@@ -969,7 +1054,14 @@ impl Session {
         !any_stuck
     }
 
-    fn send_rndis_control(&self, msg: &[u8]) -> Result<Vec<u8>, String> {
+    fn send_rndis_control_with_policy(
+        &self,
+        msg: &[u8],
+        policy: RndisControlPolicy,
+    ) -> Result<Vec<u8>, String> {
+        if self.stop_requested.load(Ordering::Acquire) {
+            return Err("RNDIS control transfer cancelled".to_string());
+        }
         let (handle, ctrl_if) = {
             let u = self.usb.lock().unwrap_or_else(|e| e.into_inner());
             (u.handle, u.ifaces.control_interface)
@@ -987,7 +1079,7 @@ impl Session {
                 ctrl_if as u16,
                 req_copy.as_mut_ptr(),
                 req_copy.len() as u16,
-                CONTROL_TIMEOUT_MS,
+                policy.send_timeout_ms,
             )
         };
         if send_rc < 0 {
@@ -997,9 +1089,10 @@ impl Session {
             ));
         }
 
-        let mut buf = [0u8; 1024];
-        for _ in 0..50 {
-            let recv_rc = unsafe {
+        run_rndis_control_poll_loop(
+            policy,
+            &self.stop_requested,
+            |timeout_ms, buf| unsafe {
                 libusb_control_transfer(
                     handle.get(),
                     BM_REQ_CLASS_IFACE_IN,
@@ -1008,23 +1101,11 @@ impl Session {
                     ctrl_if as u16,
                     buf.as_mut_ptr(),
                     buf.len() as u16,
-                    500,
+                    timeout_ms,
                 )
-            };
-            if recv_rc >= 0 {
-                let candidate = &buf[..recv_rc as usize];
-                if !is_rndis_control_response_pending(candidate) {
-                    return Ok(candidate.to_vec());
-                }
-                thread::sleep(Duration::from_millis(20));
-                continue;
-            }
-            if recv_rc == LIBUSB_ERROR_NO_DEVICE {
-                return Err("device disconnected during RNDIS control transfer".to_string());
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        Err("GET_ENCAPSULATED_RESPONSE timed out".to_string())
+            },
+            sleep_interruptible,
+        )
     }
 
     fn drain_pending_dhcp_rx(self: &Arc<Self>, now_ms: u64) {
@@ -1194,10 +1275,13 @@ impl Session {
                 last_keepalive_ms = now_ms;
                 let msg = encode_rndis_keepalive(self.next_request_id());
                 let ok = self
-                    .send_rndis_control(&msg)
+                    .send_rndis_control_with_policy(&msg, RNDIS_KEEPALIVE_CONTROL_POLICY)
                     .ok()
                     .and_then(|resp| decode_rndis_keepalive_cmplt(&resp))
                     .is_some();
+                if self.stop_requested.load(Ordering::Acquire) {
+                    break;
+                }
                 if ok {
                     consecutive_keepalive_failures = 0;
                 } else {
@@ -1414,7 +1498,7 @@ impl Inner {
     fn initialize_rndis_device(&self, session: &Arc<Session>) -> Result<(), String> {
         // 1. INITIALIZE
         let init_msg = encode_rndis_initialize(session.next_request_id(), DEFAULT_MAX_TRANSFER_SIZE);
-        let init_resp = session.send_rndis_control(&init_msg)?;
+        let init_resp = session.send_rndis_control_with_policy(&init_msg, RNDIS_INIT_CONTROL_POLICY)?;
         let init_cmplt = decode_rndis_initialize_cmplt(&init_resp)
             .filter(|c| c.status == RNDIS_STATUS_SUCCESS)
             .ok_or_else(|| "RNDIS INITIALIZE rejected".to_string())?;
@@ -1429,7 +1513,7 @@ impl Inner {
         // 2. QUERY OID_802_3_CURRENT_ADDRESS
         let mut dev_mac = [0u8; 6];
         let mac_query = encode_rndis_query(session.next_request_id(), OID_802_3_CURRENT_ADDRESS, &[]);
-        if let Ok(resp) = session.send_rndis_control(&mac_query) {
+        if let Ok(resp) = session.send_rndis_control_with_policy(&mac_query, RNDIS_INIT_CONTROL_POLICY) {
             if let Some(qc) =
                 decode_rndis_query_cmplt(&resp).filter(|c| c.status == RNDIS_STATUS_SUCCESS)
             {
@@ -1447,7 +1531,7 @@ impl Inner {
 
         // 3. QUERY OID_GEN_MAXIMUM_FRAME_SIZE (best-effort)
         let mtu_query = encode_rndis_query(session.next_request_id(), OID_GEN_MAXIMUM_FRAME_SIZE, &[]);
-        if let Ok(resp) = session.send_rndis_control(&mtu_query) {
+        if let Ok(resp) = session.send_rndis_control_with_policy(&mtu_query, RNDIS_INIT_CONTROL_POLICY) {
             if let Some(qc) =
                 decode_rndis_query_cmplt(&resp).filter(|c| c.status == RNDIS_STATUS_SUCCESS)
             {
@@ -1458,7 +1542,7 @@ impl Inner {
         // 4. QUERY OID_GEN_MEDIA_CONNECT_STATUS (best-effort)
         let media_query =
             encode_rndis_query(session.next_request_id(), OID_GEN_MEDIA_CONNECT_STATUS, &[]);
-        if let Ok(resp) = session.send_rndis_control(&media_query) {
+        if let Ok(resp) = session.send_rndis_control_with_policy(&media_query, RNDIS_INIT_CONTROL_POLICY) {
             if let Some(qc) =
                 decode_rndis_query_cmplt(&resp).filter(|c| c.status == RNDIS_STATUS_SUCCESS)
             {
@@ -1472,7 +1556,7 @@ impl Inner {
             OID_GEN_CURRENT_PACKET_FILTER,
             DEFAULT_PACKET_FILTER,
         );
-        let filter_resp = session.send_rndis_control(&filter_msg)?;
+        let filter_resp = session.send_rndis_control_with_policy(&filter_msg, RNDIS_INIT_CONTROL_POLICY)?;
         decode_rndis_set_cmplt(&filter_resp)
             .filter(|c| c.status == RNDIS_STATUS_SUCCESS)
             .ok_or_else(|| "RNDIS SET packet filter failed".to_string())?;
@@ -2035,5 +2119,126 @@ mod tests {
         manager.stop();
         assert!(manager.had_undrained_transfers());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rndis_control_policy_bounds() {
+        const {
+            assert!(RNDIS_KEEPALIVE_CONTROL_POLICY.max_attempts <= 6);
+            assert!(RNDIS_KEEPALIVE_CONTROL_POLICY.total_budget_ms <= 3_000);
+            assert!(RNDIS_KEEPALIVE_CONTROL_POLICY.send_timeout_ms <= 500);
+            assert!(RNDIS_KEEPALIVE_CONTROL_POLICY.recv_timeout_ms <= 500);
+            assert!(RNDIS_INIT_CONTROL_POLICY.max_attempts <= 25);
+            assert!(RNDIS_INIT_CONTROL_POLICY.total_budget_ms <= 6_000);
+        }
+    }
+
+    #[test]
+    fn rndis_control_aborts_immediately_when_stop_requested() {
+        let stop = AtomicBool::new(true);
+        let mut recv_calls = 0usize;
+        let mut sleep_calls = 0usize;
+        let res = run_rndis_control_poll_loop(
+            RNDIS_KEEPALIVE_CONTROL_POLICY,
+            &stop,
+            |_, _| {
+                recv_calls += 1;
+                0
+            },
+            |_, _| {
+                sleep_calls += 1;
+                true
+            },
+        );
+        assert!(res.is_err());
+        assert_eq!(recv_calls, 0);
+        assert_eq!(sleep_calls, 0);
+    }
+
+    #[test]
+    fn rndis_control_stops_when_cancelled_mid_poll() {
+        let stop = AtomicBool::new(false);
+        let mut recv_calls = 0usize;
+        let mut sleep_calls = 0usize;
+        let res = run_rndis_control_poll_loop(
+            RNDIS_KEEPALIVE_CONTROL_POLICY,
+            &stop,
+            |_, _| {
+                recv_calls += 1;
+                stop.store(true, Ordering::Release);
+                0 // pending empty response
+            },
+            |_, _| {
+                sleep_calls += 1;
+                false
+            },
+        );
+        assert!(res.is_err());
+        assert_eq!(recv_calls, 1);
+        assert_eq!(sleep_calls, 1);
+    }
+
+    #[test]
+    fn rndis_control_respects_keepalive_retry_bound() {
+        let stop = AtomicBool::new(false);
+        let mut recv_calls = 0usize;
+        let mut sleep_calls = 0usize;
+        let res = run_rndis_control_poll_loop(
+            RNDIS_KEEPALIVE_CONTROL_POLICY,
+            &stop,
+            |_, _| {
+                recv_calls += 1;
+                -7 // timeout
+            },
+            |_, _| {
+                sleep_calls += 1;
+                true
+            },
+        );
+        assert!(res.is_err());
+        assert_eq!(recv_calls, RNDIS_KEEPALIVE_CONTROL_POLICY.max_attempts);
+        assert_eq!(
+            sleep_calls,
+            RNDIS_KEEPALIVE_CONTROL_POLICY.max_attempts - 1
+        );
+    }
+
+    #[test]
+    fn rndis_control_returns_ok_after_pending_and_stops_on_no_device() {
+        let stop = AtomicBool::new(false);
+        let mut attempt = 0usize;
+        let res = run_rndis_control_poll_loop(
+            RNDIS_KEEPALIVE_CONTROL_POLICY,
+            &stop,
+            |_, buf| {
+                attempt += 1;
+                if attempt == 1 {
+                    0 // pending
+                } else {
+                    let payload = [0x01u8, 0x00, 0x00, 0x80, 0x10, 0x00, 0x00, 0x00];
+                    buf[..payload.len()].copy_from_slice(&payload);
+                    payload.len() as i32
+                }
+            },
+            |_, _| true,
+        );
+        assert_eq!(
+            res.unwrap(),
+            vec![0x01u8, 0x00, 0x00, 0x80, 0x10, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(attempt, 2);
+
+        let mut no_dev_calls = 0usize;
+        let res2 = run_rndis_control_poll_loop(
+            RNDIS_INIT_CONTROL_POLICY,
+            &stop,
+            |_, _| {
+                no_dev_calls += 1;
+                LIBUSB_ERROR_NO_DEVICE
+            },
+            |_, _| true,
+        );
+        assert!(res2.is_err());
+        assert_eq!(no_dev_calls, 1);
     }
 }

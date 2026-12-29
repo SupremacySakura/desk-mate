@@ -50,7 +50,7 @@
 | B7B-02 | Windows 发布流下载 `llvm-mingw` 无 SHA-256 校验且与远程构建机漂移 | **P1** / 高可信风险 | `.github/workflows/release-windows.yml:57-64`, `scripts/build-windows-remote.sh:28` | 已通过 GitHub Releases API 实测核验并固定 `llvm-mingw-20261215` SHA-256（远程构建机 `20261117` 升级另择维护窗） | 已关闭 |
 | B7B-03 | macOS `UpdateManager.swift` 未校验 HTTP 重定向与 `github.com` 仓库路径前缀 | **P1** / 高可信风险 | `apps/macos-host/Sources/UpdateManager.swift:721,1037-1046,1182-1192` | 已加 `RedirectGuardDelegate`、路径穿越/仓库前缀校验与 18 项安全单测（`macOS test & app-test` 通过） | 已关闭 |
 | B7B-04 | 缺少 Android 正式包 / HarmonyOS HAP / `update-manifest.json` 自动化校验流程 | **P1** / 高可信风险 | `.github/workflows/`, `release-checklist.md` | Phase 6 补齐校验流与发布指引 | 待修复 |
-| P2-汇总 | Wave 2B 修复 6 项高优 P2；**Wave 3A 修复 21 项连接与恢复 P2**（`B1-05/08/09/10/11`、`B2-05/09`、`B3-05/06/07`、`B4-07/08/09/10/11`、`B5-06/07/11`、`B6-07/08/11`，覆盖 `#41/#70/#72/#73` 全部代码残余）；其余性能/体验/工程 P2 见 [Phase 1 体检归档](audits/phase1-v2.5.2.md) | **P2** / 见归档 | 见 [Phase 1 体检归档](audits/phase1-v2.5.2.md) | 进入 Phase 4（性能与锁竞争治理）与 Phase 5–6（UI 体验与工程收尾） | 进行中 |
+| P2-汇总 | Wave 2B 修复 6 项、Wave 3A 修复 21 项；**Wave 4A 修复 13 项性能/锁安全/工程加固项**（`B1-07`、`B2-06/07`、`B3-08/09/10/11`、`B4-13`、`B7B-05/06/09/11` + `deskmate-platform` clippy 零告警）；剩余 UI/体验/收尾 P2 聚焦 `B5-10`、`B7A-02`、`B7A-04`、`B7B-12` 等 | **P2** / 见归档 | 见 [Phase 1 体检归档](audits/phase1-v2.5.2.md) | 进入 Phase 5–6（四端 UI 体验走查与工程收尾 · Wave 5A） | 进行中 |
 
 ## 访谈已查证的待办线索
 

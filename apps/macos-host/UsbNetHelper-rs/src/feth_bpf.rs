@@ -13,7 +13,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 
 const IFCONFIG_PATH: &str = "/sbin/ifconfig";
 const IPCONFIG_PATH: &str = "/usr/sbin/ipconfig";
@@ -184,11 +184,46 @@ fn collect_active_non_feth_subnets() -> Vec<Ipv4Subnet> {
     subnets
 }
 
+fn write_frame_shared(bpf_fd: &RwLock<c_int>, ethernet_frame: &[u8]) -> bool {
+    if !(MIN_ETHERNET_FRAME_SIZE..=MAX_ETHERNET_FRAME_SIZE).contains(&ethernet_frame.len()) {
+        return false;
+    }
+    let guard = bpf_fd.read().unwrap_or_else(|e| e.into_inner());
+    let fd = *guard;
+    if fd < 0 {
+        return false;
+    }
+    let n = unsafe {
+        sys::write(
+            fd,
+            ethernet_frame.as_ptr() as *const c_void,
+            ethernet_frame.len(),
+        )
+    };
+    n == ethernet_frame.len() as isize
+}
+
+/// Lightweight, cloneable write-side handle to the BPF descriptor.
+/// Acquires only a shared read lock on `bpf_fd` so `write_frame()` never blocks
+/// behind `FethBpfBridge::read_frames()` (`poll()`) or `ifconfig`/`ipconfig`
+/// subprocesses, while still synchronizing safely with `close()` to prevent
+/// descriptor-reuse races.
+#[derive(Clone)]
+pub struct BpfFrameWriter {
+    bpf_fd: Arc<RwLock<c_int>>,
+}
+
+impl BpfFrameWriter {
+    pub fn write_frame(&self, ethernet_frame: &[u8]) -> bool {
+        write_frame_shared(&self.bpf_fd, ethernet_frame)
+    }
+}
+
 pub struct FethBpfBridge {
     managed_interfaces_path: String,
     iface_name: String,
     peer_name: String,
-    bpf_fd: c_int,
+    bpf_fd: Arc<RwLock<c_int>>,
     bpf_read_buf: Vec<u8>,
     last_direct_ip: String,
     share_internet_active: AtomicBool,
@@ -206,10 +241,16 @@ impl FethBpfBridge {
             managed_interfaces_path,
             iface_name: String::new(),
             peer_name: String::new(),
-            bpf_fd: -1,
+            bpf_fd: Arc::new(RwLock::new(-1)),
             bpf_read_buf: Vec::new(),
             last_direct_ip: String::new(),
             share_internet_active: AtomicBool::new(false),
+        }
+    }
+
+    pub fn writer(&self) -> BpfFrameWriter {
+        BpfFrameWriter {
+            bpf_fd: Arc::clone(&self.bpf_fd),
         }
     }
 
@@ -324,7 +365,15 @@ impl FethBpfBridge {
         let _ = sys::ioctl_u32(fd, BIOCSSEESENT, &mut zero);
 
         sys::set_nonblocking(fd);
-        self.bpf_fd = fd;
+        {
+            let mut guard = self.bpf_fd.write().unwrap_or_else(|e| e.into_inner());
+            if *guard >= 0 {
+                unsafe {
+                    sys::close(*guard);
+                }
+            }
+            *guard = fd;
+        }
         self.bpf_read_buf = vec![0u8; chosen_len as usize];
         Ok(())
     }
@@ -380,11 +429,14 @@ impl FethBpfBridge {
     }
 
     pub fn close(&mut self) {
-        if self.bpf_fd >= 0 {
-            unsafe {
-                sys::close(self.bpf_fd);
+        {
+            let mut guard = self.bpf_fd.write().unwrap_or_else(|e| e.into_inner());
+            if *guard >= 0 {
+                unsafe {
+                    sys::close(*guard);
+                }
+                *guard = -1;
             }
-            self.bpf_fd = -1;
         }
         self.bpf_read_buf.clear();
 
@@ -523,30 +575,16 @@ impl FethBpfBridge {
         None
     }
 
-    pub fn write_frame(&self, ethernet_frame: &[u8]) -> bool {
-        if self.bpf_fd < 0
-            || !(MIN_ETHERNET_FRAME_SIZE..=MAX_ETHERNET_FRAME_SIZE).contains(&ethernet_frame.len())
-        {
-            return false;
-        }
-        let n = unsafe {
-            sys::write(
-                self.bpf_fd,
-                ethernet_frame.as_ptr() as *const c_void,
-                ethernet_frame.len(),
-            )
-        };
-        n == ethernet_frame.len() as isize
-    }
-
     /// Waits up to `timeout_ms` for incoming Ethernet frames via BPF.
     /// Returns `Ok(count)` on success or `Err(())` on fatal BPF error.
     pub fn read_frames(&mut self, timeout_ms: i32, frames_out: &mut Vec<Vec<u8>>) -> Result<usize, ()> {
         frames_out.clear();
-        if self.bpf_fd < 0 {
+        let guard = self.bpf_fd.read().unwrap_or_else(|e| e.into_inner());
+        let fd = *guard;
+        if fd < 0 {
             return Err(());
         }
-        let revents = match sys::poll_readable(self.bpf_fd, timeout_ms) {
+        let revents = match sys::poll_readable(fd, timeout_ms) {
             Ok(r) => r,
             Err(_) => return Err(()),
         };
@@ -563,7 +601,7 @@ impl FethBpfBridge {
         loop {
             let n = unsafe {
                 sys::read(
-                    self.bpf_fd,
+                    fd,
                     self.bpf_read_buf.as_mut_ptr() as *mut c_void,
                     self.bpf_read_buf.len(),
                 )
@@ -640,5 +678,94 @@ mod tests {
         assert!(!is_valid_feth_name("en0"));
         assert!(!is_valid_feth_name("feth0;rm"));
         assert!(!is_valid_feth_name("feth123456789"));
+    }
+
+    #[test]
+    fn writer_does_not_block_while_read_frames_polls() {
+        extern "C" {
+            fn pipe(fds: *mut c_int) -> c_int;
+        }
+        use std::sync::Barrier;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let mut fds = [-1 as c_int; 2];
+        assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+
+        let mut bridge = FethBpfBridge::new(String::new());
+        {
+            let mut guard = bridge.bpf_fd.write().unwrap();
+            *guard = read_fd;
+        }
+        bridge.bpf_read_buf = vec![0u8; 4096];
+        let writer = bridge.writer();
+        let barrier = Arc::new(Barrier::new(2));
+        let barrier_reader = Arc::clone(&barrier);
+
+        let reader_handle = thread::spawn(move || {
+            let mut frames = Vec::new();
+            barrier_reader.wait();
+            let _ = bridge.read_frames(250, &mut frames);
+            bridge.close();
+        });
+
+        barrier.wait();
+        thread::sleep(Duration::from_millis(25));
+        let frame = vec![0xAAu8; MIN_ETHERNET_FRAME_SIZE];
+        let started = Instant::now();
+        // `read_fd` is read-only so write() fails quickly with EBADF, proving
+        // the writer handle did not block on read_frames()'s 250ms poll().
+        let _ = writer.write_frame(&frame);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "writer blocked during read_frames poll: {:?}",
+            elapsed
+        );
+
+        reader_handle.join().unwrap();
+        // After close(), writer must return false safely without reusing closed fd.
+        assert!(!writer.write_frame(&frame));
+        unsafe {
+            sys::close(write_fd);
+        }
+    }
+
+    #[test]
+    fn writer_writes_frame_and_close_invalidates() {
+        extern "C" {
+            fn pipe(fds: *mut c_int) -> c_int;
+        }
+
+        let mut fds = [-1 as c_int; 2];
+        assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+
+        let mut bridge = FethBpfBridge::new(String::new());
+        {
+            let mut guard = bridge.bpf_fd.write().unwrap();
+            *guard = write_fd;
+        }
+        let writer = bridge.writer();
+
+        let mut frame = vec![0x5Au8; MIN_ETHERNET_FRAME_SIZE];
+        frame[0] = 0x11;
+        frame[1] = 0x22;
+        assert!(writer.write_frame(&frame));
+
+        let mut out = vec![0u8; MIN_ETHERNET_FRAME_SIZE];
+        let n = unsafe { sys::read(read_fd, out.as_mut_ptr() as *mut c_void, out.len()) };
+        assert_eq!(n, MIN_ETHERNET_FRAME_SIZE as isize);
+        assert_eq!(out, frame);
+
+        // Closing the bridge invalidates cloned writers.
+        bridge.close();
+        assert!(!writer.write_frame(&frame));
+        unsafe {
+            sys::close(read_fd);
+        }
     }
 }

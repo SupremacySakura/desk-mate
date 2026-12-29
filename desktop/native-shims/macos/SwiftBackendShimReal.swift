@@ -276,6 +276,7 @@ private final class EmbeddedMacBackend {
             guard let ctrl = self?.controller else { return }
             ctrl.refreshSnapshotFromBridge()
             ctrl.refreshPermissions(force: true)
+            ctrl.invalidateDiagnosticReport()
             ctrl.syncWindow()
             let logRev = ctrl.diagnosticLogRevision()
             let needFlushLogs: Bool
@@ -372,6 +373,25 @@ private final class EmbeddedMacBackend {
 
         case "display.refresh", "displays.refresh":
             return requestRefresh()
+
+        case "diagnostics.refresh":
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let ctrl = self.controller else { return }
+                self.lock.lock()
+                let prevRev = self.revision
+                self.lock.unlock()
+                ctrl.refreshSnapshotFromBridge()
+                ctrl.refreshPermissions(force: true)
+                ctrl.invalidateDiagnosticReport()
+                ctrl.syncWindow()
+                self.lock.lock()
+                let revUnchanged = (self.revision == prevRev)
+                self.lock.unlock()
+                if revUnchanged {
+                    self.storeSnapshot(ctrl.windowModel.state, notifyDirty: true)
+                }
+            }
+            return DmHostStatus(DM_HOST_OK)
 
         case "display.set_auto_virtual":
             guard let enabled = parsed["enabled"] as? Bool else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }

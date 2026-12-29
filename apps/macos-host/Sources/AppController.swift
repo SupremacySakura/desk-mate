@@ -196,6 +196,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var lastLoggedSnapshotDecodeError: String?
     let diagnosticLogBuffer = DiagnosticLogBuffer()
     var fatalError: String?
+    var embeddedMode = false
+    var cachedDiagnosticReport = ""
+    var diagnosticReportDirty = true
+    var lastDiagnosticSignature: DiagnosticReportSignature?
+    let pairedDeviceScanQueue = DispatchQueue(label: "com.deskmate.paired-device-scan", qos: .utility)
+    var pairedDeviceScanInFlight = false
+    var pairedDeviceScanPending = false
+    var isEmbeddedStopping = false
     var lastReportTick = Date()
     var cachedScreenPermission = CGPreflightScreenCaptureAccess()
     var cachedAXPermission = AXIsProcessTrusted()
@@ -286,6 +294,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func diagnosticLogRevision() -> UInt64 {
         diagnosticLogBuffer.currentRevision()
+    }
+
+    func invalidateDiagnosticReport() {
+        diagnosticReportDirty = true
     }
 
     func refreshPermissions(force: Bool = false) {
@@ -672,6 +684,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         guard !terminationPending else { return .terminateLater }
         terminationPending = true
+        isEmbeddedStopping = true
+        pairedDeviceScanPending = false
         performanceMonitorController?.shutdown()
         syncPowerKeepAlive()
         powerKeepAlive.release()

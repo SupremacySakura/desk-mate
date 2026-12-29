@@ -423,7 +423,7 @@ impl AppState {
             status_guidance: "打开设备上的桌伴副屏，再接上 USB 数据线。".to_string(),
             status_badge: "未连接".to_string(),
             service_running: true,
-            app_version: "2.1.0".to_string(),
+            app_version: "2.5.2".to_string(),
             update_phase: UpdatePhase::Idle,
             host_restart_requested: false,
             windows_drivers: Default::default(),

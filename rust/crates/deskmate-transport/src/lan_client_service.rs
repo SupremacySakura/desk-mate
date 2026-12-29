@@ -873,7 +873,7 @@ impl LanClientSession {
     }
 
     fn set_error(&self, err: LanClientError, detail: impl Into<String>) {
-        let mut s = self.stats.lock().unwrap();
+        let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
         s.last_error = err;
         s.last_error_detail = detail.into();
     }
@@ -891,7 +891,7 @@ impl LanClientSession {
             eprintln!("[deskmate-lan-client] {msg}");
             self.trust_persist_failures = self.trust_persist_failures.saturating_add(1);
             self.last_trust_persist_error = msg.clone();
-            let mut s = self.stats.lock().unwrap();
+            let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
             s.trust_persist_failures = self.trust_persist_failures;
             s.last_trust_persist_error = msg;
         }
@@ -900,10 +900,20 @@ impl LanClientSession {
     /// Thread-safe non-destructive interrupt waking blocked socket I/O.
     pub fn interrupt(&self) {
         self.interrupted.store(true, Ordering::Release);
-        if let Some(stream) = self.active_tcp_shutdown.lock().unwrap().as_ref() {
+        if let Some(stream) = self
+            .active_tcp_shutdown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             let _ = stream.shutdown(Shutdown::Both);
         }
-        if let Some(udp) = self.active_udp.lock().unwrap().as_ref() {
+        if let Some(udp) = self
+            .active_udp
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             udp.shutdown_for_interrupt();
         }
     }
@@ -1030,14 +1040,26 @@ impl LanClientSession {
                 return LanClientError::ConnectFailed;
             }
         };
-        *self.active_tcp_handle.lock().unwrap() = tcp.raw_handle();
-        *self.active_tcp_shutdown.lock().unwrap() = tcp.try_clone_stream().ok();
+        *self
+            .active_tcp_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = tcp.raw_handle();
+        *self
+            .active_tcp_shutdown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = tcp.try_clone_stream().ok();
 
         let mut eph_priv = [0u8; 32];
         let mut rand_nonce = [0u8; 32];
         if fill_os_random(&mut eph_priv).is_err() || fill_os_random(&mut rand_nonce).is_err() {
-            *self.active_tcp_shutdown.lock().unwrap() = None;
-            *self.active_tcp_handle.lock().unwrap() = INVALID_RAW_SOCKET;
+            *self
+                .active_tcp_shutdown
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *self
+                .active_tcp_handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = INVALID_RAW_SOCKET;
             tcp.cancel();
             self.set_error(LanClientError::IoError, "rng_failed");
             return LanClientError::IoError;
@@ -1090,8 +1112,14 @@ impl LanClientSession {
         while hs.state() != LanHandshakeState::Completed && hs.state() != LanHandshakeState::Failed
         {
             if is_cancelled() {
-                *self.active_tcp_shutdown.lock().unwrap() = None;
-                *self.active_tcp_handle.lock().unwrap() = INVALID_RAW_SOCKET;
+                *self
+                    .active_tcp_shutdown
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                *self
+                    .active_tcp_handle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = INVALID_RAW_SOCKET;
                 tcp.cancel();
                 self.set_error(LanClientError::Cancelled, "cancelled");
                 return LanClientError::Cancelled;
@@ -1104,8 +1132,14 @@ impl LanClientSession {
                 break;
             }
             if Instant::now() >= deadline {
-                *self.active_tcp_shutdown.lock().unwrap() = None;
-                *self.active_tcp_handle.lock().unwrap() = INVALID_RAW_SOCKET;
+                *self
+                    .active_tcp_shutdown
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                *self
+                    .active_tcp_handle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = INVALID_RAW_SOCKET;
                 tcp.cancel();
                 self.set_error(LanClientError::HandshakeTimeout, "handshake_timeout");
                 return LanClientError::HandshakeTimeout;
@@ -1115,8 +1149,14 @@ impl LanClientSession {
 
         if hs.state() != LanHandshakeState::Completed {
             let hs_err = hs.error();
-            *self.active_tcp_shutdown.lock().unwrap() = None;
-            *self.active_tcp_handle.lock().unwrap() = INVALID_RAW_SOCKET;
+            *self
+                .active_tcp_shutdown
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *self
+                .active_tcp_handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = INVALID_RAW_SOCKET;
             tcp.cancel();
             if is_cancelled() {
                 self.set_error(LanClientError::Cancelled, "cancelled");
@@ -1141,15 +1181,27 @@ impl LanClientSession {
         }
 
         let Some(keys) = hs.session_keys().cloned() else {
-            *self.active_tcp_shutdown.lock().unwrap() = None;
-            *self.active_tcp_handle.lock().unwrap() = INVALID_RAW_SOCKET;
+            *self
+                .active_tcp_shutdown
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *self
+                .active_tcp_handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = INVALID_RAW_SOCKET;
             tcp.cancel();
             self.set_error(LanClientError::HandshakeFailed, "missing_session_keys");
             return LanClientError::HandshakeFailed;
         };
         if !expected_fp.is_empty() && !keys.peer.fingerprint.eq_ignore_ascii_case(&expected_fp) {
-            *self.active_tcp_shutdown.lock().unwrap() = None;
-            *self.active_tcp_handle.lock().unwrap() = INVALID_RAW_SOCKET;
+            *self
+                .active_tcp_shutdown
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *self
+                .active_tcp_handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = INVALID_RAW_SOCKET;
             tcp.cancel();
             self.set_error(LanClientError::FingerprintMismatch, "fingerprint_mismatch");
             return LanClientError::FingerprintMismatch;
@@ -1182,11 +1234,17 @@ impl LanClientSession {
 
         self.tcp_rx_counter = Some(encrypted_io.inner().bytes_read_counter());
         self.tcp_tx_counter = Some(encrypted_io.inner().bytes_written_counter());
-        *self.active_tcp_handle.lock().unwrap() = encrypted_io.inner().raw_handle();
-        *self.active_udp_handle.lock().unwrap() = udp_sock
+        *self
+            .active_tcp_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = encrypted_io.inner().raw_handle();
+        *self
+            .active_udp_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = udp_sock
             .as_ref()
             .map_or(INVALID_RAW_SOCKET, |s| s.raw_handle());
-        *self.active_udp.lock().unwrap() = udp_sock.clone();
+        *self.active_udp.lock().unwrap_or_else(|e| e.into_inner()) = udp_sock.clone();
         let local_udp_port = udp_sock
             .as_ref()
             .and_then(|s| s.local_addr().ok())
@@ -1236,7 +1294,7 @@ impl LanClientSession {
         self.session_recovery_gated.store(false, Ordering::Release);
 
         {
-            let mut m = self.media.lock().unwrap();
+            let mut m = self.media.lock().unwrap_or_else(|e| e.into_inner());
             m.reassembler = None;
             m.audio_receiver = None;
             m.async_ready_frames.clear();
@@ -1247,7 +1305,7 @@ impl LanClientSession {
             m.udp_renegotiate_successes = 0;
         }
         {
-            let mut s = self.stats.lock().unwrap();
+            let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
             *s = LanClientStats {
                 connected: true,
                 is_usb_ip: self.is_usb_ip,
@@ -1272,10 +1330,19 @@ impl LanClientSession {
             udp.shutdown_for_interrupt();
         }
         self.stop_udp_rx_thread();
-        *self.active_tcp_shutdown.lock().unwrap() = None;
-        *self.active_udp.lock().unwrap() = None;
-        *self.active_tcp_handle.lock().unwrap() = INVALID_RAW_SOCKET;
-        *self.active_udp_handle.lock().unwrap() = INVALID_RAW_SOCKET;
+        *self
+            .active_tcp_shutdown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self.active_udp.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .active_tcp_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = INVALID_RAW_SOCKET;
+        *self
+            .active_udp_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = INVALID_RAW_SOCKET;
         self.tcp_rx_counter = None;
         self.tcp_tx_counter = None;
         self.connected = false;
@@ -1306,14 +1373,14 @@ impl LanClientSession {
         }
         self.udp = None;
         secure_zero(&mut self.udp_key);
-        let mut m = self.media.lock().unwrap();
+        let mut m = self.media.lock().unwrap_or_else(|e| e.into_inner());
         m.reassembler = None;
         m.audio_receiver = None;
         m.async_ready_frames.clear();
         m.received_udp_audio.clear();
         m.win_rx_bytes = 0;
         m.received_any_udp = false;
-        let mut s = self.stats.lock().unwrap();
+        let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
         s.connected = false;
         s.udp_active = false;
         s.udp_audio_active = false;
@@ -1336,12 +1403,18 @@ impl LanClientSession {
 
     #[must_use]
     pub fn tcp_raw_handle(&self) -> RawSocketHandle {
-        *self.active_tcp_handle.lock().unwrap()
+        *self
+            .active_tcp_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     #[must_use]
     pub fn udp_raw_handle(&self) -> RawSocketHandle {
-        *self.active_udp_handle.lock().unwrap()
+        *self
+            .active_udp_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn prepare_trusted_reconnect(&self, req: &mut LanConnectRequest) -> bool {
@@ -1362,8 +1435,14 @@ impl LanClientSession {
 
     pub fn take_encrypted_io(&mut self) -> Option<EncryptedByteIo<TcpByteIo>> {
         let enc = self.encrypted_io.take()?;
-        *self.active_tcp_shutdown.lock().unwrap() = None;
-        *self.active_tcp_handle.lock().unwrap() = INVALID_RAW_SOCKET;
+        *self
+            .active_tcp_shutdown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .active_tcp_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = INVALID_RAW_SOCKET;
         Some(enc)
     }
 
@@ -1430,7 +1509,7 @@ impl LanClientSession {
         self.udp_renegotiate_attempts = 0;
         self.pending_self_fallback_acks = 0;
         self.renegotiate_earliest_us = 0;
-        let mut m = self.media.lock().unwrap();
+        let mut m = self.media.lock().unwrap_or_else(|e| e.into_inner());
         m.renegotiate_in_flight = false;
         m.udp_renegotiate_successes = 0;
     }
@@ -1512,7 +1591,7 @@ impl LanClientSession {
         );
         let ok = session.send_lan_video_config(&msg) == SessionCommandStatus::Ok;
         if ok {
-            let mut s = self.stats.lock().unwrap();
+            let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
             s.desired_video_stream_id = video_stream_id;
             s.video_config_acked = false;
         }
@@ -1559,7 +1638,7 @@ impl LanClientSession {
             self.config_retries_sent = 0;
             self.config_ack_received = false;
             self.last_config_sent_us = 0;
-            let mut s = self.stats.lock().unwrap();
+            let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
             s.desired_video_stream_id = video_stream_id;
             s.acked_video_stream_id = 0;
             s.video_config_retries = 0;
@@ -1567,7 +1646,11 @@ impl LanClientSession {
         } else if (self.config_ack_received
             && self.acked_config_stream_id == video_stream_id
             && self.acked_config_key_epoch == key_epoch)
-            || self.media.lock().unwrap().renegotiate_in_flight
+            || self
+                .media
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .renegotiate_in_flight
         {
             return false;
         } else if self.config_in_flight {
@@ -1583,7 +1666,10 @@ impl LanClientSession {
         let ok = self.send_video_config(session, video_stream_id, key_epoch);
         if ok {
             self.last_config_sent_us = now_us;
-            self.stats.lock().unwrap().video_config_retries = self.config_retries_sent;
+            self.stats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .video_config_retries = self.config_retries_sent;
         }
         ok
     }
@@ -1645,7 +1731,7 @@ impl LanClientSession {
             self.legacy_udp_keyframe_for_request = None;
             self.udp_audio_active_flag.store(false, Ordering::Release);
             self.async_idr_needed.store(false, Ordering::Release);
-            let mut m = self.media.lock().unwrap();
+            let mut m = self.media.lock().unwrap_or_else(|e| e.into_inner());
             if !is_self_fallback_echo {
                 m.renegotiate_in_flight = false;
             }
@@ -1673,7 +1759,7 @@ impl LanClientSession {
             if stream_changed {
                 self.async_idr_needed.store(false, Ordering::Release);
             }
-            let mut m = self.media.lock().unwrap();
+            let mut m = self.media.lock().unwrap_or_else(|e| e.into_inner());
             let stream_id = ack.video_stream_id.max(1);
             let mut reasm = LanVideoReassembler::new(
                 self.udp_key,
@@ -1705,7 +1791,7 @@ impl LanClientSession {
             self.send_udp_bind_burst();
         }
 
-        let mut s = self.stats.lock().unwrap();
+        let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
         if should_reset_stats {
             Self::reset_stream_stats_locked(&mut s);
         }
@@ -1756,7 +1842,7 @@ impl LanClientSession {
             }
         }
         if send_errors > 0 {
-            let mut s = self.stats.lock().unwrap();
+            let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
             s.udp_bind_send_errors = s.udp_bind_send_errors.saturating_add(send_errors);
             if let Some(detail) = last_err_detail {
                 s.last_error = LanClientError::IoError;
@@ -1785,7 +1871,7 @@ impl LanClientSession {
         }
         if let Some(ref arx) = m.audio_receiver {
             let ast = arx.stats();
-            let mut s = stats.lock().unwrap();
+            let mut s = stats.lock().unwrap_or_else(|e| e.into_inner());
             s.udp_audio_received = ast.emitted_frames;
             s.udp_audio_recovered = ast.recovered_frames;
             s.udp_audio_active = audio_active_flag.load(Ordering::Acquire);
@@ -1817,7 +1903,7 @@ impl LanClientSession {
         let audio_cb;
 
         {
-            let mut m = media.lock().unwrap();
+            let mut m = media.lock().unwrap_or_else(|e| e.into_inner());
             let mut datagrams_rx = 0u64;
             let mut renegotiation_succeeded = false;
             for _ in 0..256 {
@@ -1908,7 +1994,7 @@ impl LanClientSession {
                 }
             }
             if datagrams_rx > 0 || expired_or_held_update || renegotiation_succeeded {
-                let mut s = stats.lock().unwrap();
+                let mut s = stats.lock().unwrap_or_else(|e| e.into_inner());
                 s.udp_datagrams_received = s.udp_datagrams_received.saturating_add(datagrams_rx);
                 if let Some(ref reasm) = m.reassembler {
                     let ts = reasm.stats();
@@ -2007,7 +2093,7 @@ impl LanClientSession {
         }
 
         let received_any_udp = {
-            let mut m = self.media.lock().unwrap();
+            let mut m = self.media.lock().unwrap_or_else(|e| e.into_inner());
             while let Some(frame) = m.async_ready_frames.pop_front() {
                 out.udp_frames.push(frame);
             }
@@ -2047,7 +2133,7 @@ impl LanClientSession {
                 }
                 self.pending_self_fallback_acks = self.pending_self_fallback_acks.saturating_add(1);
                 let reneg_successes = {
-                    let mut m = self.media.lock().unwrap();
+                    let mut m = self.media.lock().unwrap_or_else(|e| e.into_inner());
                     m.renegotiate_in_flight = false;
                     m.reassembler = None;
                     m.audio_receiver = None;
@@ -2057,7 +2143,7 @@ impl LanClientSession {
                     m.received_any_udp = false;
                     m.udp_renegotiate_successes
                 };
-                let mut s = self.stats.lock().unwrap();
+                let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
                 Self::reset_stream_stats_locked(&mut s);
                 s.udp_active = false;
                 s.fallback_tcp = true;
@@ -2081,7 +2167,7 @@ impl LanClientSession {
                 now_us.saturating_sub(self.last_feedback_us).max(1)
             };
             self.last_feedback_us = now_us;
-            let mut m = self.media.lock().unwrap();
+            let mut m = self.media.lock().unwrap_or_else(|e| e.into_inner());
             let rx_bytes = m.win_rx_bytes;
             m.win_rx_bytes = 0;
             let elapsed_ms = (elapsed_us / 1000).max(1);
@@ -2089,7 +2175,7 @@ impl LanClientSession {
             if let Some(ref mut reasm) = m.reassembler {
                 if reasm.has_window_samples() {
                     let fb = reasm.take_window_feedback(rtt_us, rx_kbps);
-                    let mut s = self.stats.lock().unwrap();
+                    let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
                     s.rtt_us = fb.rtt_us;
                     s.jitter_us = fb.jitter_us;
                     s.loss_ppm = fb.loss_ppm;
@@ -2128,7 +2214,12 @@ impl LanClientSession {
             {
                 self.last_tcp_video_seq = Some(tcp.header.seq);
                 self.renegotiate_seen_tcp_frame = true;
-                if let Some(ref mut reasm) = self.media.lock().unwrap().reassembler {
+                if let Some(ref mut reasm) = self
+                    .media
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .reassembler
+                {
                     reasm.note_tcp_frame();
                 }
             }
@@ -2181,7 +2272,7 @@ impl LanClientSession {
                 let msg = self.build_video_config_request(stream_id, self.key_epoch, true);
                 if session.send_lan_video_config(&msg) == SessionCommandStatus::Ok {
                     self.last_config_sent_us = now_us;
-                    let mut s = self.stats.lock().unwrap();
+                    let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
                     s.desired_video_stream_id = stream_id;
                     s.video_config_acked = false;
                 } else {
@@ -2198,7 +2289,11 @@ impl LanClientSession {
             && self.video_stream_id != 0
             && self.renegotiate_seen_tcp_frame
             && now_us >= self.renegotiate_earliest_us
-            && !self.media.lock().unwrap().renegotiate_in_flight;
+            && !self
+                .media
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .renegotiate_in_flight;
         if try_renegotiate
             && self.send_video_config_inner(session, self.video_stream_id, self.key_epoch, true)
         {
@@ -2206,11 +2301,11 @@ impl LanClientSession {
             self.udp_renegotiate_attempts = self.udp_renegotiate_attempts.saturating_add(1);
             self.renegotiate_seen_tcp_frame = false;
             let reneg_successes = {
-                let mut m = self.media.lock().unwrap();
+                let mut m = self.media.lock().unwrap_or_else(|e| e.into_inner());
                 m.renegotiate_in_flight = true;
                 m.udp_renegotiate_successes
             };
-            let mut s = self.stats.lock().unwrap();
+            let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
             self.sync_renegotiation_stats_locked(&mut s, reneg_successes);
         }
 
@@ -2233,7 +2328,7 @@ impl LanClientSession {
             return;
         };
         {
-            let mut m = self.media.lock().unwrap();
+            let mut m = self.media.lock().unwrap_or_else(|e| e.into_inner());
             m.async_ready_frames.clear();
         }
         self.async_idr_needed.store(false, Ordering::Release);
@@ -2276,7 +2371,7 @@ impl LanClientSession {
                     let mut direct_held = Vec::new();
                     let mut need_wake = false;
                     let audio_cb = {
-                        let mut m = media.lock().unwrap();
+                        let mut m = media.lock().unwrap_or_else(|e| e.into_inner());
                         let mut have_frame_stats = false;
                         let mut batch_requests_idr = false;
                         if let Some(ref mut reasm) = m.reassembler {
@@ -2323,7 +2418,7 @@ impl LanClientSession {
                         if have_frame_stats {
                             if let Some(ref reasm) = m.reassembler {
                                 let ts = reasm.stats();
-                                let mut s = stats.lock().unwrap();
+                                let mut s = stats.lock().unwrap_or_else(|e| e.into_inner());
                                 s.udp_frames_completed = ts.completed_frames;
                                 s.fec_recovered_frames = ts.fec_recovered_frames;
                                 s.unrecoverable_frames = ts.unrecoverable_frames;
@@ -2377,17 +2472,20 @@ impl LanClientSession {
         if self.fallback_tcp && self.recoverable_udp_fallback {
             self.renegotiate_seen_tcp_frame = true;
         }
-        let mut s = self.stats.lock().unwrap();
+        let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
         s.tcp_fallback_frames = s.tcp_fallback_frames.saturating_add(1);
         s.tcp_video_frames = s.tcp_video_frames.saturating_add(1);
     }
 
     pub fn set_udp_audio_callback(&self, cb: Option<AudioCallback>) {
-        self.media.lock().unwrap().udp_audio_callback = cb;
+        self.media
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .udp_audio_callback = cb;
     }
 
     pub fn take_udp_audio_frames(&self) -> Vec<ReceivedAudioFrame> {
-        let mut m = self.media.lock().unwrap();
+        let mut m = self.media.lock().unwrap_or_else(|e| e.into_inner());
         m.received_udp_audio.drain(..).collect()
     }
 
@@ -2398,7 +2496,7 @@ impl LanClientSession {
 
     #[must_use]
     pub fn stats(&self) -> LanClientStats {
-        let mut s = self.stats.lock().unwrap().clone();
+        let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(ref enc) = self.encrypted_io {
             s.tcp_total_bytes_received = enc.inner().bytes_read();
             s.tcp_total_bytes_sent = enc.inner().bytes_written();
@@ -2411,7 +2509,11 @@ impl LanClientSession {
             }
         }
         s.udp_renegotiate_attempts = u32::from(self.udp_renegotiate_attempts);
-        s.udp_renegotiate_successes = self.media.lock().unwrap().udp_renegotiate_successes;
+        s.udp_renegotiate_successes = self
+            .media
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .udp_renegotiate_successes;
         s.udp_fallback_recoverable = self.recoverable_udp_fallback;
         s
     }

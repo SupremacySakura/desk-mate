@@ -41,13 +41,13 @@ jobs:
           components: clippy
 
       - name: Run desktop-core clippy
-        run: cargo clippy --manifest-path desktop-core/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path desktop-core/Cargo.toml --all-targets -- -D warnings
 
       - name: Run Rust workspace tests and C ABI/facade C++ tests
         run: make test
 
       - name: Run desktop-core tests
-        run: cargo test --manifest-path desktop-core/Cargo.toml
+        run: cargo test --locked --manifest-path desktop-core/Cargo.toml
 
       - name: Run pure-Java Android logic tests
         run: bash apps/android-client/tests/run_java_tests.sh

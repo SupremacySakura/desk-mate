@@ -96,7 +96,7 @@ impl DisplayCaptureBackend for MockHostBackend {
             .try_send(HostBackendEvent::DisplaysChanged(self.displays.clone()));
         let _ = self
             .tx
-            .try_send(HostBackendEvent::PerfSample(PerfSample::synthetic(t)));
+            .try_send(HostBackendEvent::PerfSample(Box::new(PerfSample::synthetic(t))));
         let _ = self.tx.try_send(HostBackendEvent::StateDirty {
             revision: rev as u32,
         });

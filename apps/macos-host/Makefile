@@ -62,6 +62,7 @@ WINDOW_SNAPBACK_TEST := $(OBJ_DIR)/window-snapback-test
 LAN_BRIDGE_TEST := $(OBJ_DIR)/lan-bridge-test
 TEXT_INPUT_TEST := $(OBJ_DIR)/text-input-test
 UPDATE_MANAGER_TEST := $(OBJ_DIR)/update-manager-test
+DIAGNOSTIC_REPORT_POLICY_TEST := $(OBJ_DIR)/diagnostic-report-policy-test
 
 INPUT_TEST_SOURCES := \
 	$(ROOT)/Sources/TouchInputMode.swift \
@@ -175,7 +176,7 @@ $(DESKTOP_CORE_LIB): $(DESKTOP_CORE_SOURCES) | $(OBJ_DIR)
 	@printf 'Building %s (%s)\n' "$@" "$(RUST_TARGET)"
 	@MACOSX_DEPLOYMENT_TARGET="$(MIN_MACOS_VERSION)" \
 		CARGO_TARGET_DIR="$(DESKTOP_CORE_TARGET_DIR)" \
-		"$(CARGO)" build --release --manifest-path "$(DESKTOP_CORE_DIR)/Cargo.toml" --target "$(RUST_TARGET)"
+		"$(CARGO)" build --locked --release --manifest-path "$(DESKTOP_CORE_DIR)/Cargo.toml" --target "$(RUST_TARGET)"
 
 $(RUST_CABI_LIB): $(RUST_CABI_SOURCES) | $(OBJ_DIR)
 	@printf 'Building %s (%s)\n' "$@" "$(RUST_TARGET)"
@@ -188,7 +189,7 @@ $(USB_NET_HELPER_BIN): $(USB_NET_HELPER_SOURCES) | $(OBJ_DIR)
 	@MACOSX_DEPLOYMENT_TARGET="$(MIN_MACOS_VERSION)" \
 		LIBUSB_PREFIX="$(LIBUSB_PREFIX)" \
 		CARGO_TARGET_DIR="$(USB_NET_HELPER_TARGET_DIR)" \
-		"$(CARGO)" build --release --manifest-path "$(USB_NET_HELPER_DIR)/Cargo.toml" --target "$(RUST_TARGET)"
+		"$(CARGO)" build --locked --release --manifest-path "$(USB_NET_HELPER_DIR)/Cargo.toml" --target "$(RUST_TARGET)"
 	@cp -f "$(USB_NET_HELPER_BUILT_BIN)" "$@"
 	@chmod 755 "$@"
 	@linked="$$(otool -L "$@" | awk '/libusb-1\.0.*\.dylib/{print $$1; exit}')"; \
@@ -398,9 +399,12 @@ $(UPDATE_MANAGER_TEST): $(ROOT)/tests/update_manager_test.swift $(ROOT)/Sources/
 		-parse-as-library -o "$@" \
 		"$(ROOT)/Sources/UpdateManager.swift" "$<"
 
-test: $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MULTI_FINGER_GESTURE_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST) $(VIRTUAL_MIC_DRIVER_TEST) $(USB_NET_HELPER_INSTALL_TEST) $(IDLE_FRAME_PACER_TEST) $(HDR10_PIPELINE_TEST) $(DOCK_POWER_POLICY_TEST) $(TOUCH_BAR_ACTION_ROUTER_TEST) $(TOUCH_BAR_LYRICS_TEST) $(AUDIO_CAPTURE_PACKETIZER_TEST) $(WINDOW_SNAPBACK_TEST) $(LAN_BRIDGE_TEST) $(TEXT_INPUT_TEST) $(UPDATE_MANAGER_TEST)
-	@CARGO_TARGET_DIR="$(DESKTOP_CORE_TARGET_DIR)" "$(CARGO)" test --manifest-path "$(DESKTOP_CORE_DIR)/Cargo.toml" --target "$(RUST_TARGET)"
-	@LIBUSB_PREFIX="$(LIBUSB_PREFIX)" CARGO_TARGET_DIR="$(USB_NET_HELPER_TARGET_DIR)" "$(CARGO)" test --manifest-path "$(USB_NET_HELPER_DIR)/Cargo.toml" --target "$(RUST_TARGET)"
+$(DIAGNOSTIC_REPORT_POLICY_TEST): $(ROOT)/tests/diagnostic_report_policy_test.swift $(ROOT)/Sources/DiagnosticReportPolicy.swift | $(OBJ_DIR)
+	@$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 -parse-as-library $^ -o "$@"
+
+test: $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MULTI_FINGER_GESTURE_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST) $(VIRTUAL_MIC_DRIVER_TEST) $(USB_NET_HELPER_INSTALL_TEST) $(IDLE_FRAME_PACER_TEST) $(HDR10_PIPELINE_TEST) $(DOCK_POWER_POLICY_TEST) $(TOUCH_BAR_ACTION_ROUTER_TEST) $(TOUCH_BAR_LYRICS_TEST) $(AUDIO_CAPTURE_PACKETIZER_TEST) $(WINDOW_SNAPBACK_TEST) $(LAN_BRIDGE_TEST) $(TEXT_INPUT_TEST) $(UPDATE_MANAGER_TEST) $(DIAGNOSTIC_REPORT_POLICY_TEST)
+	@CARGO_TARGET_DIR="$(DESKTOP_CORE_TARGET_DIR)" "$(CARGO)" test --locked --manifest-path "$(DESKTOP_CORE_DIR)/Cargo.toml" --target "$(RUST_TARGET)"
+	@LIBUSB_PREFIX="$(LIBUSB_PREFIX)" CARGO_TARGET_DIR="$(USB_NET_HELPER_TARGET_DIR)" "$(CARGO)" test --locked --manifest-path "$(USB_NET_HELPER_DIR)/Cargo.toml" --target "$(RUST_TARGET)"
 	@"$(USB_BYTE_IO_TEST)"
 	@"$(LAN_BRIDGE_TEST)"
 	@"$(TRACKPAD_KEYBOARD_TEST)"
@@ -419,6 +423,7 @@ test: $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MULTI_FI
 	@"$(WINDOW_SNAPBACK_TEST)"
 	@"$(TEXT_INPUT_TEST)"
 	@"$(UPDATE_MANAGER_TEST)"
+	@"$(DIAGNOSTIC_REPORT_POLICY_TEST)"
 
 list-displays: app
 	@"$(BIN)" --list-displays

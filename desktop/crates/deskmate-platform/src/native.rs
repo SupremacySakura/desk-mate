@@ -57,7 +57,7 @@ unsafe extern "C" fn host_event_trampoline(event: *const DmHostEvent, user_data:
                     loss_pct: ev.perf.loss_pct,
                     ..PerfSample::default()
                 };
-                let _ = ctx.tx.try_send(HostBackendEvent::PerfSample(sample));
+                let _ = ctx.tx.try_send(HostBackendEvent::PerfSample(Box::new(sample)));
             }
             DM_HOST_EVENT_STATE_DIRTY => {
                 let _ = ctx

@@ -7,6 +7,7 @@
 #include "deskmate/platform/clipboard_sync.hpp"
 #include "deskmate/platform/connection_diagnostics.hpp"
 #include "deskmate/platform/session_profile.hpp"
+#include "deskmate/platform/update_manifest.hpp"
 #include "deskmate/platform/utf8_path.hpp"
 #include "deskmate/windows/aoa_links.hpp"
 #include "deskmate/windows/audio_capture.hpp"
@@ -17358,6 +17359,108 @@ void test_w3a_mft_reaper_bounds_retries_and_exposes_stats() {
   CHECK(trigger_shutdown_calls.load() == 1);
 }
 
+void test_w4a_updater_url_allowlist_and_download_limit() {
+  using deskmate::platform::kMaxUpdateArtifactBytes;
+  using deskmate::windows::effective_update_download_limit;
+  using deskmate::windows::is_allowed_update_artifact_url;
+
+  // Allowed official GitHub release & asset CDN URLs.
+  CHECK(is_allowed_update_artifact_url(
+      "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.2/"
+      "DeskMate-v2.5.2-windows-x64.zip"));
+  CHECK(is_allowed_update_artifact_url(
+      "https://GitHub.COM/SupremacySakura/desk-mate/releases/download/v2.5.2/"
+      "DeskMate-v2.5.2-windows-x64.zip"));
+  CHECK(is_allowed_update_artifact_url(
+      "https://objects.githubusercontent.com/github-production-release-asset/"
+      "12345/app.zip"));
+  CHECK(is_allowed_update_artifact_url(
+      "https://release-assets.githubusercontent.com/12345/app.zip"));
+
+  // HTTP downgrade, non-HTTPS schemes, empty.
+  CHECK(!is_allowed_update_artifact_url(""));
+  CHECK(!is_allowed_update_artifact_url(
+      "http://github.com/SupremacySakura/desk-mate/releases/download/v2.5.2/"
+      "app.zip"));
+  CHECK(!is_allowed_update_artifact_url(
+      "http://objects.githubusercontent.com/12345/app.zip"));
+  CHECK(!is_allowed_update_artifact_url("file:///C:/Temp/app.zip"));
+
+  // Other GitHub repos, wrong path, evil lookalike hosts, explicit ports.
+  CHECK(!is_allowed_update_artifact_url(
+      "https://github.com/OtherUser/desk-mate/releases/download/v2.5.2/"
+      "app.zip"));
+  CHECK(!is_allowed_update_artifact_url(
+      "https://github.com/SupremacySakura/other-repo/releases/download/v2.5.2/"
+      "app.zip"));
+  CHECK(!is_allowed_update_artifact_url(
+      "https://github.com/SupremacySakura/desk-mate/archive/refs/heads/main.zip"));
+  CHECK(!is_allowed_update_artifact_url(
+      "https://github.com:443/SupremacySakura/desk-mate/releases/download/"
+      "v2.5.2/app.zip"));
+  CHECK(!is_allowed_update_artifact_url(
+      "https://github.com.evil.example/SupremacySakura/desk-mate/releases/"
+      "download/v2.5.2/app.zip"));
+  CHECK(!is_allowed_update_artifact_url(
+      "https://evil.example/https://github.com/SupremacySakura/desk-mate/"
+      "releases/download/v2.5.2/app.zip"));
+
+  // Userinfo, whitespace/control chars, backslash, path traversal & %2e%2e.
+  CHECK(!is_allowed_update_artifact_url(
+      "https://user:pass@github.com/SupremacySakura/desk-mate/releases/"
+      "download/v2.5.2/app.zip"));
+  CHECK(!is_allowed_update_artifact_url(
+      "https://objects.githubusercontent.com/a b/app.zip"));
+  CHECK(!is_allowed_update_artifact_url(
+      "https://objects.githubusercontent.com/a\r\nX:1/app.zip"));
+  CHECK(!is_allowed_update_artifact_url(
+      "https://github.com/SupremacySakura/desk-mate/releases/download/"
+      "v2.5.2\\app.zip"));
+  CHECK(!is_allowed_update_artifact_url(
+      "https://github.com/SupremacySakura/desk-mate/releases/download/"
+      "v2.5.2/../../OtherUser/evil.zip"));
+  CHECK(!is_allowed_update_artifact_url(
+      "https://github.com/SupremacySakura/desk-mate/releases/download/"
+      "v2.5.2/.."));
+  CHECK(!is_allowed_update_artifact_url(
+      "https://github.com/SupremacySakura/desk-mate/releases/download/"
+      "v2.5.2/%2e%2e/evil.zip"));
+  CHECK(!is_allowed_update_artifact_url(
+      "https://github.com/SupremacySakura/desk-mate/releases/download/"
+      "v2.5.2/%2E%2E/evil.zip"));
+
+  // Configured HTTPS mirror host support and strict validation.
+  CHECK(is_allowed_update_artifact_url(
+      "https://ghfast.top/https://github.com/SupremacySakura/desk-mate/"
+      "releases/download/v2.5.2/app.zip",
+      "https://ghfast.top"));
+  CHECK(is_allowed_update_artifact_url(
+      "https://GHFAST.TOP/https://github.com/SupremacySakura/desk-mate/"
+      "releases/download/v2.5.2/app.zip",
+      "  https://ghfast.top/  "));
+  CHECK(!is_allowed_update_artifact_url(
+      "https://other-mirror.example/app.zip", "https://ghfast.top"));
+  CHECK(!is_allowed_update_artifact_url(
+      "https://ghfast.top:8443/app.zip", "https://ghfast.top"));
+  CHECK(!is_allowed_update_artifact_url(
+      "https://evil.example/app.zip", "http://evil.example"));
+  // Even if mirror is set to github.com, official repo path restriction holds.
+  CHECK(!is_allowed_update_artifact_url(
+      "https://github.com/OtherUser/other-repo/releases/download/v1/app.zip",
+      "https://github.com"));
+
+  // Effective streaming download limit.
+  CHECK(effective_update_download_limit(0) == kMaxUpdateArtifactBytes);
+  CHECK(effective_update_download_limit(1024) == 1024);
+  CHECK(effective_update_download_limit(kMaxUpdateArtifactBytes) ==
+        kMaxUpdateArtifactBytes);
+  CHECK(effective_update_download_limit(kMaxUpdateArtifactBytes + 1) ==
+        kMaxUpdateArtifactBytes);
+  CHECK(effective_update_download_limit(
+            std::numeric_limits<std::uint64_t>::max()) ==
+        kMaxUpdateArtifactBytes);
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
   if (argc == 2 && std::string_view(argv[1]) == "--strict-dxgi-probe") {
@@ -17510,6 +17613,7 @@ int main(int argc, char** argv) {
   test_w3a_usb_conflict_poll_and_vendor_scoping();
   test_w3a_parsec_elevation_retry_guard();
   test_w3a_mft_reaper_bounds_retries_and_exposes_stats();
+  test_w4a_updater_url_allowlist_and_download_limit();
 
   if (failures != 0) {
     return 1;

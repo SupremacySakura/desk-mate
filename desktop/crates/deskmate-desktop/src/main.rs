@@ -328,7 +328,7 @@ fn main() {
                     for ev in backend_evs {
                         match ev {
                             HostBackendEvent::StateDirty { .. } => need_snapshot = true,
-                            HostBackendEvent::PerfSample(sample) => perf_samples.push(sample),
+                            HostBackendEvent::PerfSample(sample) => perf_samples.push(*sample),
                             HostBackendEvent::ClipboardToast { message, .. } => {
                                 toast = Some(message);
                             }

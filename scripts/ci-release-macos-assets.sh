@@ -16,7 +16,14 @@ ZIP_FILE="DeskMate-v${RELEASE_VERSION}-macos-${ARCH}.zip"
 DMG_PATH="${BUILD_DIR}/${DMG_FILE}"
 ZIP_PATH="${BUILD_DIR}/${ZIP_FILE}"
 
-for artifact in "$DMG_PATH" "${DMG_PATH}.sha256" "$ZIP_PATH" "${ZIP_PATH}.sha256"; do
+ASSETS=(
+  "$DMG_PATH"
+  "${DMG_PATH}.sha256"
+  "$ZIP_PATH"
+  "${ZIP_PATH}.sha256"
+)
+
+for artifact in "${ASSETS[@]}"; do
   if [[ ! -f "$artifact" ]]; then
     echo "missing build artifact: $artifact" >&2
     exit 1
@@ -24,16 +31,26 @@ for artifact in "$DMG_PATH" "${DMG_PATH}.sha256" "$ZIP_PATH" "${ZIP_PATH}.sha256
 done
 
 upload_to_existing_release() {
-  # The signed updater ZIP is referenced by update-manifest.json; never replace
-  # it from CI, or the published hashes stop matching the manifest.
-  if gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' |
-      grep -qx "$ZIP_FILE"; then
-    echo "Release $RELEASE_TAG already contains $ZIP_FILE; skipping upload to preserve manifest hashes."
+  # Check each expected asset individually so partial uploads (missing .dmg or
+  # .sha256 sidecars) self-heal on re-run without overwriting existing assets.
+  local existing_assets
+  existing_assets="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
+  local missing=()
+  local asset name
+  for asset in "${ASSETS[@]}"; do
+    name="$(basename "$asset")"
+    if printf '%s\n' "$existing_assets" | grep -Fxq "$name"; then
+      echo "Release $RELEASE_TAG already contains $name; skipping to preserve existing asset."
+    else
+      missing+=("$asset")
+    fi
+  done
+  if [[ "${#missing[@]}" -eq 0 ]]; then
+    echo "Release $RELEASE_TAG already contains all macOS ${ARCH} assets; nothing to upload."
     return 0
   fi
-  gh release upload "$RELEASE_TAG" \
-    "$DMG_PATH" "${DMG_PATH}.sha256" \
-    "$ZIP_PATH" "${ZIP_PATH}.sha256" --clobber
+  echo "Uploading missing macOS ${ARCH} assets to $RELEASE_TAG: ${missing[*]}"
+  gh release upload "$RELEASE_TAG" "${missing[@]}"
 }
 
 if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then

@@ -148,7 +148,7 @@ impl LanIdentityStore {
         }
         static IO_LOCK: Mutex<()> = Mutex::new(());
         static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-        let _io = IO_LOCK.lock().unwrap();
+        let _io = IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = append_fs_suffix(
             &target,
             &format!(
@@ -586,9 +586,8 @@ impl<C: MonotonicClock> LanPairingSessionManager<C> {
         Arc::clone(&self.pin_guard)
     }
 
-    pub fn pin_guard_mut(&mut self) -> &mut PinAttemptGuard<C> {
+    pub fn pin_guard_mut(&mut self) -> Option<&mut PinAttemptGuard<C>> {
         Arc::get_mut(&mut self.pin_guard)
-            .expect("pin guard is currently shared with an in-flight handshake")
     }
 
     #[must_use]

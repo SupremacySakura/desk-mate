@@ -847,16 +847,130 @@ extension AppController {
         if !videoEnabled { view.video = "已关闭" }
         if anyStreaming && view.video == "等待连接" { view.video = "正在发送" }
 
-        let shouldBuildDiagnostics =
+        let liveDiagnosticsOpen =
             (windowModel.navMode == .settings && windowModel.settingsSection == .diagnostics) ||
             windowModel.showDiagnostics
-        view.diagnostic = shouldBuildDiagnostics
-            ? buildDiagnosticReport(for: view, sortedChannels: sortedChannels, activeSessions: activeSessions, totalInputs: totalInputs)
-            : ""
+        if liveDiagnosticsOpen {
+            let report = buildDiagnosticReport(
+                for: view,
+                sortedChannels: sortedChannels,
+                activeSessions: activeSessions,
+                totalInputs: totalInputs
+            )
+            cachedDiagnosticReport = report
+            diagnosticReportDirty = false
+            lastDiagnosticSignature = makeDiagnosticSignature(
+                for: view,
+                sortedChannels: sortedChannels
+            )
+            view.diagnostic = report
+        } else if embeddedMode {
+            let signature = makeDiagnosticSignature(
+                for: view,
+                sortedChannels: sortedChannels
+            )
+            if DiagnosticReportCachePolicy.shouldRebuild(
+                livePanelOpen: false,
+                forceRefresh: diagnosticReportDirty,
+                hasCachedReport: !cachedDiagnosticReport.isEmpty,
+                signatureChanged: signature != lastDiagnosticSignature
+            ) {
+                let report = buildDiagnosticReport(
+                    for: view,
+                    sortedChannels: sortedChannels,
+                    activeSessions: activeSessions,
+                    totalInputs: totalInputs
+                )
+                cachedDiagnosticReport = report
+                diagnosticReportDirty = false
+                lastDiagnosticSignature = signature
+            }
+            view.diagnostic = cachedDiagnosticReport
+        } else {
+            view.diagnostic = ""
+        }
 
         if windowModel.state != view {
             windowModel.state = view
         }
+    }
+
+    func makeDiagnosticSignature(
+        for view: HostWindowState,
+        sortedChannels: [DeviceChannel]
+    ) -> DiagnosticReportSignature {
+        let channelSigs = sortedChannels.map { channel in
+            let linkSnap = channel.lastBridgeLinkSnapshot
+            return DiagnosticReportSignature.ChannelSignature(
+                linkID: channel.linkID,
+                deviceID: channel.deviceID,
+                bridgeState: channel.bridgeState,
+                workMode: channel.workMode,
+                negotiated: channel.negotiated,
+                transport: linkSnap?.transport ?? "USB",
+                displayID: channel.displaySession?.info.displayID,
+                captureActive: channel.capture != nil,
+                captureError: channel.captureError,
+                bridgeError: channel.bridgeError,
+                isSilenced: linkSnap?.lanSilenced ?? false
+            )
+        }
+        let displaySigs = view.topologyDisplays.map { d in
+            DiagnosticReportSignature.DisplaySignature(
+                id: d.id,
+                isPrimary: d.isPrimary,
+                isVirtual: d.isVirtual,
+                isDeskMateVirtual: d.isDeskMateVirtual,
+                x: Int(d.x.rounded()),
+                y: Int(d.y.rounded()),
+                width: Int(d.width.rounded()),
+                height: Int(d.height.rounded()),
+                pixelWidth: d.pixelWidth,
+                pixelHeight: d.pixelHeight,
+                streaming: d.streaming
+            )
+        }
+        return DiagnosticReportSignature(
+            serviceRunning: serviceRunning,
+            screenPermission: view.screenPermission,
+            inputPermission: view.inputPermission,
+            axPermission: cachedAXPermission,
+            postEventPermission: cachedPostEventPermission,
+            autoVirtualDisplay: autoVirtualDisplay,
+            autoConnectOnPlug: autoConnectOnPlug,
+            clipboardSyncEnabled: clipboardSyncEnabled,
+            windowSnapbackEnabled: windowSnapbackEnabled,
+            touchInputModeRaw: touchInputMode.rawValue,
+            multiFingerGestureModeRaw: multiFingerGestureMode.rawValue,
+            idleFrameRateDescription: idleFrameRatePolicy.diagnosticDescription,
+            fatalError: fatalError,
+            snapshotDecodeError: lastBridgeSnapshotDecodeError,
+            faultKind: view.faultKind,
+            faultSummary: view.faultSummary,
+            source: view.source,
+            lanEnabled: view.lan.enabled,
+            lanRunning: view.lan.running,
+            lanLocalIp: view.lan.localIp,
+            lanTcpPort: view.lan.tcpPort,
+            lanTrustedCount: view.lan.trustedCount,
+            lanError: view.lan.error,
+            usbTetherDetected: view.lan.usbTetherDeviceDetected,
+            usbTetherRndisDetected: view.lan.usbTetherRndisDetected,
+            usbNetInstalled: view.usbNet.installed,
+            usbNetRunning: view.usbNet.running,
+            usbNetEnabled: view.usbNet.enabled,
+            usbNetModeRaw: view.usbNet.routingMode.rawValue,
+            usbNetConflict: view.usbNet.tetherKitConflict,
+            usbNetInterfaceNames: view.usbNet.activeInterfaces.map { "\($0.interfaceName)=\($0.ip.isEmpty ? $0.state : $0.ip)" },
+            pairedDeviceIDs: view.pairedDevices.map(\.id),
+            pendingDeviceIDs: view.pendingConnectDevices.map(\.id),
+            onlineDeviceIDs: view.onlineDeviceIDs.sorted(),
+            manuallyDisconnectedIDs: view.manuallyDisconnectedDeviceIDs.sorted(),
+            passivelyDisconnectedIDs: view.passivelyDisconnectedDeviceIDs.sorted(),
+            stoppingChannelCount: stoppingChannels.count,
+            channels: channelSigs,
+            topologyDisplays: displaySigs
+        )
     }
 
     func buildDiagnosticReport(

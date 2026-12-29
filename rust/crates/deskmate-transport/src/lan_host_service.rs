@@ -802,7 +802,7 @@ impl LanUdpVideoSender {
             // Fall back to OS-assigned ephemeral UDP port if preferred port is busy.
             UdpSocket::bind_with_options(SocketAddr::new(ip, 0), false, allow_loopback, true)
         });
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.stopping_flag.store(false, Ordering::Release);
         st.stopping = false;
         match sock {
@@ -826,7 +826,7 @@ impl LanUdpVideoSender {
 
     pub fn stop(&self) {
         self.stopping_flag.store(true, Ordering::Release);
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.stopping = true;
         if let Some(udp) = st.udp.as_ref() {
             udp.shutdown_for_interrupt();
@@ -842,14 +842,18 @@ impl LanUdpVideoSender {
 
     #[must_use]
     pub fn is_open(&self) -> bool {
-        self.state.lock().unwrap().udp.is_some()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .udp
+            .is_some()
     }
 
     #[must_use]
     pub fn local_port(&self) -> u16 {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .udp
             .as_ref()
             .and_then(|s| s.local_addr().ok())
@@ -857,11 +861,14 @@ impl LanUdpVideoSender {
     }
 
     pub fn set_expected_peer_ip(&self, peer_ip: String) {
-        self.state.lock().unwrap().expected_peer_ip = peer_ip;
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .expected_peer_ip = peer_ip;
     }
 
     pub fn reset_binding(&self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.udp_bound = false;
         st.bound_peer_addr = None;
         st.refresh_udp_state();
@@ -872,7 +879,7 @@ impl LanUdpVideoSender {
         request: &LanVideoConfigMessage,
         now_ns: u64,
     ) -> LanVideoConfigMessage {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let shard_payload = if request.max_shard_payload == 0 {
             K_DEFAULT_LAN_SHARD_PAYLOAD as u16
         } else {
@@ -971,7 +978,7 @@ impl LanUdpVideoSender {
     }
 
     pub fn pump_bind_packets(&self, now_ns: u64) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(udp) = st.udp.clone() else {
             return false;
         };
@@ -1014,7 +1021,7 @@ impl LanUdpVideoSender {
     }
 
     pub fn on_transport_feedback(&self, feedback: &LanTransportFeedbackMessage) -> u32 {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let target = st.abr.update(feedback);
         st.metrics.rtt_us = feedback.rtt_us;
         st.metrics.jitter_us = feedback.jitter_us;
@@ -1033,7 +1040,7 @@ impl LanUdpVideoSender {
     }
 
     pub fn set_max_bitrate_kbps(&self, max_bitrate_kbps: u32) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.abr.max_bitrate_kbps() == max_bitrate_kbps {
             return;
         }
@@ -1069,7 +1076,7 @@ impl LanUdpVideoSender {
         let pending_idr = session.pending_idr_request().is_some();
         let pending_tcp_bytes = session.pending_video_bytes() != 0;
         if not_streaming || pending_idr || pending_tcp_bytes {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.metrics.fallback_session_gate_frames =
                 st.metrics.fallback_session_gate_frames.saturating_add(1);
             if not_streaming {
@@ -1090,7 +1097,7 @@ impl LanUdpVideoSender {
             return LanVideoSendOutcome::FallbackToTcp;
         }
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if stream.map(|s| s.video_stream_id) != Some(st.video_stream_id) {
                 st.metrics.fallback_stream_mismatch_frames =
                     st.metrics.fallback_stream_mismatch_frames.saturating_add(1);
@@ -1141,7 +1148,7 @@ impl LanUdpVideoSender {
             key_epoch,
             multi_block_enabled,
         ) = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.check_bind_timeout(now_ns, LanUdpBindTimeoutPath::SendVideoFrame);
             let Some(udp) = st.udp.clone() else {
                 st.metrics.fallback_no_bind_frames =
@@ -1208,7 +1215,7 @@ impl LanUdpVideoSender {
         // Run RS-FEC + ChaCha20 fragmentation under the dedicated `fragmenter` mutex
         // so `self.state` stays free for audio, bind packets, feedback, and metrics.
         let frag = {
-            let mut fragmenter = self.fragmenter.lock().unwrap();
+            let mut fragmenter = self.fragmenter.lock().unwrap_or_else(|e| e.into_inner());
             fragmenter.set_max_shard_payload(max_shard_payload);
             fragmenter.update_stream(video_stream_id, key_epoch);
             fragmenter.set_multi_block_enabled(multi_block_enabled);
@@ -1224,7 +1231,7 @@ impl LanUdpVideoSender {
         };
 
         if frag.status != LanFragmentStatus::Ok {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.in_flight_sends = st.in_flight_sends.saturating_sub(1);
             if st.in_flight_sends == 0 {
                 self.send_done_cv.notify_all();
@@ -1277,7 +1284,7 @@ impl LanUdpVideoSender {
             },
         );
 
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.in_flight_sends = st.in_flight_sends.saturating_sub(1);
         if st.in_flight_sends == 0 {
             self.send_done_cv.notify_all();
@@ -1294,7 +1301,7 @@ impl LanUdpVideoSender {
 
     #[must_use]
     pub fn udp_audio_active(&self) -> bool {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         !st.stopping
             && st.udp.is_some()
             && st.udp_bound
@@ -1304,7 +1311,7 @@ impl LanUdpVideoSender {
 
     pub fn send_audio_frame(&self, frame: &AudioFrame, timestamp_us: u64, now_ns: u64) -> bool {
         let (udp, peer_addr, primary_dgram, redundant_dgram) = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.stopping || !st.udp_bound || st.fallback_tcp || !st.udp_audio_negotiated {
                 return false;
             }
@@ -1366,7 +1373,7 @@ impl LanUdpVideoSender {
             primary_ok
         };
 
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.in_flight_sends = st.in_flight_sends.saturating_sub(1);
         if st.in_flight_sends == 0 {
             self.send_done_cv.notify_all();
@@ -1379,31 +1386,44 @@ impl LanUdpVideoSender {
 
     #[must_use]
     pub fn is_udp_bound(&self) -> bool {
-        self.state.lock().unwrap().udp_bound
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .udp_bound
     }
 
     #[must_use]
     pub fn is_fallback_tcp(&self) -> bool {
-        self.state.lock().unwrap().fallback_tcp
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fallback_tcp
     }
 
     #[must_use]
     pub fn metrics(&self) -> LanLinkMetrics {
-        self.state.lock().unwrap().metrics.clone()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .metrics
+            .clone()
     }
 
     pub fn reset_stream_metrics(&self) {
-        self.state.lock().unwrap().reset_stream_metrics(false);
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_stream_metrics(false);
     }
 
     pub fn record_config_ack_send_failed(&self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.metrics.config_ack_send_failed_events =
             st.metrics.config_ack_send_failed_events.saturating_add(1);
     }
 
     pub fn record_tcp_fallback_queued(&self, queued: bool) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if queued {
             st.metrics.fallback_tcp_queued_frames =
                 st.metrics.fallback_tcp_queued_frames.saturating_add(1);
@@ -2073,7 +2093,7 @@ impl LanHostService {
         };
 
         let disc_res = {
-            let mut disc = self.discovery.lock().unwrap();
+            let mut disc = self.discovery.lock().unwrap_or_else(|e| e.into_inner());
             let res = disc.start(
                 self.config.discovery_port,
                 self.config.host_name.clone(),
@@ -2100,7 +2120,7 @@ impl LanHostService {
             self.discovery_thread = Some(thread::spawn(move || {
                 while !stop.load(Ordering::Acquire) {
                     let responded = {
-                        let mut guard = disc.lock().unwrap();
+                        let mut guard = disc.lock().unwrap_or_else(|e| e.into_inner());
                         guard.pump()
                     };
                     if responded == 0 {
@@ -2117,7 +2137,10 @@ impl LanHostService {
         if let Some(handle) = self.discovery_thread.take() {
             let _ = handle.join();
         }
-        self.discovery.lock().unwrap().stop();
+        self.discovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop();
         self.server.stop();
     }
 
@@ -2138,7 +2161,10 @@ impl LanHostService {
 
     #[must_use]
     pub fn discovery_port(&self) -> u16 {
-        self.discovery.lock().unwrap().local_port()
+        self.discovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .local_port()
     }
 
     #[must_use]
@@ -2226,13 +2252,16 @@ impl LanHostService {
         let port = self.tcp_port();
         self.discovery
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .update_advertisement(host_name, fp, port);
     }
 
     pub fn set_usb_ips(&mut self, usb_ips: Vec<String>) {
         self.usb_ips = usb_ips.clone();
-        self.discovery.lock().unwrap().set_usb_ips(usb_ips);
+        self.discovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_usb_ips(usb_ips);
     }
 
     pub fn pump(&mut self) {
@@ -2240,7 +2269,11 @@ impl LanHostService {
         self.server
             .pump(&mut self.identity_store, &mut self.pairing_manager, now_ns);
         if !self.config.spawn_discovery_thread {
-            let _ = self.discovery.lock().unwrap().pump();
+            let _ = self
+                .discovery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pump();
         }
     }
 

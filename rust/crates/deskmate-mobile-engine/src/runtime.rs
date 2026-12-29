@@ -929,7 +929,7 @@ struct RuntimeBackends<V, A> {
 }
 
 struct NativeMicState<M> {
-    capturer: M,
+    capturer: Mutex<M>,
     ring: Arc<MicPcmRing>,
     running: Arc<AtomicBool>,
     callback_token: Arc<AtomicU64>,
@@ -943,7 +943,7 @@ struct NativeMicState<M> {
 impl<M: NativeMicCapturer> NativeMicState<M> {
     fn new(capturer: M) -> Self {
         Self {
-            capturer,
+            capturer: Mutex::new(capturer),
             ring: Arc::new(MicPcmRing::new()),
             running: Arc::new(AtomicBool::new(false)),
             callback_token: Arc::new(AtomicU64::new(0)),
@@ -1010,7 +1010,7 @@ struct RuntimeShared<V, A, M> {
     lan_connector: Mutex<Option<Arc<dyn LanTransportConnector>>>,
     active_lan: Mutex<Option<Arc<dyn LanInterruptHandle>>>,
     backends: Mutex<RuntimeBackends<V, A>>,
-    mic: Mutex<NativeMicState<M>>,
+    mic: NativeMicState<M>,
     sessions_started: AtomicU64,
     worker_exits: AtomicU64,
 }
@@ -1159,10 +1159,7 @@ where
                 .unwrap_or_else(|e| e.into_inner());
             clip.clear();
         }
-        {
-            let mic = self.mic.lock().unwrap_or_else(|e| e.into_inner());
-            mic.ring.clear();
-        }
+        self.mic.ring.clear();
         {
             let mut touch = self.touch.lock().unwrap_or_else(|e| e.into_inner());
             touch.reset();
@@ -1171,14 +1168,16 @@ where
     }
 
     fn stop_native_mic(&self) {
+        self.mic.running.store(false, Ordering::Release);
+        self.mic.callback_token.fetch_add(1, Ordering::AcqRel);
+        self.mic.ring.clear();
+        self.mic.set_rms(0.0);
         {
-            let mut mic = self.mic.lock().unwrap_or_else(|e| e.into_inner());
-            mic.running.store(false, Ordering::Release);
-            mic.callback_token.fetch_add(1, Ordering::AcqRel);
-            mic.capturer.close_mic();
-            mic.ring.clear();
-            mic.set_rms(0.0);
+            let mut capturer = self.mic.capturer.lock().unwrap_or_else(|e| e.into_inner());
+            capturer.close_mic();
         }
+        self.mic.ring.clear();
+        self.mic.set_rms(0.0);
         let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
         snap.mic_active = false;
         snap.mic_rms_level = 0.0;
@@ -1284,7 +1283,7 @@ where
                     decoder: Arc::new(Mutex::new(decoder)),
                     audio: Arc::new(Mutex::new(audio)),
                 }),
-                mic: Mutex::new(NativeMicState::new(mic_capturer)),
+                mic: NativeMicState::new(mic_capturer),
                 sessions_started: AtomicU64::new(0),
                 worker_exits: AtomicU64::new(0),
             }),
@@ -2450,8 +2449,14 @@ where
     ) -> bool {
         let rate = sample_rate_hz.max(8_000);
         let ch = channels.clamp(1, 2);
-        let mut mic = self.shared.mic.lock().unwrap_or_else(|e| e.into_inner());
-        mic.capturer.close_mic();
+        let mut capturer = self
+            .shared
+            .mic
+            .capturer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        capturer.close_mic();
+        let mic = &self.shared.mic;
         mic.running.store(false, Ordering::Release);
         let cb_token = mic
             .callback_token
@@ -2497,10 +2502,12 @@ where
             shared.wake.signal();
         });
 
-        let ok = mic.capturer.open_mic(rate, ch, aec_ns_enabled, cb);
+        let ok = capturer.open_mic(rate, ch, aec_ns_enabled, cb);
         if ok {
-            mic.capturer.set_muted(start_muted);
+            let effective_muted = mic.local_muted.load(Ordering::Acquire);
+            capturer.set_muted(effective_muted);
             mic.running.store(true, Ordering::Release);
+            drop(capturer);
             let mut snap = self
                 .shared
                 .snapshot
@@ -2508,7 +2515,7 @@ where
                 .unwrap_or_else(|e| e.into_inner());
             snap.mic_active = true;
             snap.mic_aec_ns_enabled = aec_ns_enabled;
-            snap.mic_muted = start_muted;
+            snap.mic_muted = effective_muted;
         } else {
             mic.running.store(false, Ordering::Release);
             mic.callback_token.fetch_add(1, Ordering::AcqRel);
@@ -2522,14 +2529,14 @@ where
     }
 
     pub fn set_native_mic_local_muted(&self, muted: bool) {
-        {
-            let mic = self.shared.mic.lock().unwrap_or_else(|e| e.into_inner());
-            mic.local_muted.store(muted, Ordering::Release);
-            mic.capturer.set_muted(muted);
-            if muted {
-                mic.ring.clear();
-                mic.set_rms(0.0);
-            }
+        let mic = &self.shared.mic;
+        mic.local_muted.store(muted, Ordering::Release);
+        if muted {
+            mic.ring.clear();
+            mic.set_rms(0.0);
+        }
+        if let Ok(capturer) = mic.capturer.try_lock() {
+            capturer.set_muted(mic.local_muted.load(Ordering::Acquire));
         }
         let mut snap = self
             .shared
@@ -2543,19 +2550,17 @@ where
     }
 
     pub fn set_native_mic_aec_enabled(&self, enabled: bool) -> bool {
-        let reopen_params = {
-            let mic = self.shared.mic.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = mic.aec_enabled.swap(enabled, Ordering::AcqRel);
-            let running = mic.running.load(Ordering::Acquire);
-            if running && prev != enabled {
-                Some((
-                    mic.sample_rate_hz.load(Ordering::Acquire),
-                    mic.channels.load(Ordering::Acquire),
-                    mic.local_muted.load(Ordering::Acquire),
-                ))
-            } else {
-                None
-            }
+        let mic = &self.shared.mic;
+        let prev = mic.aec_enabled.swap(enabled, Ordering::AcqRel);
+        let running = mic.running.load(Ordering::Acquire);
+        let reopen_params = if running && prev != enabled {
+            Some((
+                mic.sample_rate_hz.load(Ordering::Acquire),
+                mic.channels.load(Ordering::Acquire),
+                mic.local_muted.load(Ordering::Acquire),
+            ))
+        } else {
+            None
         };
         if let Some((rate, ch, muted)) = reopen_params {
             return self.start_native_mic(rate, ch, enabled, muted);
@@ -2571,50 +2576,37 @@ where
 
     #[must_use]
     pub fn get_native_mic_rms_level(&self) -> f32 {
-        self.shared
-            .mic
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .rms()
+        self.shared.mic.rms()
     }
 
     #[must_use]
     pub fn is_native_mic_running(&self) -> bool {
-        self.shared
-            .mic
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .running
-            .load(Ordering::Acquire)
+        self.shared.mic.running.load(Ordering::Acquire)
     }
 
     #[must_use]
     pub fn is_native_mic_local_muted(&self) -> bool {
-        self.shared
-            .mic
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .local_muted
-            .load(Ordering::Acquire)
+        self.shared.mic.local_muted.load(Ordering::Acquire)
     }
 
     #[must_use]
     pub fn is_native_mic_aec_ns_enabled(&self) -> bool {
-        let mic = self.shared.mic.lock().unwrap_or_else(|e| e.into_inner());
+        let mic = &self.shared.mic;
         if mic.running.load(Ordering::Acquire) {
-            mic.capturer.state().aec_ns_enabled
-        } else {
-            mic.aec_enabled.load(Ordering::Acquire)
+            if let Ok(capturer) = mic.capturer.try_lock() {
+                return capturer.state().aec_ns_enabled;
+            }
         }
+        mic.aec_enabled.load(Ordering::Acquire)
     }
 
     #[must_use]
     pub fn native_mic_needs_reopen(&self) -> bool {
         self.shared
             .mic
+            .capturer
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .capturer
             .state()
             .needs_reopen
     }
@@ -3054,14 +3046,11 @@ fn mirror_engine_snapshot<I, D, O, V, A, M>(
             touch.display_refresh_hz(),
         )
     };
-    let (mic_active, mic_aec, mic_rms) = {
-        let mic = shared.mic.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            mic.running.load(Ordering::Acquire),
-            mic.aec_enabled.load(Ordering::Acquire),
-            mic.rms(),
-        )
-    };
+    let (mic_active, mic_aec, mic_rms) = (
+        shared.mic.running.load(Ordering::Acquire),
+        shared.mic.aec_enabled.load(Ordering::Acquire),
+        shared.mic.rms(),
+    );
     let tb_json = engine.touchbar_state_json();
     *shared
         .touchbar_json
@@ -3267,10 +3256,7 @@ fn drain_native_mic<I, D, O, V, A, M>(
     D: VideoDecoderBackend,
     O: AudioOutputBackend,
 {
-    let ring = {
-        let mic = shared.mic.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(&mic.ring)
-    };
+    let ring = Arc::clone(&shared.mic.ring);
     while let Some(packet) = ring.pop() {
         let _ = engine.send_uplink_mic_pcm(
             &packet.data[..packet.len],
@@ -5448,12 +5434,7 @@ mod tests {
         shared.enqueue_command(RuntimeCommand::SetSurface(RuntimeSurface::default(), 0));
         shared.enqueue_command(RuntimeCommand::RequestIdr);
         shared.push_inbound_clipboard("new-session-clip");
-        let _ = shared
-            .mic
-            .lock()
-            .unwrap()
-            .ring
-            .push(&[1, 2, 3, 4], 48_000, 1, 2);
+        let _ = shared.mic.ring.push(&[1, 2, 3, 4], 48_000, 1, 2);
 
         // Stale USB and LAN worker exits (gen 1 != current gen 2) must be no-ops.
         assert!(!clear_transient_if_current(
@@ -5469,7 +5450,7 @@ mod tests {
         assert_eq!(shared.session_epoch.load(Ordering::Acquire), initial_epoch);
         assert_eq!(shared.commands.lock().unwrap().len(), 2);
         assert_eq!(shared.clipboard_inbound.lock().unwrap().len(), 1);
-        assert!(!shared.mic.lock().unwrap().ring.is_empty());
+        assert!(!shared.mic.ring.is_empty());
 
         // Current generation exit (gen 2) must clear transient state and bump epoch.
         assert!(clear_transient_if_current(
@@ -5483,7 +5464,7 @@ mod tests {
         );
         assert_eq!(shared.commands.lock().unwrap().len(), 1); // SetSurface preserved
         assert!(shared.clipboard_inbound.lock().unwrap().is_empty());
-        assert!(shared.mic.lock().unwrap().ring.is_empty());
+        assert!(shared.mic.ring.is_empty());
     }
 
     #[derive(Clone, Default)]
@@ -5529,7 +5510,7 @@ mod tests {
 
         // Late callback from stopped generation 1 must be ignored.
         cb1(&loud_pcm, 48_000, 1);
-        assert!(rt.shared.mic.lock().unwrap().ring.is_empty());
+        assert!(rt.shared.mic.ring.is_empty());
         assert_eq!(rt.get_native_mic_rms_level(), 0.0);
 
         // Generation 2: restarted unmuted; gen 1 callback still ignored, gen 2 accepted.
@@ -5537,18 +5518,11 @@ mod tests {
         let cb2 = captured.lock().unwrap()[1].clone();
 
         cb1(&loud_pcm, 48_000, 1);
-        assert!(rt.shared.mic.lock().unwrap().ring.is_empty());
+        assert!(rt.shared.mic.ring.is_empty());
         assert_eq!(rt.get_native_mic_rms_level(), 0.0);
 
         cb2(&loud_pcm, 48_000, 1);
-        let pkt = rt
-            .shared
-            .mic
-            .lock()
-            .unwrap()
-            .ring
-            .pop()
-            .expect("gen 2 pcm accepted");
+        let pkt = rt.shared.mic.ring.pop().expect("gen 2 pcm accepted");
         assert!(pkt.len == loud_pcm.len());
         assert!(pkt.callback_token > 0);
         assert!(rt.get_native_mic_rms_level() > 0.0);
@@ -5852,7 +5826,7 @@ mod tests {
         // Native mic must be stopped and snapshot updated.
         assert!(!rt.is_native_mic_running());
         assert!(!shared.snapshot.lock().unwrap().mic_active);
-        assert!(shared.mic.lock().unwrap().ring.is_empty());
+        assert!(shared.mic.ring.is_empty());
 
         // Touch state must be reset so the next session delivers touch frames immediately.
         let events = {
@@ -5863,5 +5837,99 @@ mod tests {
             !events.is_empty(),
             "next session touch frame must not be suppressed"
         );
+    }
+
+    #[test]
+    fn native_mic_queries_and_mute_do_not_block_behind_slow_open_mic() {
+        use std::sync::mpsc;
+
+        struct BlockingMic {
+            entered_tx: Option<mpsc::Sender<()>>,
+            release_rx: Option<Arc<Mutex<mpsc::Receiver<()>>>>,
+            last_muted: Arc<AtomicBool>,
+        }
+
+        impl Default for BlockingMic {
+            fn default() -> Self {
+                Self {
+                    entered_tx: None,
+                    release_rx: None,
+                    last_muted: Arc::new(AtomicBool::new(false)),
+                }
+            }
+        }
+
+        impl NativeMicCapturer for BlockingMic {
+            fn open_mic(
+                &mut self,
+                _sample_rate_hz: u32,
+                _channels: u8,
+                _aec_ns_enabled: bool,
+                _callback: PcmCallback,
+            ) -> bool {
+                if let Some(tx) = &self.entered_tx {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = &self.release_rx {
+                    let _ = rx
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .recv_timeout(Duration::from_secs(5));
+                }
+                true
+            }
+
+            fn close_mic(&mut self) {}
+
+            fn set_muted(&self, muted: bool) {
+                self.last_muted.store(muted, Ordering::Release);
+            }
+
+            fn state(&self) -> crate::mic_abi::MicState {
+                crate::mic_abi::MicState::default()
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let last_muted = Arc::new(AtomicBool::new(false));
+        let mic = BlockingMic {
+            entered_tx: Some(entered_tx),
+            release_rx: Some(Arc::new(Mutex::new(release_rx))),
+            last_muted: Arc::clone(&last_muted),
+        };
+        let rt = Arc::new(MobileSessionRuntime::new(
+            TestDecoder::default(),
+            TestAudio,
+            mic,
+        ));
+
+        let rt_bg = Arc::clone(&rt);
+        let starter = thread::spawn(move || rt_bg.start_native_mic(48_000, 1, true, false));
+
+        // Wait until open_mic() is actively blocked while holding capturer mutex.
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("open_mic entered");
+
+        // All lock-free mic queries and local mute must return immediately without stalling.
+        let t0 = Instant::now();
+        assert!(!rt.is_native_mic_running());
+        assert_eq!(rt.get_native_mic_rms_level(), 0.0);
+        assert!(!rt.is_native_mic_local_muted());
+        rt.set_native_mic_local_muted(true);
+        assert!(rt.is_native_mic_local_muted());
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "mic queries/mute blocked behind open_mic: {:?}",
+            t0.elapsed()
+        );
+
+        let _ = release_tx.send(());
+        assert!(starter.join().unwrap());
+        assert!(rt.is_native_mic_running());
+        // Mute requested during open_mic must have been applied on completion.
+        assert!(last_muted.load(Ordering::Acquire));
+        assert!(rt.is_native_mic_local_muted());
     }
 }

@@ -68,6 +68,105 @@ bool ends_with_str(const std::string& s, const char* suffix) {
   return s.size() >= len && s.compare(s.size() - len, len, suffix) == 0;
 }
 
+bool starts_with_ci(std::string_view s, std::string_view prefix) {
+  if (s.size() < prefix.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < prefix.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(s[i])) !=
+        std::tolower(static_cast<unsigned char>(prefix[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string_view trim_ascii_ws(std::string_view s) {
+  while (!s.empty() &&
+         std::isspace(static_cast<unsigned char>(s.front())) != 0) {
+    s.remove_prefix(1);
+  }
+  while (!s.empty() &&
+         std::isspace(static_cast<unsigned char>(s.back())) != 0) {
+    s.remove_suffix(1);
+  }
+  return s;
+}
+
+struct ParsedHttpsUrl {
+  std::string host;
+  std::string port;
+  std::string_view path;
+};
+
+bool parse_strict_https_url(std::string_view raw, ParsedHttpsUrl& out) {
+  out = {};
+  if (raw.empty() || !starts_with_ci(raw, "https://")) {
+    return false;
+  }
+  for (unsigned char ch : raw) {
+    if (ch <= 0x20U || ch == 0x7FU || ch == static_cast<unsigned char>('\\')) {
+      return false;
+    }
+  }
+  const std::string_view rest = raw.substr(8);
+  const std::size_t authority_end = rest.find_first_of("/?#");
+  const std::string_view authority = authority_end == std::string_view::npos
+                                         ? rest
+                                         : rest.substr(0, authority_end);
+  if (authority.empty() || authority.find('@') != std::string_view::npos ||
+      authority.front() == '[') {
+    return false;
+  }
+
+  std::string_view host_part = authority;
+  std::string_view port_part;
+  const std::size_t colon = authority.find(':');
+  if (colon != std::string_view::npos) {
+    if (authority.find(':', colon + 1) != std::string_view::npos) {
+      return false;
+    }
+    host_part = authority.substr(0, colon);
+    port_part = authority.substr(colon + 1);
+    if (port_part.empty() || port_part.size() > 5) {
+      return false;
+    }
+    std::uint32_t port_val = 0;
+    for (char ch : port_part) {
+      if (ch < '0' || ch > '9') {
+        return false;
+      }
+      port_val = port_val * 10U + static_cast<std::uint32_t>(ch - '0');
+    }
+    if (port_val == 0 || port_val > 65535U) {
+      return false;
+    }
+  }
+  if (host_part.empty() || host_part.back() == '.') {
+    return false;
+  }
+
+  std::string_view path_part;
+  if (authority_end != std::string_view::npos && rest[authority_end] == '/') {
+    const std::string_view after_host = rest.substr(authority_end);
+    const std::size_t path_end = after_host.find_first_of("?#");
+    path_part = path_end == std::string_view::npos
+                    ? after_host
+                    : after_host.substr(0, path_end);
+    const std::string lower_path = to_lower_ascii_str(std::string(path_part));
+    if (lower_path.find("/../") != std::string::npos ||
+        ends_with_str(lower_path, "/..") ||
+        lower_path.find("%2e%2e") != std::string::npos) {
+      return false;
+    }
+  }
+
+  out.host = to_lower_ascii_str(std::string(host_part));
+  out.port = std::string(port_part);
+  out.path = path_part;
+  return true;
+}
+
 #ifdef _WIN32
 std::string wide_to_utf8_early(const std::wstring& text) {
   if (text.empty()) {
@@ -406,8 +505,12 @@ bool winhttp_get(
   }
 
   DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-  WinHttpSetOption(request.handle, WINHTTP_OPTION_REDIRECT_POLICY, &redir,
-                   sizeof(redir));
+  if (!WinHttpSetOption(request.handle, WINHTTP_OPTION_REDIRECT_POLICY, &redir,
+                        sizeof(redir))) {
+    error = "设置安全重定向策略失败 (err=" + std::to_string(GetLastError()) +
+            ")";
+    return false;
+  }
 
   const wchar_t* extra_headers =
       no_cache ? L"Cache-Control: no-cache\r\nPragma: no-cache\r\n"
@@ -1294,6 +1397,19 @@ void UpdateManager::check_for_updates(bool manual) {
       return;
     }
 
+    if (!is_allowed_update_artifact_url(manifest.artifact->url, {})) {
+      {
+        std::lock_guard lock(impl->mutex);
+        impl->state.phase = UpdatePhase::Failed;
+        impl->state.last_checked_epoch_s = checked_at;
+        impl->state.status_text = "更新清单地址不安全";
+        impl->state.error_message = "更新包下载地址不在受信任的发布域名白名单内";
+      }
+      impl->notify_check_completed(manual, false);
+      impl->notify_state_change();
+      return;
+    }
+
     if (!deskmate::platform::verify_artifact_signature(
             manifest.version, kWindowsPlatformKey, *manifest.artifact)) {
       {
@@ -1443,8 +1559,18 @@ void UpdateManager::download_and_install(
       return;
     }
 
+    if (!is_allowed_update_artifact_url(raw_url, {})) {
+      fail_with("更新包下载地址不在受信任的发布域名白名单内");
+      return;
+    }
     const std::string dl_url =
         deskmate::platform::apply_mirror_prefix(raw_url, mirror);
+    if (!is_allowed_update_artifact_url(dl_url, mirror)) {
+      fail_with("更新镜像下载地址不安全");
+      return;
+    }
+    const std::uint64_t max_download_bytes =
+        effective_update_download_limit(expected_size);
     std::string err;
     std::uint64_t written = 0;
     auto last_ui = std::chrono::steady_clock::now();
@@ -1456,7 +1582,8 @@ void UpdateManager::download_and_install(
             err = "更新下载已取消";
             return false;
           }
-          if (written + len > deskmate::platform::kMaxUpdateArtifactBytes) {
+          if (len > max_download_bytes ||
+              written > max_download_bytes - static_cast<std::uint64_t>(len)) {
             err = "安装包大小超过安全限制";
             return false;
           }
@@ -2049,6 +2176,50 @@ std::vector<std::string> build_inno_uninstall_registry_subkeys(
       "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" +
           key_name,
   };
+}
+
+bool is_allowed_update_artifact_url(
+    std::string_view url, std::string_view configured_mirror_prefix) {
+  ParsedHttpsUrl parsed;
+  if (!parse_strict_https_url(url, parsed)) {
+    return false;
+  }
+
+  if (parsed.host == "github.com") {
+    if (!parsed.port.empty()) {
+      return false;
+    }
+    const std::string normalized =
+        std::string("https://github.com") + std::string(url.substr(18));
+    return normalized.rfind(deskmate::platform::kAllowedReleasesUrlPrefix, 0) ==
+           0;
+  }
+
+  if (parsed.host == "objects.githubusercontent.com" ||
+      parsed.host == "release-assets.githubusercontent.com") {
+    return parsed.port.empty();
+  }
+
+  const std::string_view trimmed_mirror =
+      trim_ascii_ws(configured_mirror_prefix);
+  if (!trimmed_mirror.empty()) {
+    ParsedHttpsUrl mirror_parsed;
+    if (parse_strict_https_url(trimmed_mirror, mirror_parsed) &&
+        !mirror_parsed.host.empty() && parsed.host == mirror_parsed.host &&
+        parsed.port == mirror_parsed.port) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+std::uint64_t effective_update_download_limit(
+    std::uint64_t expected_size) noexcept {
+  return expected_size > 0
+             ? std::min(expected_size,
+                        deskmate::platform::kMaxUpdateArtifactBytes)
+             : deskmate::platform::kMaxUpdateArtifactBytes;
 }
 
 bool is_valid_update_version_string(std::string_view version) {

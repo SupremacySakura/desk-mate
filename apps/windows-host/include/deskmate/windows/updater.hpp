@@ -230,6 +230,12 @@ void cleanup_old_executable_if_present(const std::string& explicit_old_path = {}
 
 [[nodiscard]] bool is_valid_update_version_string(std::string_view version);
 
+[[nodiscard]] bool is_allowed_update_artifact_url(
+    std::string_view url, std::string_view configured_mirror_prefix = {});
+
+[[nodiscard]] std::uint64_t effective_update_download_limit(
+    std::uint64_t expected_size) noexcept;
+
 [[nodiscard]] bool parse_major_minor_version(std::string_view version,
                                              std::uint32_t& major_out,
                                              std::uint32_t& minor_out);
