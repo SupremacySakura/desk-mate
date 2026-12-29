@@ -1738,7 +1738,7 @@ export struct SettingsView {
   }
 
   @Builder
-  private groupContentFor(groupId: SettingsGroupId) {
+  private mobileGroupContent(groupId: SettingsGroupId) {
     if (groupId === SettingsGroupId.CONNECTION) {
       this.connectionGroupBody()
     } else if (groupId === SettingsGroupId.DISPLAY) {
@@ -1838,7 +1838,7 @@ export struct SettingsView {
 
       if (this.mobileExpandedGroup === group.id) {
         Column() {
-          this.groupContentFor(group.id)
+          this.mobileGroupContent(group.id)
         }
         .width('100%')
         .padding({ left: 15, right: 15, top: 2, bottom: 6 })
@@ -1931,7 +1931,20 @@ export struct SettingsView {
               this.reconnectBanner()
 
               Column() {
-                this.groupContentFor(this.activeGroup)
+                // 右栏常驻，分支必须直接读取 @State。像手机折叠项那样按值传给 @Builder 会停在首个分组。
+                if (this.activeGroup === SettingsGroupId.CONNECTION) {
+                  this.connectionGroupBody()
+                } else if (this.activeGroup === SettingsGroupId.DISPLAY) {
+                  this.displayGroupBody()
+                } else if (this.activeGroup === SettingsGroupId.INPUT) {
+                  this.inputGroupBody()
+                } else if (this.activeGroup === SettingsGroupId.AUDIO_COLLAB) {
+                  this.audioCollabGroupBody()
+                } else if (this.activeGroup === SettingsGroupId.SYSTEM_DIAG) {
+                  this.systemDiagGroupBody()
+                } else {
+                  this.generalGroupBody()
+                }
               }
               .width('100%')
               .padding({ left: 24, right: 24, top: 6, bottom: 14 })

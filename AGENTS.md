@@ -51,7 +51,7 @@ DeskMate 是 macOS / Windows Host 与 HarmonyOS NEXT / Android Client 之间的�
 每个 PR 与 `main` 推送都会跑 [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)：
 
 - `core-and-contracts`（`ubuntu-latest` + `macos-15`）：`make test`（Rust workspace 测试 + C++ C ABI/facade 测试）、`desktop-core` 测试与 clippy、纯 Java Android 测试（`run_java_tests.sh`）、更新清单/cask 自测与两个图标生成器 `--check`。
-- `rust-core-and-mobile`（`ubuntu-latest`）：Rust workspace fmt / clippy / test，C ABI/facade smoke，HarmonyOS `aarch64-unknown-linux-ohos` 与 Android `aarch64` / `x86_64` / `armv7` 交叉 `cargo check`。
+- `rust-core-and-mobile`（`ubuntu-latest`）：HarmonyOS 工作台与设置导航契约，Rust workspace fmt / clippy / test，C ABI/facade smoke，HarmonyOS `aarch64-unknown-linux-ohos` 与 Android `aarch64` / `x86_64` / `armv7` 交叉 `cargo check`。
 - `macos-host`（`macos-15`）：Rust 跨 `aarch64-apple-darwin` / `x86_64-apple-darwin` check、`make -C apps/macos-host test` 与 `app-test`、Windows libusb 分支语法检查（走 `deskmate-cabi` facade 头）。
 - `android-apk`（`ubuntu-latest`）：`apps/android-client/tests/run_java_tests.sh` 与 `SIGN_MODE=debug package_apk.sh` 离线打包 + `zipalign -P 16` / `apksigner` / `aapt2` 校验（产物 `dist/android/DeskMate-v<ver>-android-debug.apk`）。
 - `windows-host`（`windows-latest`）：用原生 MSVC `cl.exe` + Ninja + Rust `x86_64-pc-windows-msvc` 配置根 `CMakeLists.txt`，编译 `deskmate-windows-contract-tests` 并运行 `ctest --no-tests=error`，同时构建正式 GPUI 可执行文件和安装器。
@@ -105,5 +105,6 @@ bash scripts/build-windows-remote.sh --verify
 
 - **代码改动后及时更新文档**：每次完成功能新增、行为/设置项变更、平台边界调整或重要缺陷修复后，须在同一任务中及时同步更新受影响的文档——包括 [README.md](./README.md) / [README.en.md](./README.en.md) 与 `apps/<platform>/README.md`，若涉及协议或架构变更则一并更新 [docs/protocol.md](./docs/protocol.md) / [docs/architecture.md](./docs/architecture.md)，避免代码与文档长期脱节（[CHANGELOG.md](./CHANGELOG.md) 除外，按上方规范仅在发版前统一汇总）。
 - **UI 改动先参考 skills**：任何界面、动效、手势或 UI 组件选型改动，须先阅读 [docs/ui-design.md](./docs/ui-design.md)；至少查阅 [skills/emil-design-eng/SKILL.md](./skills/emil-design-eng/SKILL.md) 的相关章节，并按任务参考对应专项技能。与平台不兼容的库建议不得强行引入。
+- **HarmonyOS ArkUI 响应式**：常驻视图的条件分支要直接读取组件状态。禁止把动态选中值作为普通参数传给 `@Builder` 再据此切页，例如 `groupContentFor(this.activeGroup)` 会让右栏停在初始页。合并或抽取 Builder 前先区分固定 ID 与动态状态，见[设置页回归检查](docs/verification.md#harmonyos-设置页切换)。
 - 修改 `rust/crates/deskmate-protocol` 线缆结构或控制 opcode 时，须同步检查 Rust 协议测试、`tests/cpp/` 与 `testdata/golden/`。
 - 不要提交 `apps/harmonyos-client/build-profile.json5` 中的个人签名配置（`signingConfigs`）或构建产物（`build/`、`.hvigor/`、`dist/`）。

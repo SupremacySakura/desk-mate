@@ -70,6 +70,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Check HarmonyOS workspace and settings navigation
+        run: python3 apps/harmonyos-client/tests/run_mobile_workspace_arkts_test.py
+
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:

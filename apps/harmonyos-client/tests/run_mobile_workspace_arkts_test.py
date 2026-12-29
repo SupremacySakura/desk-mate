@@ -459,6 +459,38 @@ log('PASS: all ' + passed + ' MobileWorkspaceModel ArkTS assertions passed');
 """
 
 
+def verify_tablet_settings_navigation() -> None:
+    # JS logic tests cannot detect an ArkUI @Builder capturing a value on first render.
+    src = re.sub(r"//[^\n]*", "", SETTINGS_VIEW_ETS.read_text(encoding="utf-8"))
+    if not re.search(r"@State\s+private\s+activeGroup\s*:", src):
+        raise AssertionError("Tablet settings selection must be reactive")
+    pane = re.search(
+        r"^([ \t]*)Scroll\(\s*this\.tabletPaneScroller\s*\)\s*\{(.*?)^\1\}",
+        src, re.MULTILINE | re.DOTALL,
+    )
+    if not pane:
+        raise AssertionError("Tablet settings pane not found")
+    content = pane.group(2)
+    if re.search(r"this\.\w+\s*\(\s*this\.activeGroup\s*[,)]", content):
+        raise AssertionError("Tablet pane must read this.activeGroup directly, not pass it by value to a @Builder")
+    for group, body in (
+        ("CONNECTION", "connection"),
+        ("DISPLAY", "display"),
+        ("INPUT", "input"),
+        ("AUDIO_COLLAB", "audioCollab"),
+        ("SYSTEM_DIAG", "systemDiag"),
+    ):
+        branch = (
+            rf"if\s*\(\s*this\.activeGroup\s*===\s*SettingsGroupId\.{group}\s*\)"
+            rf"\s*{{\s*this\.{body}GroupBody\(\)"
+        )
+        if not re.search(branch, content):
+            raise AssertionError(f"Missing reactive tablet settings branch for {group}")
+    if not re.search(r"else\s*\{\s*this\.generalGroupBody\(\)", content):
+        raise AssertionError("Tablet settings must return to General")
+    print("PASS [settings] All six tablet groups render from activeGroup")
+
+
 def verify_static_hygiene() -> None:
     model_src = MODEL_ETS.read_text(encoding="utf-8")
 
@@ -527,6 +559,7 @@ def verify_static_hygiene() -> None:
 
 
 def main() -> int:
+    verify_tablet_settings_navigation()
     verify_static_hygiene()
     engine = find_js_engine()
     js_model = transpile_ets_to_js(MODEL_ETS.read_text(encoding="utf-8"))

@@ -17,6 +17,15 @@
 
 测试覆盖代码契约、状态转换和构建环境。USB 重枚举、硬件媒体路径、其他设备组合、光学延迟、长期稳定性和功耗按实际运行记录结论。
 
+## HarmonyOS 设置页切换
+
+平板的左右两栏分别跟踪状态。左栏高亮变化只能证明点击生效。曾经在 `956660b` 中将右栏分支抽成 `groupContentFor(this.activeGroup)`，普通 `@Builder` 参数只保留了调用时的值，右栏一直显示「通用」。[SettingsView.ets](../apps/harmonyos-client/entry/src/main/ets/components/SettingsView.ets) 的常驻右栏应直接判断 `this.activeGroup`。手机折叠项由外层判断 `this.mobileExpandedGroup === group.id`，内部可以传固定的 `group.id`。
+
+运行 `python3 apps/harmonyos-client/tests/run_mobile_workspace_arkts_test.py` 检查六个分支和按值传参回归。该检查在 CI 中运行，只检查源码结构。修改导航或合并 Builder 后，还要在平板宽屏布局验证实际刷新。
+
+1. 打开设置，依次点「通用 → 连接 → 显示 → 输入 → 音频与协同 → 系统与诊断 → 通用」。每次核对左栏高亮，以及右栏首个标题是否依次为「默认工作模式 → 有线与无线链路 → 编码、分辨率与色彩 → 键盘与触控板 → 音频与麦克风 → 连接健康与诊断 → 默认工作模式」。
+2. 从「输入」搜索 `HDR`，点结果进入「显示」，再点「输入」。确认搜索提示消失，右栏回到「键盘与触控板」，无需关闭再打开设置。
+
 ## 真机排障
 
 从主控端和客户端导出同一次会话的诊断，记下版本、时间、连接类型、显示目标和问题出现前的操作。按链路、会话、采集、编码、发送、接收、解码、渲染的顺序定位最早失效的阶段。
