@@ -1,6 +1,6 @@
 # 问题清单与登记规范
 
-本文件只登记已查证线索、复现结果和处理状态。尚无产品缺陷被本轮访谈确认。历史 Issue 的关闭不证明当前版本仍有问题，也不等于相应场景已有回归保护。
+本文件登记 Phase 1（审计对象：`v2.5.2` / `3d84d6f`，原锚点 `v2.5.1` / `7e21a86`）及后续维护阶段查证的问题、复现结果与处理状态。完整分批证据见 [Phase 1 体检归档](audits/phase1-v2.5.2.md)。历史 Issue 的关闭不证明当前版本无残余缺口，未测项不得记为通过。
 
 ## 分级与证据
 
@@ -19,7 +19,38 @@
 
 | 编号 | 标题 | 级别 / 证据 | 范围 | 下一步 | 状态 |
 |---|---|---|---|---|---|
-| 待登记 | Phase 1 开始后按实际发现登记 | 未评估 | 未评估 | 不预先编造问题 | — |
+| B4-01 | `pause_encoder_and_discard_pending()` 丢弃 2s 超时返回值导致 `cleanup_resources()` 与 `encoder_thread_` 并发销毁 UAF | **P0** / 高可信风险 | `apps/windows-host/src/capture_encoder.cpp:1515-1605` | Wave 2A 优先修复并补回归测试 | 待修复 |
+| B1-01 | 过期退出 USB/LAN worker 在 `is_*_current()` 守卫外清空新会话瞬态状态 | **P1** / 高可信风险 | `rust/crates/deskmate-mobile-engine/src/runtime.rs:3771,4441` | Wave 2A 移入守卫内并补真实退出单测 | 待修复 |
+| B1-02 | 原生麦克风回调缺失代际令牌与 `running` 检查，`stop_native_mic` 后迟到回调仍写环缓冲 | **P1** / 高可信风险 | `rust/crates/deskmate-mobile-engine/src/runtime.rs:2314-2385,3120-3137` | Wave 2A 加代际令牌并补晚回调单测 | 待修复 |
+| B1-03 | `restore_previous_stream()` 忽略旧解码器重开失败导致 `Streaming` 下永久黑屏 | **P1** / 高可信风险 | `rust/crates/deskmate-mobile-engine/src/engine.rs:222-228,290-298` | Wave 2A 暴露失败/触发恢复并补单测 | 待修复 |
+| B1-04 | 4 处核心队列无界增长（`received_frames`/`commands`/`priority`/`outbound`） | **P1** / 高可信风险 | `deskmate-protocol`、`deskmate-mobile-engine` | Wave 2A 设界并补背压单测 | 待修复 |
+| B2-01 | `dm_ohos_runtime_destroy` 对 `NULL` 句柄仍执行 `Box::from_raw`（UB/崩溃） | **P1** / 高可信风险 | `rust/crates/deskmate-ohos-ffi/src/runtime_bridge.rs:118-127` | Wave 2A 判空早返并补单测 | 待修复 |
+| B2-02 | `deskmate-ohos-ffi/src/video_abi.rs` 全部 C ABI 入口缺少 `handle`/`out` 判空 | **P1** / 高可信风险 | `rust/crates/deskmate-ohos-ffi/src/video_abi.rs:95-249` | Wave 2A 补齐判空与空指针单测 | 待修复 |
+| B2-03 | 鸿蒙静音态切换 AEC/NS 硬编码 `start_muted = false` 静默开麦（隐私缺陷） | **P1** / 高可信风险 | `deskmate-ohos-ffi/src/runtime_bridge.rs:737-753`, `mic_capturer.rs:205` | Wave 2A 保留静音态并补单测 | 待修复 |
+| B2-04 | `LanClientSession::async_ready_frames` 无界增长（长稳 OOM 风险） | **P1** / 高可信风险 | `rust/crates/deskmate-transport/src/lan_client_service.rs:695,1845,2253` | Wave 2A 限流并补单测 | 待修复 |
+| B3-01 | `CapturePipeline.start()` 跨异步等待未检查 `stopping` 泄漏僵尸 `SCStream` | **P1** / 高可信风险 | `apps/macos-host/Sources/CapturePipeline.swift:1110-1200` | Wave 2A 补停机检查与并发测试 | 待修复 |
+| B3-02 | `startCaptureIfNeeded` 与 `stopCapture` 竞态覆写 `channel.capture` 未停旧管线 | **P1** / 高可信风险 | `apps/macos-host/Sources/AppControllerCapture.swift:442-460,825-835,1082-1120` | Wave 2A 补代际校验与旧管线停止 | 待修复 |
+| B3-03 | `DMVirtualHIDSession` `sendContacts` 与 `invalidate` 无同步（UAF） | **P1** / 高可信风险 | `apps/macos-host/Sources/DMVirtualHID.m:266-336` | Wave 2A 加串行同步与单测 | 待修复 |
+| B3-04 | `UsbNetHelper-rs` 1.5s 未排空传输时跳过释放接口/关闭句柄且竞态 `libusb_exit` | **P1** / 高可信风险 | `apps/macos-host/UsbNetHelper-rs/src/usb_rndis.rs:902-970,1218-1266,1838` | Wave 2A 确定性状态跟踪与退出防护 | 待修复 |
+| B4-02 | DXGI `EnumAdapters1`/`EnumOutputs` 未检查非 `NOT_FOUND` 错误致空解引用/死循环 | **P1** / 高可信风险 | `apps/windows-host/src/capture_encoder.cpp:1254-1266,1688-1701,1972-1979` | Wave 2A 补 `FAILED(hr)` 防护 | 待修复 |
+| B4-03 | 非严格模式 WGC 回退失败后 `output_` 与 `device_` 跨显卡失配 | **P1** / 高可信风险 | `apps/windows-host/src/capture_encoder.cpp:1844-1878` | Wave 2A 清理/重匹配输出 | 待修复 |
+| B4-04 | `VirtualDisplayManager::create_display()` 在 `managed_.emplace()` 前短暂解锁 | **P1** / 高可信风险 | `apps/windows-host/src/virtual_display.cpp:1611,1636,3164-3176` | Wave 2A 消除解锁窗口并补并发单测 | 待修复 |
+| B4-05 | `updater.cpp` 忽略 `temp_directory_path(ec)` 错误误删/写入 CWD 相对路径 | **P1** / 高可信风险 | `apps/windows-host/src/updater.cpp:1408-1414` | Wave 2A 检查 `ec` 与空路径并补单测 | 待修复 |
+| B4-06 | `touchbar_coordinator.cpp` 无 `try/catch` 调用抛异常 `temp_directory_path()` 致闪退 | **P1** / 高可信风险 | `apps/windows-host/src/touchbar_coordinator.cpp:319-332` | Wave 2A 改用非抛出重载并判空 | 待修复 |
+| B5-01 | OHOS `OH_VideoDecoder` 队列超限或瞬时 push 报错永久泄漏缓冲索引 | **P1** / 高可信风险 | `rust/crates/deskmate-ohos-ffi/src/video_decoder.rs:324-327,413-460,548-552` | Wave 2B 修复缓冲归还/恢复并补单测 | 待修复 |
+| B5-02 | OHOS 解码器重开未清零累计帧计数导致 `DisplayTransitionState` 提前撤除遮罩 | **P1** / 高可信风险 | `deskmate-ohos-ffi/src/video_decoder.rs`, `DisplayTransitionState.ets:576-620` | Wave 2B 修复增量/基线判定并补契约测试 | 待修复 |
+| B5-03 | OHOS `ControlCommand::Flush` 未清空已入队旧 `inner.events` | **P1** / 高可信风险 | `rust/crates/deskmate-ohos-ffi/src/video_decoder.rs:518-568` | Wave 2B 清空旧事件并补单测 | 待修复 |
+| B5-04 | OHOS NAPI `SurfaceDestroyed` 未加锁及 `CleanupRuntime` 裸指针竞态 | **P1** / 待验证 | `apps/harmonyos-client/entry/src/main/cpp/napi_init.cpp:54-61,849-862,1188-1196` | Wave 2B 统一加锁保护 | 待修复 |
+| B6-01 | Android `surfaceDestroyed` 150ms 超时提前返回致 MediaCodec 向已毁 Surface 渲染 | **P1** / 高可信风险 | `runtime.rs:51,1624-1645`, `MainActivity.java:5867-5870` | Wave 2B 联动 B1-06 序列确认与加宽/同步退出 | 待修复 |
+| B6-02 | Android `AudioPlayer::push` 自动重开失败一次后永久清零采样率致永久失声 | **P1** / 高可信风险 | `rust/crates/deskmate-android-ffi/src/audio_player.rs:279-375` | Wave 2B 保留目标格式、加退避重开并补单测 | 待修复 |
+| B6-03 | Android `jni_bridge` 单锁阻塞 UI 线程 `snapshot()`/`touchFrame()` | **P1** / 高可信风险 | `rust/crates/deskmate-android-ffi/src/jni_bridge.rs:162-212` | Wave 2B 拆锁或异步化慢停机路径 | 待修复 |
+| B6-04 | `stopSessionForHandle` 先关借用 fd 再 join USB worker（POSIX fd 复用窗口） | **P1** / 待验证 | `MainActivity.java:5841-5845`, `fd_byte_io.rs:335-341` | Phase 3 结合压测评估设计权衡 | 待调查 |
+| B7A-01 | 桌面 `ConfigV2` v2.4→v2.5 迁移函数生产零调用且损坏配置会被 `ConfigWriter` 覆盖 | **P1** / 高可信风险 | `desktop/crates/deskmate-app/src/migration.rs`, `config.rs`, `main.rs` | Wave 2B 接入启动迁移与损坏备份保护 | 待修复 |
+| B7B-01 | Tag 发布绕过 CI 门禁且 Windows 发布流零测试、无构建前版本校验 | **P1** / 高可信风险 | `.github/workflows/release-macos.yml`, `release-windows.yml` | Wave 2B/Phase 6 加门禁与测试步骤 | 待修复 |
+| B7B-02 | Windows 发布流下载 `llvm-mingw` 无 SHA-256 校验且与远程构建机漂移 | **P1** / 高可信风险 | `.github/workflows/release-windows.yml:57-64`, `scripts/build-windows-remote.sh:28` | Wave 2B 固定校验和并对齐版本 | 待修复 |
+| B7B-03 | macOS `UpdateManager.swift` 未校验 HTTP 重定向与 `github.com` 仓库路径前缀 | **P1** / 高可信风险 | `apps/macos-host/Sources/UpdateManager.swift:721,1037-1046,1182-1192` | Wave 2B 加重定向代理与白名单单测 | 待修复 |
+| B7B-04 | 缺少 Android 正式包 / HarmonyOS HAP / `update-manifest.json` 自动化校验流程 | **P1** / 高可信风险 | `.github/workflows/`, `release-checklist.md` | Phase 6 补齐校验流与发布指引 | 待修复 |
+| P2-汇总 | 共 50 项 P2（含鸿蒙 HUD `@Builder` 冻结 `B5-05`、Android Manifest 误标 `usb.host` `B6-10`、`V-001` 剩余 7 脚本 `B7B-07`、`c96faf0` 4 Hz 空闲诊断 `B3-10` 等） | **P2** / 见归档 | 见 [Phase 1 体检归档](audits/phase1-v2.5.2.md) | 按 Phase 2B–Phase 6 分批治理 | 待修复 |
 
 ## 访谈已查证的待办线索
 
@@ -27,14 +58,14 @@
 
 | 编号 | 线索与事实 | 来源 | 后续动作 | 当前限制 |
 |---|---|---|---|---|
-| V-001 | HarmonyOS 的 ArkTS 契约脚本未在主 CI 中执行 | `apps/harmonyos-client/tests/`、`.github/workflows/ci.yml` | 核实脚本依赖与退出码，后续纳入适用门禁 | 未执行，不能推断测试通过或失败 |
-| V-002 | v2.5.1 与其前一提交的主 CI 中 macOS 任务因 Runner 容量未执行 | GitHub Actions `52283747645`、`52281378003` | 后续以受信任环境补做对应检查 | 未执行不等于失败或通过 |
+| V-001 | HarmonyOS 8 个 ArkTS 契约脚本仅 1 个（`run_mobile_workspace_arkts_test.py`，`0539fb1` 引入）在主 CI 执行，其余 7 个未入 CI | `apps/harmonyos-client/tests/`、`.github/workflows/ci.yml` | **已实测 8/8 本地全通过**，均仅依赖 `python3` + `node`，计划在 Wave 2B / Phase 6 全部纳入 Ubuntu CI | 尚未写入 `.github/workflows/ci.yml` |
+| V-002 | v2.5.1 与其前一提交的主 CI 中 macOS 任务因 Runner 容量未执行；`ci.yml` 仍并发调度 2 个 `macos-15` 任务 | GitHub Actions `52283747645`、`52281378003`、`.github/workflows/ci.yml` | **已在本地针对 `v2.5.2` 补齐 `make -C apps/macos-host test` 与 `app-test`（全通过）**；后续评估合并 CI macOS job | GitHub Actions 在线运行状态待下次 PR/Push 复核 |
 | V-003 | Android 的 Host 组合、压感笔与四端 AOA HID 尚未形成全组合真机证明 | 各端 README、`docs/verification.md` | 在[测试矩阵](test-matrix.md)记录实际设备与结果 | 无可用设备时标未测，不借文档推断 |
-| V-004 | 应用市场实际可安装的 HarmonyOS 版本需与 GitHub 版本分开记录 | README 与 Release 状态 | 测量跨版本兼容前确认在售版本 | 当前未查询商店状态 |
+| V-004 | 应用市场实际可安装的 HarmonyOS 版本需与 GitHub 版本分开记录 | README 与 Release 状态 | 已核实 `v2.5.0→v2.5.2` 线缆协议零变更（`K_WIRE_VERSION = 1`）；跨版本实测前仍需确认商店在售版本 | 当前未查询商店状态 |
 
 ## 历史回归候选
 
-[#73](https://github.com/SupremacySakura/desk-mate/issues/73) Windows 扩展屏创建失败、[#72](https://github.com/SupremacySakura/desk-mate/issues/72) 模式切换内存增长、[#71](https://github.com/SupremacySakura/desk-mate/issues/71) UsbDk 影响蓝牙、[#70](https://github.com/SupremacySakura/desk-mate/issues/70) 特殊 TEMP 目录闪退、[#41](https://github.com/SupremacySakura/desk-mate/issues/41) ADB 占用误报均曾在旧版本报告且已关闭。
+[#73](https://github.com/SupremacySakura/desk-mate/issues/73) Windows 扩展屏创建失败（残余 `B4-02/03/04/08/10`）、[#72](https://github.com/SupremacySakura/desk-mate/issues/72) 模式切换内存增长（残余 `B4-07` `MftReaper` 无上限重试）、[#71](https://github.com/SupremacySakura/desk-mate/issues/71) UsbDk 影响蓝牙（代码过滤严密，保留真机矩阵验证）、[#70](https://github.com/SupremacySakura/desk-mate/issues/70) 特殊 TEMP 目录闪退（残余 `B4-05/06/11`）、[#41](https://github.com/SupremacySakura/desk-mate/issues/41) ADB 占用误报（残余 `B4-09`）。详情见 [Phase 1 体检归档](audits/phase1-v2.5.2.md)。
 
 后续只将它们作为针对性回归候选，先在当前版本按原始环境或等价条件检查。复现失败也要记录版本、环境和覆盖边界。
 
