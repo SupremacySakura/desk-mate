@@ -131,6 +131,7 @@ export interface EngineSnapshot {
   rxBytes: number;
   lifecycle: string;
   surface: string;
+  surface_generation?: number;
   framesReceived: number;
   framesDropped: number;
   decoderRendered: number;

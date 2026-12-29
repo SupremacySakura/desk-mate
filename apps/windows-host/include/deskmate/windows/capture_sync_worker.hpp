@@ -33,7 +33,8 @@ class CaptureSyncWorker {
   CaptureSyncWorker& operator=(const CaptureSyncWorker&) = delete;
 
   void start(std::function<void()> sync_fn) {
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_);
+    join_cv_.wait(lock, [this] { return !joining_; });
     if (worker_.joinable()) {
       return;
     }
@@ -41,6 +42,7 @@ class CaptureSyncWorker {
     sync_requested_ = false;
     suspended_ = false;
     running_ = false;
+    joined_ = false;
     in_flight_.store(false, std::memory_order_release);
     sync_fn_ = std::move(sync_fn);
     worker_ = std::thread([this] { run(); });
@@ -99,10 +101,31 @@ class CaptureSyncWorker {
   }
 
   void stop_and_join() {
-    request_stop();
-    if (worker_.joinable()) {
-      worker_.join();
+    std::thread to_join;
+    {
+      std::unique_lock lock(mutex_);
+      stop_requested_ = true;
+      sync_requested_ = false;
+      cv_.notify_all();
+      if (worker_.joinable() && !joining_) {
+        joining_ = true;
+        to_join = std::move(worker_);
+      } else if (joining_) {
+        join_cv_.wait(lock, [this] { return !joining_; });
+        return;
+      } else if (joined_) {
+        return;
+      } else {
+        return;
+      }
     }
+    to_join.join();
+    {
+      std::lock_guard lock(mutex_);
+      joining_ = false;
+      joined_ = true;
+    }
+    join_cv_.notify_all();
   }
 
  private:
@@ -146,12 +169,15 @@ class CaptureSyncWorker {
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::condition_variable idle_cv_;
+  std::condition_variable join_cv_;
   std::thread worker_;
   std::function<void()> sync_fn_;
   bool stop_requested_{false};
   bool sync_requested_{false};
   bool suspended_{false};
   bool running_{false};
+  bool joining_{false};
+  bool joined_{false};
   std::atomic<bool> in_flight_{false};
 };
 

@@ -46,6 +46,7 @@ void HostController::reap_finished_channels() {
       ch->session->close_transport();
     }
     if (ch->injector != nullptr) {
+      std::lock_guard ilock(ch->injector_mutex);
       ch->injector->reset();
     }
     release_mic_ownership_for_link(ch);

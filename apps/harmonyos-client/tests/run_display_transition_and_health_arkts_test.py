@@ -76,7 +76,7 @@ def find_js_engine() -> list[str]:
 
 def transpile_display_transition(ets_source: str) -> str:
     js = re.sub(
-        r"export\s+interface\s+DisplayTransitionHealthSample\s*\{[^}]*\}",
+        r"export\s+interface\s+(?:DisplayTransitionHealthSample|SurfaceGenerationResolution)\s*\{[^}]*\}",
         "",
         ets_source,
         flags=re.DOTALL,
@@ -85,12 +85,12 @@ def transpile_display_transition(ets_source: str) -> str:
     js = re.sub(r"\bpublic\s+", "", js)
     js = re.sub(r"\bprivate\s+", "", js)
     js = re.sub(r"\breadonly\s+", "", js)
-    # Strip return type annotations on methods: `): void {`
+    # Strip return type annotations on methods/functions: `): void {`
     js = re.sub(r"\)\s*:\s*[A-Za-z_][A-Za-z0-9_]*\s*\{", ") {", js)
     # Strip parameter/variable type annotations (`foo?: Type` or `foo: Type`)
     js = re.sub(
         r"([A-Za-z_][A-Za-z0-9_]*)\s*\??\s*:\s*"
-        r"(?:number|boolean|string|DisplayTransitionHealthSample)\b",
+        r"(?:number\s*\|\s*undefined|number|boolean|string|DisplayTransitionHealthSample|SurfaceGenerationResolution)\b",
         r"\1",
         js,
     )
@@ -713,6 +713,77 @@ function makeHealth(overrides) {
   check(dtZero.isVisible(), "b5_02_zero_baseline", "stays masked when baseline=0 and current=0");
   dtZero.onSessionSample(true, true, 'streaming', 3, 1, 2, 1, 1200, makeHealth({ workMode: 3, framesRendered: 1 }));
   check(!dtZero.isVisible(), "b5_02_zero_baseline", "clears when baseline=0 and current=1");
+}
+
+// 5A2. P1-08: Fast Surface A (attached, gen 1) -> detached -> Surface B (attached, gen 2) between polls
+{
+  const dt = new DisplayTransitionState();
+  let lastNativeGen = -1;
+  let lastAttached = false;
+  let localGen = 0;
+
+  // Poll 0: initial detached (native gen 0)
+  const r0 = resolveSurfaceGeneration(0, false, lastNativeGen, lastAttached, localGen);
+  lastNativeGen = r0.nextNativeSurfaceGen;
+  lastAttached = r0.nextSurfaceAttached;
+  localGen = r0.generation;
+  check(r0.generation === 0 && r0.changed === true, "p1_08_init_native_zero", JSON.stringify(r0));
+  dt.onSurfaceGenerationChanged(localGen, 1000);
+  check(dt.getSurfaceGeneration() === 0, "p1_08_init_dt_gen", "expected 0");
+
+  // Poll 1: Surface A attached (native gen 1), renders first frame -> clears overlay
+  const r1 = resolveSurfaceGeneration(1, true, lastNativeGen, lastAttached, localGen);
+  lastNativeGen = r1.nextNativeSurfaceGen;
+  lastAttached = r1.nextSurfaceAttached;
+  localGen = r1.generation;
+  check(r1.generation === 1 && r1.changed === true, "p1_08_attach_a", JSON.stringify(r1));
+  dt.onSurfaceGenerationChanged(localGen, 1250);
+  dt.onSessionSample(true, true, 'streaming', 1, 1, 1, 1, 1300, makeHealth({ framesReceived: 10, framesRendered: 10 }), localGen);
+  check(!dt.isVisible(), "p1_08_attach_a_cleared", "overlay clears after Surface A renders");
+  check(dt.getReadinessStage() === DisplayTransitionState.READINESS_RENDER_COMMITTED, "p1_08_attach_a_ready", "committed after Surface A frame");
+
+  // Poll 2: consecutive surface === 'attached', native surface_generation jumped 1 -> 2
+  // (Surface A destroyed & Surface B created between two 250ms polls), stale framesRendered=10
+  const r2 = resolveSurfaceGeneration(2, true, lastNativeGen, lastAttached, localGen);
+  lastNativeGen = r2.nextNativeSurfaceGen;
+  lastAttached = r2.nextSurfaceAttached;
+  localGen = r2.generation;
+  check(r2.generation === 2 && r2.changed === true, "p1_08_fast_rebuild", JSON.stringify(r2));
+  dt.onSurfaceGenerationChanged(localGen, 1550);
+  check(dt.getSurfaceGeneration() === 2, "p1_08_dt_gen_2", "expected gen 2");
+  check(dt.getReadinessStage() === DisplayTransitionState.READINESS_WAITING, "p1_08_reset_waiting", "readiness reset on gen 2");
+  dt.onSessionSample(true, true, 'streaming', 1, 1, 1, 1, 1550, makeHealth({ framesReceived: 10, framesRendered: 10 }), localGen);
+  check(dt.isVisible(), "p1_08_mask_shown_stale", "overlay must show on stale pre-destroy frame count");
+  check(dt.getReason() === 'first_frame', "p1_08_mask_reason", "expected first_frame, got " + dt.getReason());
+
+  // Poll 3: still stale framesRendered=10 on gen 2 -> overlay MUST stay visible
+  const r3 = resolveSurfaceGeneration(2, true, lastNativeGen, lastAttached, localGen);
+  check(r3.generation === 2 && r3.changed === false, "p1_08_same_gen_2", JSON.stringify(r3));
+  dt.onSessionSample(true, true, 'streaming', 1, 1, 1, 1, 1800, makeHealth({ framesReceived: 12, framesRendered: 10 }), r3.generation);
+  check(dt.isVisible(), "p1_08_mask_stays_visible", "overlay must remain visible until new post-rebuild frames render");
+
+  // Poll 4: post-rebuild frame renders (framesRendered: 11 > baseline 10) -> clears overlay & commits
+  dt.onSessionSample(true, true, 'streaming', 1, 2, 1, 1, 2050, makeHealth({ framesReceived: 13, framesRendered: 11 }), r3.generation);
+  check(!dt.isVisible(), "p1_08_clears_after_new_frame", "overlay clears once new Surface B frame renders");
+  check(dt.getReadinessStage() === DisplayTransitionState.READINESS_RENDER_COMMITTED, "p1_08_committed_gen_2", "readiness advances to RENDER_COMMITTED on gen 2");
+
+  // Poll 5: detach-only snapshot with unchanged native surface_generation=2 -> does NOT bump generation
+  const rDet = resolveSurfaceGeneration(2, false, lastNativeGen, lastAttached, localGen);
+  check(rDet.generation === 2 && rDet.changed === false && rDet.nextSurfaceAttached === false, "p1_08_detach_same_gen", JSON.stringify(rDet));
+
+  // Fallback path: legacy/synthetic snapshots omitting surface_generation (undefined)
+  const f1 = resolveSurfaceGeneration(undefined, true, -1, false, 0);
+  check(f1.generation === 1 && f1.changed === true && f1.nextNativeSurfaceGen === -1 && f1.nextSurfaceAttached === true, "p1_08_fallback_attach", JSON.stringify(f1));
+  const f2 = resolveSurfaceGeneration(undefined, true, f1.nextNativeSurfaceGen, f1.nextSurfaceAttached, f1.generation);
+  check(f2.generation === 1 && f2.changed === false, "p1_08_fallback_steady", JSON.stringify(f2));
+  const f3 = resolveSurfaceGeneration(undefined, false, f2.nextNativeSurfaceGen, f2.nextSurfaceAttached, f2.generation);
+  check(f3.generation === 2 && f3.changed === true && f3.nextSurfaceAttached === false, "p1_08_fallback_detach", JSON.stringify(f3));
+
+  // Invalid native values (NaN / -1 / Infinity) fall back safely
+  const fNan = resolveSurfaceGeneration(NaN, true, -1, false, 4);
+  check(fNan.generation === 5 && fNan.changed === true, "p1_08_nan_fallback", JSON.stringify(fNan));
+  const fNeg = resolveSurfaceGeneration(-1, true, -1, false, 4);
+  check(fNeg.generation === 5 && fNeg.changed === true, "p1_08_neg_fallback", JSON.stringify(fNeg));
 }
 
 // 5B. Surface generation invalidation (4 -> 5), readiness labels, non-video modes (2, 4, 5), and static black screen
@@ -1641,6 +1712,42 @@ print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT la
         raise AssertionError("Index.d.ts missing probeLanHostAsync")
     if "probeHostAsync(" not in lan_mgr_src:
         raise AssertionError("LanConnectionManager.ets missing probeHostAsync")
+
+    # P1-08 static wiring checks: native surface_generation flows from EngineSnapshot -> resolveSurfaceGeneration -> DisplayTransitionState
+    ui_models_src = UI_MODELS_ETS.read_text(encoding="utf-8")
+    engine_snap_match = re.search(
+        r"export\s+interface\s+EngineSnapshot\s*\{([^}]*)\}",
+        ui_models_src,
+        re.DOTALL,
+    )
+    if not engine_snap_match or "surface_generation?: number;" not in engine_snap_match.group(1):
+        raise AssertionError("UiModels.ets EngineSnapshot missing 'surface_generation?: number;'")
+    for required in (
+        "private lastNativeSurfaceGeneration: number = -1;",
+        "resolveSurfaceGeneration(",
+        "parsed.surface_generation,",
+        "this.displayTransition.onSurfaceGenerationChanged(this.displaySurfaceGeneration, now);",
+    ):
+        if required not in index_src:
+            raise AssertionError(f"Index.ets missing P1-08 surface_generation wiring: {required}")
+    on_sample_match = re.search(
+        r"this\.displayTransition\.onSessionSample\((.*?)\);",
+        index_src,
+        re.DOTALL,
+    )
+    if not on_sample_match or "this.displaySurfaceGeneration" not in on_sample_match.group(1):
+        raise AssertionError("Index.ets onSessionSample must pass this.displaySurfaceGeneration")
+    disappear_match = re.search(
+        r"aboutToDisappear\(\): void \{.*?\n  \}",
+        index_src,
+        re.DOTALL,
+    )
+    if (
+        not disappear_match
+        or "this.lastNativeSurfaceGeneration >= 0" not in disappear_match.group(0)
+        or "this.lastNativeSurfaceGeneration = -1;" not in disappear_match.group(0)
+    ):
+        raise AssertionError("Index.ets aboutToDisappear() must reset lastNativeSurfaceGeneration without colliding with native surface_generation")
 
     cgnat_match = re.search(r"(export\s+function\s+isCgnatTailscaleIpv4\s*\(.*?\n\})", lan_mgr_src, re.DOTALL)
     err_match = re.search(r"(export\s+function\s+lanErrorDisplayMessage\s*\(.*?\n\})", lan_mgr_src, re.DOTALL)

@@ -286,6 +286,15 @@ impl AudioPlayer {
         {
             return true;
         }
+        if is_reopen {
+            let now_ns = sys::monotonic_now_ns();
+            if self.last_reopen_attempt_ns != 0
+                && now_ns.saturating_sub(self.last_reopen_attempt_ns) < REOPEN_COOLDOWN_NS
+            {
+                return false;
+            }
+            self.last_reopen_attempt_ns = now_ns.max(1);
+        }
         self.close_inner(!is_reopen);
         if is_reopen {
             self.sample_rate_hz = sample_rate_hz;
@@ -433,15 +442,9 @@ impl AudioPlayer {
             return;
         }
         if self.needs_reopen() && self.sample_rate_hz > 0 && self.channels > 0 {
-            let now_ns = sys::monotonic_now_ns();
-            if self.last_reopen_attempt_ns == 0
-                || now_ns.saturating_sub(self.last_reopen_attempt_ns) >= REOPEN_COOLDOWN_NS
-            {
-                self.last_reopen_attempt_ns = now_ns.max(1);
-                let sr = self.sample_rate_hz;
-                let ch = self.channels;
-                let _ = self.open_inner(sr, ch, true);
-            }
+            let sr = self.sample_rate_hz;
+            let ch = self.channels;
+            let _ = self.open_inner(sr, ch, true);
         }
         if let Some(active) = &self.active {
             // SAFETY: `active.ctx` is live while `active` exists; only `producer` is touched here.

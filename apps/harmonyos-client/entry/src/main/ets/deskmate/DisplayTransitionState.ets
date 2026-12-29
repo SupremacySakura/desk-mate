@@ -18,6 +18,58 @@ export interface DisplayTransitionHealthSample {
   reconnectPending: boolean;
 }
 
+export interface SurfaceGenerationResolution {
+  generation: number;
+  changed: boolean;
+  nextNativeSurfaceGen: number;
+  nextSurfaceAttached: boolean;
+}
+
+/**
+ * Resolves the effective surface generation from native monotonic snapshot data,
+ * falling back to local boolean attach/detach tracking only for legacy or
+ * synthetic snapshots that omit `surface_generation`.
+ */
+export function resolveSurfaceGeneration(
+  nativeSurfaceGeneration: number | undefined,
+  surfaceAttached: boolean,
+  prevNativeSurfaceGen: number,
+  prevSurfaceAttached: boolean,
+  fallbackLocalGen: number
+): SurfaceGenerationResolution {
+  if (
+    nativeSurfaceGeneration !== undefined &&
+    Number.isFinite(nativeSurfaceGeneration) &&
+    nativeSurfaceGeneration >= 0
+  ) {
+    const normalizedNative: number = Math.floor(nativeSurfaceGeneration);
+    return {
+      generation: normalizedNative,
+      changed: normalizedNative !== prevNativeSurfaceGen,
+      nextNativeSurfaceGen: normalizedNative,
+      nextSurfaceAttached: surfaceAttached
+    };
+  }
+  const safeFallback: number =
+    Number.isFinite(fallbackLocalGen) && fallbackLocalGen >= 0
+      ? Math.floor(fallbackLocalGen)
+      : 0;
+  if (surfaceAttached !== prevSurfaceAttached) {
+    return {
+      generation: safeFallback + 1,
+      changed: true,
+      nextNativeSurfaceGen: prevNativeSurfaceGen,
+      nextSurfaceAttached: surfaceAttached
+    };
+  }
+  return {
+    generation: safeFallback,
+    changed: false,
+    nextNativeSurfaceGen: prevNativeSurfaceGen,
+    nextSurfaceAttached: surfaceAttached
+  };
+}
+
 export class DisplayTransitionState {
   public static readonly TIMEOUT_MS: number = 10000;
   public static readonly STALL_SHOW_DELAY_MS: number = 1200;

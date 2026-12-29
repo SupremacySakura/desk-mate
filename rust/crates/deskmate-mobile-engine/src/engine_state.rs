@@ -65,19 +65,19 @@ impl Default for OrderedInputQueue {
     }
 }
 
-const fn is_terminal_touch_kind(kind: InputKind) -> bool {
+pub(crate) const fn is_terminal_touch_kind(kind: InputKind) -> bool {
     matches!(kind, InputKind::TouchUp | InputKind::TouchCancel)
 }
 
-const fn is_coalescable_input_kind(kind: InputKind) -> bool {
+pub(crate) const fn is_coalescable_input_kind(kind: InputKind) -> bool {
     matches!(kind, InputKind::TouchMove | InputKind::Scroll)
 }
 
-const fn is_critical_pen_phase(phase: PenPhase) -> bool {
+pub(crate) const fn is_critical_pen_phase(phase: PenPhase) -> bool {
     matches!(phase, PenPhase::Down | PenPhase::Up | PenPhase::Cancel)
 }
 
-const fn is_terminal_pen_phase(phase: PenPhase) -> bool {
+pub(crate) const fn is_terminal_pen_phase(phase: PenPhase) -> bool {
     matches!(phase, PenPhase::Up | PenPhase::Cancel)
 }
 

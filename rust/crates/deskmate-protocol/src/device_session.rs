@@ -1237,8 +1237,10 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
                     surface_generation: self.surface_generation,
                     recovery_id: None,
                 };
-                self.last_good_frame = Some(frame.clone());
-                self.push_received_frame(frame);
+                let frame_clone = frame.clone();
+                if self.push_received_frame(frame) {
+                    self.last_good_frame = Some(frame_clone);
+                }
                 return;
             }
             if (header.flags & K_FLAG_KEY_FRAME) == 0 {
@@ -1280,8 +1282,10 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
                 surface_generation: self.surface_generation,
                 recovery_id: None,
             };
-            self.last_good_frame = Some(frame.clone());
-            self.push_received_frame(frame);
+            let frame_clone = frame.clone();
+            if self.push_received_frame(frame) {
+                self.last_good_frame = Some(frame_clone);
+            }
             return;
         } else if self.core.state() != SessionState::Streaming {
             self.fail_with(SessionFailure::UnexpectedMessage, true);
@@ -1316,22 +1320,41 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
             surface_generation: self.surface_generation,
             recovery_id,
         };
-        self.last_good_frame = Some(frame.clone());
-        self.push_received_frame(frame);
+        let frame_clone = frame.clone();
+        if self.push_received_frame(frame) {
+            self.last_good_frame = Some(frame_clone);
+        }
     }
 
-    fn push_received_frame(&mut self, frame: ReceivedVideoFrame) {
+    fn push_received_frame(&mut self, frame: ReceivedVideoFrame) -> bool {
         if self.received_frames.len() >= K_MAX_QUEUED_VIDEO_FRAMES {
-            // Preserve keyframes when possible by dropping the oldest non-keyframe first;
-            // fall back to the oldest frame when all queued frames are keyframes.
-            let drop_idx = self
+            if (frame.header.flags & K_FLAG_KEY_FRAME) != 0 {
+                // Incoming keyframe starts a fresh complete GOP.
+                self.received_frames.clear();
+                self.received_frames.push(frame);
+                return true;
+            }
+            if let Some(next_key_idx) = self
                 .received_frames
                 .iter()
-                .position(|f| (f.header.flags & K_FLAG_KEY_FRAME) == 0)
-                .unwrap_or(0);
-            self.received_frames.remove(drop_idx);
+                .enumerate()
+                .skip(1)
+                .find(|(_, f)| (f.header.flags & K_FLAG_KEY_FRAME) != 0)
+                .map(|(idx, _)| idx)
+            {
+                // Drop the entire older GOP before the next queued keyframe.
+                self.received_frames.drain(..next_key_idx);
+                self.received_frames.push(frame);
+                return true;
+            }
+            // Single long GOP with no newer keyframe and incoming frame is a P-frame:
+            // preserve the intact prefix, drop this P-frame, and request recovery so
+            // subsequent dependent P-frames are gated until a fresh IDR arrives.
+            let _ = self.request_idr();
+            return false;
         }
         self.received_frames.push(frame);
+        true
     }
 
     fn process_audio(&mut self, header: &Header, payload: &[u8]) {
@@ -1918,44 +1941,137 @@ mod tests {
 
     #[test]
     fn received_frames_queue_is_bounded_and_preserves_keyframes() {
-        let config = DeviceSessionConfig {
-            session_nonce: 1,
-            protocol_revision: 1,
-            ..DeviceSessionConfig::default()
-        };
-        let mut session = DeviceSession::new(
-            DummyIo,
-            SteadyClock::new(),
-            config,
-            NoopDeviceBoundary,
-            None,
-        );
-        // First push a keyframe, then flood with non-keyframes beyond the cap.
-        session.push_received_frame(make_frame(0, true));
-        for seq in 1..=(K_MAX_QUEUED_VIDEO_FRAMES as u32 + 20) {
-            session.push_received_frame(make_frame(seq, false));
+        let mut session = streaming_device_session(1, 10);
+        // Single long GOP: overflow must NOT pluck P1 from the middle; it drops the
+        // incoming P-frame and activates recovery gating instead.
+        assert!(session.push_received_frame(make_frame(0, true)));
+        for seq in 1..(K_MAX_QUEUED_VIDEO_FRAMES as u32) {
+            assert!(session.push_received_frame(make_frame(seq, false)));
         }
         assert_eq!(session.received_frames.len(), K_MAX_QUEUED_VIDEO_FRAMES);
-        assert!(
-            session.received_frames.iter().any(|f| f.header.seq == 0),
-            "keyframe should be preserved when evicting non-keyframes"
-        );
-        assert_eq!(
-            session.received_frames.last().unwrap().header.seq,
-            K_MAX_QUEUED_VIDEO_FRAMES as u32 + 20
-        );
+        assert!(!session.push_received_frame(make_frame(K_MAX_QUEUED_VIDEO_FRAMES as u32, false)));
+        assert!(session.recovery_gated());
+        assert_eq!(session.received_frames.len(), K_MAX_QUEUED_VIDEO_FRAMES);
+        assert_eq!(session.received_frames.first().unwrap().header.seq, 0);
+        assert_eq!(session.received_frames[1].header.seq, 1);
 
-        // When every queued frame is a keyframe, drop the oldest keyframe cleanly.
+        // Incoming keyframe on overflow replaces stale queued frames with a fresh complete GOP.
         session.received_frames.clear();
         for seq in 0..(K_MAX_QUEUED_VIDEO_FRAMES as u32 + 10) {
-            session.push_received_frame(make_frame(seq, true));
+            assert!(session.push_received_frame(make_frame(seq, true)));
         }
-        assert_eq!(session.received_frames.len(), K_MAX_QUEUED_VIDEO_FRAMES);
-        assert_eq!(session.received_frames.first().unwrap().header.seq, 10);
+        // seq 64 triggers clear() -> [64], then seq 65..=73 append -> 10 frames starting at 64.
+        assert_eq!(session.received_frames.len(), 10);
+        assert_eq!(
+            session.received_frames[0].header.seq,
+            K_MAX_QUEUED_VIDEO_FRAMES as u32
+        );
         assert_eq!(
             session.received_frames.last().unwrap().header.seq,
             K_MAX_QUEUED_VIDEO_FRAMES as u32 + 9
         );
+    }
+
+    #[test]
+    fn overflow_with_newer_keyframe_drops_only_older_gop() {
+        let mut session = streaming_device_session(1, 10);
+        let split_idr = 31u32;
+        assert!(session.push_received_frame(make_frame(0, true)));
+        for seq in 1..split_idr {
+            assert!(session.push_received_frame(make_frame(seq, false)));
+        }
+        assert!(session.push_received_frame(make_frame(split_idr, true)));
+        for seq in (split_idr + 1)..(K_MAX_QUEUED_VIDEO_FRAMES as u32) {
+            assert!(session.push_received_frame(make_frame(seq, false)));
+        }
+        assert_eq!(session.received_frames.len(), K_MAX_QUEUED_VIDEO_FRAMES);
+
+        // Pushing P64 drops IDR0..P30 and preserves intact IDR31, P32..P64.
+        let p64 = K_MAX_QUEUED_VIDEO_FRAMES as u32;
+        assert!(session.push_received_frame(make_frame(p64, false)));
+        assert!(!session.recovery_gated());
+        let expected_len = (p64 - split_idr + 1) as usize;
+        assert_eq!(session.received_frames.len(), expected_len);
+        assert_eq!(session.received_frames[0].header.seq, split_idr);
+        assert_ne!(
+            session.received_frames[0].header.flags & K_FLAG_KEY_FRAME,
+            0
+        );
+        for (offset, frame) in session.received_frames.iter().enumerate() {
+            assert_eq!(frame.header.seq, split_idr + offset as u32);
+        }
+    }
+
+    #[test]
+    fn overflow_single_long_gop_drops_pframe_and_triggers_recovery_gate() {
+        let mut session = streaming_device_session(1, 10);
+        let make_header = |seq: u32, flags: u16| Header {
+            msg_type: MessageType::Video as u8,
+            flags,
+            session_nonce: 1,
+            video_stream_id: 10,
+            seq,
+            ..Header::default()
+        };
+
+        // Queue IDR0 + P1..P63 via real process_video() path.
+        session.process_video(make_header(0, K_FLAG_KEY_FRAME), vec![0], None);
+        for seq in 1..(K_MAX_QUEUED_VIDEO_FRAMES as u32) {
+            session.process_video(make_header(seq, 0), vec![seq as u8], None);
+        }
+        assert_eq!(session.received_frames.len(), K_MAX_QUEUED_VIDEO_FRAMES);
+        assert!(!session.recovery_gated());
+        assert!(!session.core.has_outbound());
+
+        // P64 overflows single GOP -> prefix IDR0..P63 intact, recovery gate activated,
+        // RequestIdr queued, last_good_frame stays P63.
+        let p64 = K_MAX_QUEUED_VIDEO_FRAMES as u32;
+        session.process_video(make_header(p64, 0), vec![p64 as u8], None);
+        assert_eq!(session.received_frames.len(), K_MAX_QUEUED_VIDEO_FRAMES);
+        for (idx, frame) in session.received_frames.iter().enumerate() {
+            assert_eq!(frame.header.seq, idx as u32);
+        }
+        assert!(session.recovery_gated());
+        assert!(
+            session.core.has_outbound(),
+            "expected RequestIdr packet queued"
+        );
+        assert_eq!(
+            session.last_good_frame().map(|f| f.header.seq),
+            Some(p64 - 1)
+        );
+        let rid = session
+            .recovery_id()
+            .expect("recovery_id must be allocated");
+
+        // Subsequent P65 is dropped by recovery_gate until matching recovery IDR arrives.
+        session.process_video(make_header(p64 + 1, 0), vec![0x65], None);
+        assert_eq!(session.received_frames.len(), K_MAX_QUEUED_VIDEO_FRAMES);
+        assert_eq!(session.received_frames.last().unwrap().header.seq, p64 - 1);
+
+        // Matching recovery IDR clears gate and starts a fresh intact GOP.
+        session.process_video(
+            make_header(p64 + 2, K_FLAG_KEY_FRAME | K_FLAG_RECOVERY_IDR),
+            vec![0x66],
+            Some(rid),
+        );
+        assert!(!session.recovery_gated());
+        assert_eq!(session.received_frames.len(), 1);
+        assert_eq!(session.received_frames[0].header.seq, p64 + 2);
+    }
+
+    #[test]
+    fn overflow_with_incoming_keyframe_replaces_stale_gop() {
+        let mut session = streaming_device_session(1, 10);
+        assert!(session.push_received_frame(make_frame(0, true)));
+        for seq in 1..(K_MAX_QUEUED_VIDEO_FRAMES as u32) {
+            assert!(session.push_received_frame(make_frame(seq, false)));
+        }
+        let idr64 = K_MAX_QUEUED_VIDEO_FRAMES as u32;
+        assert!(session.push_received_frame(make_frame(idr64, true)));
+        assert!(!session.recovery_gated());
+        assert_eq!(session.received_frames.len(), 1);
+        assert_eq!(session.received_frames[0].header.seq, idr64);
     }
 
     fn streaming_device_session(

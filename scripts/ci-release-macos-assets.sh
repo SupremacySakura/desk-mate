@@ -30,19 +30,128 @@ for artifact in "${ASSETS[@]}"; do
   fi
 done
 
+CLEANUP_PATHS=()
+cleanup_all() {
+  local p
+  for p in "${CLEANUP_PATHS[@]}"; do
+    if [[ -n "$p" ]]; then
+      rm -rf "$p"
+    fi
+  done
+}
+trap cleanup_all EXIT
+
+sha256_of_file() {
+  local file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" | awk '{print tolower($1)}'
+  else
+    shasum -a 256 "$file" | awk '{print tolower($1)}'
+  fi
+}
+
 upload_to_existing_release() {
-  # Check each expected asset individually so partial uploads (missing .dmg or
-  # .sha256 sidecars) self-heal on re-run without overwriting existing assets.
+  # Treat each (artifact, artifact.sha256) as an atomic pair so partial uploads
+  # self-heal without publishing a freshly built sidecar for an older remote binary.
   local existing_assets
-  existing_assets="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
+  existing_assets="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | tr -d '\r')"
+
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  CLEANUP_PATHS+=("$tmp_dir")
+
+  local has_manifest=0
+  local manifest_downloaded=0
+  if printf '%s\n' "$existing_assets" | grep -Fxq "update-manifest.json"; then
+    has_manifest=1
+  fi
+
+  verify_remote_sha_against_manifest() {
+    local bin_name="$1"
+    local remote_sha="$2"
+    if [[ "$has_manifest" -eq 0 ]]; then
+      return 0
+    fi
+    if [[ "$manifest_downloaded" -eq 0 ]]; then
+      gh release download "$RELEASE_TAG" -p "update-manifest.json" -D "$tmp_dir"
+      if [[ ! -f "${tmp_dir}/update-manifest.json" ]]; then
+        echo "ERROR: failed to download update-manifest.json from $RELEASE_TAG" >&2
+        exit 1
+      fi
+      manifest_downloaded=1
+    fi
+    python3 - "${tmp_dir}/update-manifest.json" "$bin_name" "$remote_sha" <<'PYMANIFEST'
+import json
+import pathlib
+import sys
+
+manifest_path, bin_name, remote_sha = sys.argv[1], sys.argv[2], sys.argv[3].lower()
+data = json.loads(pathlib.Path(manifest_path).read_text(encoding="utf-8"))
+artifacts = data.get("artifacts")
+if not isinstance(artifacts, dict):
+    print("ERROR: update-manifest.json missing object field 'artifacts'", file=sys.stderr)
+    sys.exit(1)
+matched = 0
+for platform, entry in artifacts.items():
+    if not isinstance(entry, dict):
+        continue
+    url = str(entry.get("url", "")).split("?", 1)[0].split("#", 1)[0]
+    if url == bin_name or url.endswith("/" + bin_name):
+        matched += 1
+        expected = str(entry.get("sha256", "")).lower()
+        if expected != remote_sha:
+            print(
+                f"ERROR: remote {bin_name} sha256 ({remote_sha}) disagrees with "
+                f"update-manifest.json[{platform}] ({expected})",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+if matched == 0:
+    print(f"Note: update-manifest.json has no entry for {bin_name}; skipping manifest check.")
+PYMANIFEST
+  }
+
   local missing=()
-  local asset name
-  for asset in "${ASSETS[@]}"; do
-    name="$(basename "$asset")"
-    if printf '%s\n' "$existing_assets" | grep -Fxq "$name"; then
-      echo "Release $RELEASE_TAG already contains $name; skipping to preserve existing asset."
+  local PAIRS=(
+    "$DMG_PATH"
+    "$ZIP_PATH"
+  )
+  local bin_path sha_path bin_name sha_name has_bin has_sha remote_sha
+  for bin_path in "${PAIRS[@]}"; do
+    sha_path="${bin_path}.sha256"
+    bin_name="$(basename "$bin_path")"
+    sha_name="$(basename "$sha_path")"
+    has_bin=0
+    has_sha=0
+    if printf '%s\n' "$existing_assets" | grep -Fxq "$bin_name"; then
+      has_bin=1
+    fi
+    if printf '%s\n' "$existing_assets" | grep -Fxq "$sha_name"; then
+      has_sha=1
+    fi
+
+    if [[ "$has_bin" -eq 1 && "$has_sha" -eq 1 ]]; then
+      echo "Release $RELEASE_TAG already contains $bin_name and $sha_name; skipping pair."
+    elif [[ "$has_bin" -eq 0 && "$has_sha" -eq 0 ]]; then
+      missing+=("$bin_path" "$sha_path")
+    elif [[ "$has_bin" -eq 1 && "$has_sha" -eq 0 ]]; then
+      echo "Release $RELEASE_TAG already contains $bin_name but is missing $sha_name; downloading remote binary to compute matching checksum."
+      gh release download "$RELEASE_TAG" -p "$bin_name" -D "$tmp_dir"
+      if [[ ! -f "${tmp_dir}/${bin_name}" ]]; then
+        echo "ERROR: failed to download remote $bin_name from $RELEASE_TAG" >&2
+        exit 1
+      fi
+      remote_sha="$(sha256_of_file "${tmp_dir}/${bin_name}")"
+      if [[ ! "$remote_sha" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "ERROR: invalid SHA-256 computed for remote $bin_name: '$remote_sha'" >&2
+        exit 1
+      fi
+      verify_remote_sha_against_manifest "$bin_name" "$remote_sha"
+      printf '%s  %s\n' "$remote_sha" "$bin_name" > "${tmp_dir}/${sha_name}"
+      missing+=("${tmp_dir}/${sha_name}")
     else
-      missing+=("$asset")
+      echo "ERROR: Release $RELEASE_TAG already contains $sha_name but is missing $bin_name. Refusing to upload a newly built binary that could disagree with the published checksum." >&2
+      exit 1
     fi
   done
   if [[ "${#missing[@]}" -eq 0 ]]; then
@@ -59,7 +168,7 @@ if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
 fi
 
 NOTES_FILE="$(mktemp)"
-trap 'rm -f "$NOTES_FILE"' EXIT
+CLEANUP_PATHS+=("$NOTES_FILE")
 
 python3 - "$RELEASE_TAG" "$RELEASE_VERSION" "$NOTES_FILE" <<'PYEOF'
 import os

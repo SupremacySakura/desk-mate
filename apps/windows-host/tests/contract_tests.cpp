@@ -17048,6 +17048,168 @@ void test_w2a_virtual_display_keepalive_join_concurrency() {
     CHECK(remove_count.load(std::memory_order_acquire) == 1);
     CHECK(active_displays.load(std::memory_order_acquire) == 0);
   }
+
+  // Subcase C: actively mutate managed_ (create_display / destroy_all) right
+  // as exiting.join() unblocks (no artificial wait for destroy_all to finish
+  // before releasing exiting), proving ensure_keepalive_started_locked()
+  // re-acquires mutex_ before inspecting keepalive_thread_ and managed_.
+  for (int iter = 0; iter < 25; ++iter) {
+    VirtualDisplayManager mgr;
+    std::atomic<int> add_count{0};
+    std::atomic<int> remove_count{0};
+    std::atomic<int> active_displays{0};
+    std::atomic<bool> add_entered{false};
+    std::atomic<bool> release_exiting{false};
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+
+    VirtualDisplayManagerTestAccess::DriverHooks hooks;
+    hooks.add_parsec = [&]() -> std::optional<int> {
+      const int idx = add_count.fetch_add(1, std::memory_order_acq_rel);
+      active_displays.fetch_add(1, std::memory_order_acq_rel);
+      if (idx == 0) {
+        std::thread exiting([&]() {
+          std::unique_lock lk(gate_mu);
+          gate_cv.wait(lk, [&] {
+            return release_exiting.load(std::memory_order_acquire);
+          });
+        });
+        VirtualDisplayManagerTestAccess::inject_exiting_keepalive_locked(
+            mgr, std::move(exiting));
+        add_entered.store(true, std::memory_order_release);
+      }
+      return idx;
+    };
+    hooks.remove_parsec = [&](std::uint16_t, std::uint32_t& err) {
+      err = 0;
+      remove_count.fetch_add(1, std::memory_order_acq_rel);
+      active_displays.fetch_sub(1, std::memory_order_acq_rel);
+      return true;
+    };
+    hooks.update_parsec = [](std::uint32_t& err) {
+      err = 0;
+      return true;
+    };
+    hooks.expose_monitor = []() {
+      MonitorInfo m;
+      m.handle = 0xABCD3ULL;
+      m.name = R"(\\.\DISPLAY11)";
+      m.width = 1920;
+      m.height = 1080;
+      m.refresh_hz = 60;
+      m.is_virtual = true;
+      return m;
+    };
+    VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+
+    std::string create_log;
+    std::thread creator([&]() {
+      (void)mgr.create_display(1, 1920, 1080, 60, create_log);
+    });
+
+    while (!add_entered.load(std::memory_order_acquire) ||
+           VirtualDisplayManagerTestAccess::keepalive_thread_joinable(mgr)) {
+      std::this_thread::yield();
+    }
+
+    std::atomic<bool> start_mutators{false};
+    std::thread mutator([&]() {
+      while (!start_mutators.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      std::string log;
+      mgr.destroy_all(log);
+      (void)mgr.create_display(2, 1920, 1080, 60, log);
+      mgr.destroy_all(log);
+    });
+    std::thread releaser([&]() {
+      while (!start_mutators.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      {
+        std::lock_guard lk(gate_mu);
+        release_exiting.store(true, std::memory_order_release);
+      }
+      gate_cv.notify_all();
+    });
+    start_mutators.store(true, std::memory_order_release);
+    mutator.join();
+    releaser.join();
+    creator.join();
+
+    std::string final_log;
+    mgr.destroy_all(final_log);
+    CHECK(add_count.load(std::memory_order_acquire) ==
+          remove_count.load(std::memory_order_acquire));
+    CHECK(active_displays.load(std::memory_order_acquire) == 0);
+  }
+}
+
+void test_capture_sync_worker_concurrent_stop_and_join() {
+  deskmate::windows::CaptureSyncWorker worker;
+  std::mutex start_mu;
+  std::condition_variable start_cv;
+  bool cb_started = false;
+  std::atomic<bool> cb_finished{false};
+
+  worker.start([&]() {
+    {
+      std::lock_guard lk(start_mu);
+      cb_started = true;
+    }
+    start_cv.notify_all();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    cb_finished.store(true, std::memory_order_release);
+  });
+
+  worker.request_sync(true);
+  {
+    std::unique_lock lk(start_mu);
+    CHECK(start_cv.wait_for(lk, std::chrono::seconds(2),
+                            [&] { return cb_started; }));
+  }
+
+  constexpr int kCallers = 4;
+  std::mutex barrier_mu;
+  std::condition_variable barrier_cv;
+  int ready = 0;
+  bool go = false;
+  std::atomic<int> exceptions{0};
+  std::atomic<int> saw_finished{0};
+  std::vector<std::thread> callers;
+  callers.reserve(kCallers);
+  for (int i = 0; i < kCallers; ++i) {
+    callers.emplace_back([&]() {
+      {
+        std::unique_lock lk(barrier_mu);
+        ++ready;
+        if (ready == kCallers) {
+          go = true;
+          barrier_cv.notify_all();
+        } else {
+          barrier_cv.wait(lk, [&] { return go; });
+        }
+      }
+      try {
+        worker.stop_and_join();
+        if (cb_finished.load(std::memory_order_acquire)) {
+          saw_finished.fetch_add(1, std::memory_order_acq_rel);
+        }
+      } catch (...) {
+        exceptions.fetch_add(1, std::memory_order_acq_rel);
+      }
+    });
+  }
+  for (auto& t : callers) {
+    t.join();
+  }
+
+  CHECK(exceptions.load(std::memory_order_acquire) == 0);
+  CHECK(cb_finished.load(std::memory_order_acquire));
+  CHECK(saw_finished.load(std::memory_order_acquire) == kCallers);
+
+  // Subsequent stop_and_join() call must be an idempotent no-op.
+  worker.stop_and_join();
 }
 
 void test_w2a_updater_work_dir_validation() {
@@ -17608,6 +17770,7 @@ int main(int argc, char** argv) {
   test_windows_v250_smart_idle_presets_priority_and_readiness();
   test_w2a_rebind_pause_gate_policy();
   test_w2a_virtual_display_keepalive_join_concurrency();
+  test_capture_sync_worker_concurrent_stop_and_join();
   test_w2a_updater_work_dir_validation();
   test_w3a_session_ending_vs_will_sleep();
   test_w3a_usb_conflict_poll_and_vendor_scoping();

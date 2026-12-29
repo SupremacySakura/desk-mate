@@ -39,6 +39,17 @@ WATCHDOG_ETS = (
     / "deskmate"
     / "DisplayRecoveryWatchdog.ets"
 )
+TRANSITION_ETS = (
+    ROOT
+    / "apps"
+    / "harmonyos-client"
+    / "entry"
+    / "src"
+    / "main"
+    / "ets"
+    / "deskmate"
+    / "DisplayTransitionState.ets"
+)
 INDEX_ETS = (
     ROOT
     / "apps"
@@ -113,11 +124,32 @@ def extract_index_mapping_block(index_source: str) -> str:
     # without touching object literal keys (`framesReceived: receivedNow`).
     js_block = re.sub(
         r"\b(const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*"
-        r"(?:number|boolean|string)\s*=",
+        r"(?:number|boolean|string|SurfaceGenerationResolution)\s*=",
         r"\1 \2 =",
         block,
     )
     return js_block
+
+
+def extract_resolve_surface_generation_js(transition_source: str) -> str:
+    match = re.search(
+        r"(export\s+function\s+resolveSurfaceGeneration\s*\(.*?\n\})",
+        transition_source,
+        re.DOTALL,
+    )
+    if not match:
+        raise AssertionError(
+            f"resolveSurfaceGeneration not found in {TRANSITION_ETS}"
+        )
+    js = match.group(1)
+    js = re.sub(r"\bexport\s+", "", js)
+    js = re.sub(r"\)\s*:\s*SurfaceGenerationResolution\s*\{", ") {", js)
+    js = re.sub(
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:number\s*\|\s*undefined|number|boolean|string)\b",
+        r"\1",
+        js,
+    )
+    return js
 
 
 def transpile_watchdog_ets_to_js(ets_source: str) -> str:
@@ -166,6 +198,7 @@ function runIndexMapping(fn, parsed, ctxOverrides) {{
     currentWorkMode: 1,
     fps: 0,
     displaySurfaceGeneration: 0,
+    lastNativeSurfaceGeneration: -1,
     lastSurfaceAttached: false,
     displayTransition: {{
       onSurfaceGenerationChanged: function() {{}}
@@ -663,9 +696,23 @@ def main() -> int:
 
     # Step 3: Execute real DisplayRecoveryWatchdog.ets + Index.ets value-source checks in JS engine
     transpiled = transpile_watchdog_ets_to_js(watchdog_src)
+    resolve_surface_js = extract_resolve_surface_generation_js(
+        TRANSITION_ETS.read_text(encoding="utf-8")
+    )
     prelude = 'if (typeof print === "undefined") { var print = console.log; }\n'
     mapping_js = build_mapping_verification_js(real_block_js, swapped_block_js)
-    full_js = prelude + transpiled + "\n" + JS_HARNESS + "\n" + mapping_js + "\n" + JS_EPILOGUE
+    full_js = (
+        prelude
+        + transpiled
+        + "\n"
+        + resolve_surface_js
+        + "\n"
+        + JS_HARNESS
+        + "\n"
+        + mapping_js
+        + "\n"
+        + JS_EPILOGUE
+    )
 
     engine_cmd = find_js_engine()
     with tempfile.NamedTemporaryFile(

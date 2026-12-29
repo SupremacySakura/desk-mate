@@ -3266,12 +3266,14 @@ void VirtualDisplayManager::ensure_keepalive_started_locked() {
     }
     std::thread exiting = std::move(keepalive_thread_);
     keepalive_generation_.fetch_add(1, std::memory_order_release);
-    mutex_.unlock();
-    struct RelockGuard {
-      std::mutex& m;
-      ~RelockGuard() { m.lock(); }
-    } relock{mutex_};
-    exiting.join();
+    {
+      mutex_.unlock();
+      struct RelockGuard {
+        std::mutex& m;
+        ~RelockGuard() { m.lock(); }
+      } relock{mutex_};
+      exiting.join();
+    }
     if (keepalive_thread_.joinable() || !has_parsec_displays_locked()) {
       return;
     }

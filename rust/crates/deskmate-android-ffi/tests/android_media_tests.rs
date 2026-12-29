@@ -1088,6 +1088,59 @@ fn audio_player_reopens_after_transient_failure_and_respects_cooldown() {
 }
 
 #[test]
+fn audio_player_open_then_push_respects_reopen_cooldown() {
+    let _guard = test_lock();
+    reset_all_mocks();
+
+    let mut player = AudioPlayer::new();
+    assert!(player.open(48_000, 2));
+    assert!(player.is_open());
+
+    let pcm: Vec<u8> = (0..1024i16)
+        .flat_map(|i| {
+            let s = i.wrapping_mul(10);
+            [s.to_ne_bytes(), s.to_ne_bytes()].concat()
+        })
+        .collect();
+
+    // Simulate AAudio disconnect with transient open failure.
+    audio_mock().fail_all_open.store(true, Ordering::Release);
+    audio_mock().invoke_error_callback(-899);
+    assert!(player.needs_reopen());
+
+    let attempts_before = audio_mock().data.lock().unwrap().open_attempts.len();
+    // Exact production MobileEngine sequence: `if self.audio.open(sr, ch) { self.audio.push(&data); }`.
+    for _ in 0..10 {
+        if player.open(48_000, 2) {
+            player.push(&pcm);
+        }
+    }
+    let attempts_after_burst = audio_mock().data.lock().unwrap().open_attempts.len();
+    assert_eq!(
+        attempts_after_burst,
+        attempts_before + 2,
+        "10 open()->push() frames within 250ms must only fire 1 reopen attempt (EXCLUSIVE + SHARED)"
+    );
+    assert!(!player.is_open());
+    assert!(player.needs_reopen());
+
+    // After 250ms cooldown expires and backend recovers, open()->push() reopens and outputs audio.
+    thread::sleep(Duration::from_millis(270));
+    audio_mock().fail_all_open.store(false, Ordering::Release);
+    assert!(player.open(48_000, 2));
+    player.push(&pcm);
+    assert!(player.is_open());
+    assert!(!player.needs_reopen());
+
+    let mut out = vec![0u8; 256 * 2 * 2];
+    assert_eq!(
+        audio_mock().invoke_data_callback(&mut out, 256),
+        AAUDIO_CALLBACK_RESULT_CONTINUE
+    );
+    assert!(out.iter().any(|&b| b != 0));
+}
+
+#[test]
 fn flush_leaves_awaiting_keyframe_and_drops_pframes_until_keyframe() {
     let _guard = test_lock();
     reset_all_mocks();

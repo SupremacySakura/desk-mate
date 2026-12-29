@@ -129,7 +129,11 @@ import { AboutContentView } from '../components/AboutView';
 import { DiagnosticsView } from '../components/DiagnosticsView';
 import { DisplayHudOverlay } from '../components/DisplayHudOverlay';
 import { DisplayKeyboardOverlay } from '../components/DisplayKeyboardOverlay';
-import { DisplayTransitionState } from '../deskmate/DisplayTransitionState';
+import {
+  DisplayTransitionState,
+  resolveSurfaceGeneration,
+  SurfaceGenerationResolution
+} from '../deskmate/DisplayTransitionState';
 import { DrawingTabletView } from '../components/DrawingTabletView';
 import { ComputerCardModel, EMPTY_COMPUTER_CARD, HomeView } from '../components/HomeView';
 import { ModeGridView } from '../components/ModeGridView';
@@ -388,6 +392,7 @@ struct Index {
   @State private displayTransitionSubtitle: string = '';
   private displayTransition: DisplayTransitionState = new DisplayTransitionState();
   private displaySurfaceGeneration: number = 0;
+  private lastNativeSurfaceGeneration: number = -1;
   private lastSurfaceAttached: boolean = false;
   @State private handshakeHostOs: string = 'unknown';
   @State private trackpadBackend: string = 'unknown';
@@ -1726,9 +1731,17 @@ struct Index {
       const renderedNow: number = parsed.decoderRendered || 0;
       const receivedNow: number = parsed.framesReceived || 0;
       const surfaceAttached: boolean = parsed.surface === 'attached';
-      if (surfaceAttached !== this.lastSurfaceAttached) {
-        this.lastSurfaceAttached = surfaceAttached;
-        this.displaySurfaceGeneration += 1;
+      const surfaceGenResolution: SurfaceGenerationResolution = resolveSurfaceGeneration(
+        parsed.surface_generation,
+        surfaceAttached,
+        this.lastNativeSurfaceGeneration,
+        this.lastSurfaceAttached,
+        this.displaySurfaceGeneration
+      );
+      this.lastNativeSurfaceGeneration = surfaceGenResolution.nextNativeSurfaceGen;
+      this.lastSurfaceAttached = surfaceGenResolution.nextSurfaceAttached;
+      this.displaySurfaceGeneration = surfaceGenResolution.generation;
+      if (surfaceGenResolution.changed) {
         this.displayTransition.onSurfaceGenerationChanged(this.displaySurfaceGeneration, now);
       }
       const inForegroundWithSurface: boolean =
@@ -1994,7 +2007,11 @@ struct Index {
     }
     this.displayGestureToastVisible = false;
     this.clearKeyboardReconnectState();
-    if (this.lastSurfaceAttached) {
+    if (this.lastNativeSurfaceGeneration >= 0) {
+      this.lastSurfaceAttached = false;
+      this.lastNativeSurfaceGeneration = -1;
+      this.displayTransition.clear();
+    } else if (this.lastSurfaceAttached) {
       this.lastSurfaceAttached = false;
       this.displaySurfaceGeneration += 1;
       this.displayTransition.onSurfaceGenerationChanged(this.displaySurfaceGeneration, Date.now());

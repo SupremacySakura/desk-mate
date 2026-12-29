@@ -18,7 +18,8 @@ use deskmate_protocol::protocol::{
     decode_refresh_hz, AudioFrame, ClientPlatform, ColorProfileMode, DisplayResolution,
     DynamicRangeMode, InputEvent, InputKind, MicControlCommand, PenInputEvent, PenPhase,
     PixelFormat, StreamQualityPreset, VideoEncoder, WorkMode, K_CLIPBOARD_MAX_UTF8_BYTES,
-    K_MAX_CAPABILITY_ITEMS, K_MAX_TEXT_INPUT_BYTES, K_MIC_CONTROL_FLAG_PERMISSION_DENIED,
+    K_INPUT_FLAG_FRAME_COMMIT, K_INPUT_FLAG_MULTI_TOUCH_FRAME, K_MAX_CAPABILITY_ITEMS,
+    K_MAX_TEXT_INPUT_BYTES, K_MIC_CONTROL_FLAG_PERMISSION_DENIED,
 };
 use deskmate_protocol::session::{
     session_failure_name, DeviceSessionConfig, SessionCommandStatus, SessionFailure, SessionState,
@@ -90,6 +91,7 @@ impl Drop for WorkerDoneGuard {
 
 fn stop_managed_worker(
     worker: Option<ManagedWorker>,
+    state_lock: &Mutex<()>,
     active_gen: &AtomicU64,
     running: &AtomicBool,
     wake: &WakeSignal,
@@ -97,6 +99,7 @@ fn stop_managed_worker(
     reaper_name: &'static str,
 ) -> bool {
     let Some(w) = worker else {
+        let _guard = state_lock.lock().unwrap_or_else(|e| e.into_inner());
         running.store(false, Ordering::Release);
         return true;
     };
@@ -122,20 +125,24 @@ fn stop_managed_worker(
 
     if finished {
         let _ = w.handle.join();
+        let _guard = state_lock.lock().unwrap_or_else(|e| e.into_inner());
         if active_gen.load(Ordering::Acquire) == w.generation {
             running.store(false, Ordering::Release);
         }
         true
     } else {
-        // Bump generation immediately so when the blocked worker eventually
-        // unblocks and exits it cannot clobber any newly started session.
-        let _ = active_gen.compare_exchange(
-            w.generation,
-            w.generation.wrapping_add(1),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-        running.store(false, Ordering::Release);
+        // Bump generation under `state_lock` immediately so when the blocked worker
+        // eventually unblocks and exits it cannot clobber any newly started session.
+        {
+            let _guard = state_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = active_gen.compare_exchange(
+                w.generation,
+                w.generation.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            running.store(false, Ordering::Release);
+        }
         let handle = w.handle;
         let _ = thread::Builder::new()
             .name(reaper_name.to_owned())
@@ -155,6 +162,43 @@ fn is_lan_current<V, A, M>(shared: &RuntimeShared<V, A, M>, worker_gen: u64) -> 
     shared.active_lan_gen.load(Ordering::Acquire) == worker_gen
 }
 
+fn finish_worker_if_current<V, A, M, F>(
+    shared: &RuntimeShared<V, A, M>,
+    active_gen: &AtomicU64,
+    worker_gen: u64,
+    on_commit: F,
+) -> bool
+where
+    M: NativeMicCapturer,
+    F: FnOnce(),
+{
+    let still_current = {
+        let _guard = shared.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if active_gen.load(Ordering::Acquire) != worker_gen {
+            false
+        } else {
+            let _ = shared.clear_transient_session_state();
+            true
+        }
+    };
+    if !still_current {
+        return false;
+    }
+
+    // Never hold `state_lock` across potentially blocking `capturer.close_mic()`.
+    shared.stop_native_mic_if_current(active_gen, worker_gen);
+
+    // Re-verify generation under `state_lock` before committing exit state so a
+    // stale worker unblocking after a timeout/restart cannot clobber a new session.
+    let _guard = shared.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if active_gen.load(Ordering::Acquire) != worker_gen {
+        return false;
+    }
+    on_commit();
+    true
+}
+
+#[cfg(test)]
 fn clear_transient_if_current<V, A, M>(
     shared: &RuntimeShared<V, A, M>,
     active_gen: &AtomicU64,
@@ -163,12 +207,7 @@ fn clear_transient_if_current<V, A, M>(
 where
     M: NativeMicCapturer,
 {
-    if active_gen.load(Ordering::Acquire) != worker_gen {
-        return false;
-    }
-    let _ = shared.clear_transient_session_state();
-    shared.stop_native_mic();
-    true
+    finish_worker_if_current(shared, active_gen, worker_gen, || {})
 }
 
 #[cfg(unix)]
@@ -698,10 +737,15 @@ impl RuntimeCommand {
     }
 
     const fn is_droppable_on_overflow(&self) -> bool {
-        matches!(
-            self,
-            Self::SendInput(_) | Self::SendPenInput(_) | Self::SendUplinkMicPcm { .. }
-        )
+        match self {
+            Self::SendInput(ev) => {
+                crate::engine_state::is_coalescable_input_kind(ev.kind)
+                    && (ev.flags & K_INPUT_FLAG_MULTI_TOUCH_FRAME) == 0
+            }
+            Self::SendPenInput(ev) => !crate::engine_state::is_critical_pen_phase(ev.phase),
+            Self::SendUplinkMicPcm { .. } => true,
+            _ => false,
+        }
     }
 }
 
@@ -710,6 +754,132 @@ const MAX_RUNTIME_COMMANDS: usize = 512;
 struct QueuedCommand {
     session_epoch: u64,
     command: RuntimeCommand,
+}
+
+fn find_queued_input_frame_end(q: &VecDeque<QueuedCommand>, start: usize) -> usize {
+    if start >= q.len() {
+        return q.len();
+    }
+    let RuntimeCommand::SendInput(first) = &q[start].command else {
+        return start + 1;
+    };
+    if (first.flags & K_INPUT_FLAG_MULTI_TOUCH_FRAME) == 0 {
+        return start + 1;
+    }
+    let mut idx = start;
+    while idx < q.len() {
+        let RuntimeCommand::SendInput(ev) = &q[idx].command else {
+            return idx;
+        };
+        if (ev.flags & K_INPUT_FLAG_MULTI_TOUCH_FRAME) == 0 {
+            return idx;
+        }
+        if (ev.flags & K_INPUT_FLAG_FRAME_COMMIT) != 0 {
+            return idx + 1;
+        }
+        idx += 1;
+    }
+    q.len()
+}
+
+fn queued_range_is_droppable(q: &VecDeque<QueuedCommand>, start: usize, end: usize) -> bool {
+    if start >= end || end > q.len() {
+        return false;
+    }
+    (start..end).all(|idx| match &q[idx].command {
+        RuntimeCommand::SendInput(ev) => crate::engine_state::is_coalescable_input_kind(ev.kind),
+        cmd => cmd.is_droppable_on_overflow(),
+    })
+}
+
+fn find_droppable_range(q: &VecDeque<QueuedCommand>) -> Option<(usize, usize)> {
+    let mut pos = 0;
+    while pos < q.len() {
+        let end = find_queued_input_frame_end(q, pos);
+        if queued_range_is_droppable(q, pos, end) {
+            return Some((pos, end));
+        }
+        pos = end.max(pos + 1);
+    }
+    None
+}
+
+fn count_droppable_slots(q: &VecDeque<QueuedCommand>) -> usize {
+    let mut total = 0usize;
+    let mut pos = 0usize;
+    while pos < q.len() {
+        let end = find_queued_input_frame_end(q, pos);
+        if queued_range_is_droppable(q, pos, end) {
+            total += end - pos;
+        }
+        pos = end.max(pos + 1);
+    }
+    total
+}
+
+fn find_input_slice_frame_end(events: &[InputEvent], start: usize) -> usize {
+    if start >= events.len() {
+        return events.len();
+    }
+    if (events[start].flags & K_INPUT_FLAG_MULTI_TOUCH_FRAME) == 0 {
+        return start + 1;
+    }
+    let mut idx = start;
+    while idx < events.len() {
+        if (events[idx].flags & K_INPUT_FLAG_MULTI_TOUCH_FRAME) == 0 {
+            return idx;
+        }
+        if (events[idx].flags & K_INPUT_FLAG_FRAME_COMMIT) != 0 {
+            return idx + 1;
+        }
+        idx += 1;
+    }
+    events.len()
+}
+
+fn enqueue_frame_locked(
+    q: &mut VecDeque<QueuedCommand>,
+    session_epoch: u64,
+    frame: impl IntoIterator<Item = RuntimeCommand>,
+    frame_len: usize,
+    frame_droppable: bool,
+) {
+    if frame_len == 0 {
+        return;
+    }
+    if frame_droppable && q.len() + frame_len > MAX_RUNTIME_COMMANDS {
+        let needed = q.len() + frame_len - MAX_RUNTIME_COMMANDS;
+        if count_droppable_slots(q) < needed {
+            // Queue is saturated with critical/non-droppable commands; shed incoming move/hover/PCM frame.
+            return;
+        }
+    }
+    while q.len() + frame_len > MAX_RUNTIME_COMMANDS {
+        if let Some((start, end)) = find_droppable_range(q) {
+            q.drain(start..end);
+        } else {
+            // Queue contains only critical/non-droppable commands; preserve incoming critical frame.
+            break;
+        }
+    }
+    for command in frame {
+        q.push_back(QueuedCommand {
+            session_epoch,
+            command,
+        });
+    }
+}
+
+fn enqueue_command_locked(
+    q: &mut VecDeque<QueuedCommand>,
+    session_epoch: u64,
+    cmd: RuntimeCommand,
+) {
+    let droppable = match &cmd {
+        RuntimeCommand::SendInput(ev) => crate::engine_state::is_coalescable_input_kind(ev.kind),
+        other => other.is_droppable_on_overflow(),
+    };
+    enqueue_frame_locked(q, session_epoch, std::iter::once(cmd), 1, droppable);
 }
 
 #[derive(Debug, Clone)]
@@ -991,6 +1161,9 @@ struct RuntimeShared<V, A, M> {
     lan_stop_requested: AtomicBool,
     active_usb_gen: Arc<AtomicU64>,
     active_lan_gen: Arc<AtomicU64>,
+    // Serializes worker generation transitions and exit state commits.
+    // Never hold across blocking waits, joins, or `capturer.close_mic()`.
+    state_lock: Mutex<()>,
     active_usb_stop: Mutex<Option<(u64, Arc<AtomicBool>)>>,
     reconnect_requested: AtomicBool,
     surface_generation: AtomicU32,
@@ -1100,19 +1273,12 @@ where
             } else {
                 0
             };
-            if q.len() >= MAX_RUNTIME_COMMANDS {
-                if let Some(drop_idx) = q
-                    .iter()
-                    .position(|entry| entry.command.is_droppable_on_overflow())
-                {
-                    let _ = q.remove(drop_idx);
-                }
-            }
             let session_epoch = self.session_epoch.load(Ordering::Acquire);
-            q.push_back(QueuedCommand {
+            enqueue_command_locked(
+                &mut q,
                 session_epoch,
-                command: RuntimeCommand::SetSurface(surface, seq),
-            });
+                RuntimeCommand::SetSurface(surface, seq),
+            );
             (seq != 0).then_some(seq)
         };
         self.wake.signal();
@@ -1122,22 +1288,8 @@ where
     fn enqueue_command(&self, cmd: RuntimeCommand) {
         {
             let mut q = self.commands.lock().unwrap_or_else(|e| e.into_inner());
-            if q.len() >= MAX_RUNTIME_COMMANDS {
-                if let Some(drop_idx) = q
-                    .iter()
-                    .position(|entry| entry.command.is_droppable_on_overflow())
-                {
-                    let _ = q.remove(drop_idx);
-                } else if cmd.is_droppable_on_overflow() {
-                    // Queue is full of non-droppable commands; shed high-rate input/mic data.
-                    return;
-                }
-            }
             let session_epoch = self.session_epoch.load(Ordering::Acquire);
-            q.push_back(QueuedCommand {
-                session_epoch,
-                command: cmd,
-            });
+            enqueue_command_locked(&mut q, session_epoch, cmd);
         }
         self.wake.signal();
     }
@@ -1168,14 +1320,40 @@ where
     }
 
     fn stop_native_mic(&self) {
-        self.mic.running.store(false, Ordering::Release);
-        self.mic.callback_token.fetch_add(1, Ordering::AcqRel);
-        self.mic.ring.clear();
-        self.mic.set_rms(0.0);
-        {
-            let mut capturer = self.mic.capturer.lock().unwrap_or_else(|e| e.into_inner());
-            capturer.close_mic();
+        self.stop_native_mic_inner(None);
+    }
+
+    fn stop_native_mic_if_current(&self, active_gen: &AtomicU64, worker_gen: u64) {
+        self.stop_native_mic_inner(Some((active_gen, worker_gen)));
+    }
+
+    fn stop_native_mic_inner(&self, gen_guard: Option<(&AtomicU64, u64)>) {
+        if let Some((active_gen, worker_gen)) = gen_guard {
+            let _state_guard = self.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if active_gen.load(Ordering::Acquire) != worker_gen {
+                return;
+            }
+            // Invalidate active callbacks and any in-flight `start_native_mic` while still
+            // holding `state_lock`, before a newer generation can allocate a token.
+            self.mic.running.store(false, Ordering::Release);
+            self.mic.callback_token.fetch_add(1, Ordering::AcqRel);
+            self.mic.ring.clear();
+            self.mic.set_rms(0.0);
+        } else {
+            self.mic.running.store(false, Ordering::Release);
+            self.mic.callback_token.fetch_add(1, Ordering::AcqRel);
+            self.mic.ring.clear();
+            self.mic.set_rms(0.0);
         }
+        let mut capturer = self.mic.capturer.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((active_gen, worker_gen)) = gen_guard {
+            if active_gen.load(Ordering::Acquire) != worker_gen {
+                // Superseded before acquiring the capturer lock; leave the new session's mic alone.
+                return;
+            }
+        }
+        capturer.close_mic();
+        self.mic.running.store(false, Ordering::Release);
         self.mic.ring.clear();
         self.mic.set_rms(0.0);
         let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
@@ -1214,11 +1392,21 @@ where
         {
             let mut q = self.commands.lock().unwrap_or_else(|e| e.into_inner());
             let session_epoch = self.session_epoch.load(Ordering::Acquire);
-            for ev in events {
-                q.push_back(QueuedCommand {
+            let mut pos = 0usize;
+            while pos < events.len() {
+                let end = find_input_slice_frame_end(&events, pos);
+                let frame = &events[pos..end];
+                let frame_droppable = frame
+                    .iter()
+                    .all(|ev| crate::engine_state::is_coalescable_input_kind(ev.kind));
+                enqueue_frame_locked(
+                    &mut q,
                     session_epoch,
-                    command: RuntimeCommand::SendInput(ev),
-                });
+                    frame.iter().copied().map(RuntimeCommand::SendInput),
+                    frame.len(),
+                    frame_droppable,
+                );
+                pos = end;
             }
         }
         self.wake.signal();
@@ -1261,6 +1449,7 @@ where
                 lan_stop_requested: AtomicBool::new(false),
                 active_usb_gen: Arc::new(AtomicU64::new(0)),
                 active_lan_gen: Arc::new(AtomicU64::new(0)),
+                state_lock: Mutex::new(()),
                 active_usb_stop: Mutex::new(None),
                 reconnect_requested: AtomicBool::new(false),
                 surface_generation: AtomicU32::new(0),
@@ -1340,6 +1529,7 @@ where
         if workers.worker.is_some() {
             stop_managed_worker(
                 workers.worker.take(),
+                &self.shared.state_lock,
                 &self.shared.active_usb_gen,
                 &self.shared.running,
                 &self.shared.wake,
@@ -1350,42 +1540,50 @@ where
         self.stop_lan_locked(&mut workers);
 
         let initial_epoch = self.shared.clear_transient_session_state();
-        self.shared.stop_requested.store(false, Ordering::Release);
-        self.shared
-            .reconnect_requested
-            .store(false, Ordering::Release);
-        let worker_gen = self
-            .shared
-            .active_usb_gen
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
         let worker_stop = Arc::new(AtomicBool::new(false));
         let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
-        *self
-            .shared
-            .active_usb_stop
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((worker_gen, Arc::clone(&worker_stop)));
-        self.shared.running.store(true, Ordering::Release);
-        let sessions = self
-            .shared
-            .sessions_started
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
-        {
-            let mut snap = self
+        let worker_gen = {
+            let _state_guard = self
                 .shared
-                .snapshot
+                .state_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            snap.state = "starting".to_owned();
-            snap.transport = TransportKind::Usb.as_str().to_owned();
-            snap.sessions_started = sessions;
-            snap.failure.clear();
-            snap.error.clear();
-            snap.rx_bytes = 0;
-            snap.tx_bytes = 0;
-        }
+            self.shared.stop_requested.store(false, Ordering::Release);
+            self.shared
+                .reconnect_requested
+                .store(false, Ordering::Release);
+            let worker_gen = self
+                .shared
+                .active_usb_gen
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            *self
+                .shared
+                .active_usb_stop
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((worker_gen, Arc::clone(&worker_stop)));
+            self.shared.running.store(true, Ordering::Release);
+            let sessions = self
+                .shared
+                .sessions_started
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            {
+                let mut snap = self
+                    .shared
+                    .snapshot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                snap.state = "starting".to_owned();
+                snap.transport = TransportKind::Usb.as_str().to_owned();
+                snap.sessions_started = sessions;
+                snap.failure.clear();
+                snap.error.clear();
+                snap.rx_bytes = 0;
+                snap.tx_bytes = 0;
+            }
+            worker_gen
+        };
 
         let shared = Arc::clone(&self.shared);
         let stop_for_worker = Arc::clone(&worker_stop);
@@ -1406,12 +1604,19 @@ where
                 drop(owner);
             })
             .map_err(|e| {
-                self.shared.running.store(false, Ordering::Release);
-                *self
+                let _state_guard = self
                     .shared
-                    .active_usb_stop
+                    .state_lock
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
+                    .unwrap_or_else(|e| e.into_inner());
+                if self.shared.active_usb_gen.load(Ordering::Acquire) == worker_gen {
+                    self.shared.running.store(false, Ordering::Release);
+                    *self
+                        .shared
+                        .active_usb_stop
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                }
                 format!("failed to spawn USB worker thread: {e}")
             })?;
         workers.worker = Some(ManagedWorker {
@@ -1462,47 +1667,54 @@ where
         self.stop_lan_locked(&mut workers);
 
         let initial_epoch = self.shared.clear_transient_session_state();
-        self.shared
-            .lan_stop_requested
-            .store(false, Ordering::Release);
-        self.shared
-            .reconnect_requested
-            .store(false, Ordering::Release);
-        let worker_gen = self
-            .shared
-            .active_lan_gen
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
-        self.shared.lan_running.store(true, Ordering::Release);
-        let sessions = self
-            .shared
-            .sessions_started
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
-        {
-            let mut snap = self
-                .shared
-                .snapshot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            snap.state = "connecting".to_owned();
-            snap.transport = "lan_connecting".to_owned();
-            snap.lan_is_usb_ip = options.target_is_usb_ip_hint;
-            snap.lan_ip = options.host_ip.clone();
-            snap.lan_error.clear();
-            snap.failure.clear();
-            snap.error.clear();
-            snap.sessions_started = sessions;
-        }
-
         let cancel = Arc::new(AtomicBool::new(false));
         let done = Arc::new((Mutex::new(false), Condvar::new()));
-        *self
-            .shared
-            .active_lan
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) =
-            Some(Arc::new(ActiveLanInterrupt(Arc::clone(&cancel))));
+        let worker_gen = {
+            let _state_guard = self
+                .shared
+                .state_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.shared
+                .lan_stop_requested
+                .store(false, Ordering::Release);
+            self.shared
+                .reconnect_requested
+                .store(false, Ordering::Release);
+            let worker_gen = self
+                .shared
+                .active_lan_gen
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            self.shared.lan_running.store(true, Ordering::Release);
+            let sessions = self
+                .shared
+                .sessions_started
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            {
+                let mut snap = self
+                    .shared
+                    .snapshot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                snap.state = "connecting".to_owned();
+                snap.transport = "lan_connecting".to_owned();
+                snap.lan_is_usb_ip = options.target_is_usb_ip_hint;
+                snap.lan_ip = options.host_ip.clone();
+                snap.lan_error.clear();
+                snap.failure.clear();
+                snap.error.clear();
+                snap.sessions_started = sessions;
+            }
+            *self
+                .shared
+                .active_lan
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                Some(Arc::new(ActiveLanInterrupt(Arc::clone(&cancel))));
+            worker_gen
+        };
         let shared = Arc::clone(&self.shared);
         let cancel_for_worker = Arc::clone(&cancel);
         let done_for_worker = Arc::clone(&done);
@@ -1521,12 +1733,19 @@ where
                 );
             })
             .map_err(|e| {
-                self.shared.lan_running.store(false, Ordering::Release);
-                *self
+                let _state_guard = self
                     .shared
-                    .active_lan
+                    .state_lock
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
+                    .unwrap_or_else(|e| e.into_inner());
+                if self.shared.active_lan_gen.load(Ordering::Acquire) == worker_gen {
+                    self.shared.lan_running.store(false, Ordering::Release);
+                    *self
+                        .shared
+                        .active_lan
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                }
                 format!("failed to spawn LAN worker thread: {e}")
             })?;
         workers.lan_worker = Some(ManagedWorker {
@@ -1572,6 +1791,7 @@ where
         }
         stop_managed_worker(
             workers.lan_worker.take(),
+            &self.shared.state_lock,
             &self.shared.active_lan_gen,
             &self.shared.lan_running,
             &self.shared.wake,
@@ -1615,8 +1835,9 @@ where
         self.request_stop();
         let deadline = Instant::now() + WORKER_STOP_TIMEOUT;
         let usb_remaining = deadline.saturating_duration_since(Instant::now());
-        stop_managed_worker(
+        let usb_stopped = stop_managed_worker(
             workers.worker.take(),
+            &self.shared.state_lock,
             &self.shared.active_usb_gen,
             &self.shared.running,
             &self.shared.wake,
@@ -1624,8 +1845,9 @@ where
             "dm-worker-reap",
         );
         let lan_remaining = deadline.saturating_duration_since(Instant::now());
-        stop_managed_worker(
+        let lan_stopped = stop_managed_worker(
             workers.lan_worker.take(),
+            &self.shared.state_lock,
             &self.shared.active_lan_gen,
             &self.shared.lan_running,
             &self.shared.wake,
@@ -1642,7 +1864,11 @@ where
             .active_lan
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
-        self.stop_native_mic();
+        if usb_stopped && lan_stopped {
+            self.stop_native_mic();
+        } else {
+            self.stop_native_mic_nonblocking();
+        }
         self.shared.clear_transient_session_state();
         let mut snap = self
             .shared
@@ -2503,11 +2729,11 @@ where
         });
 
         let ok = capturer.open_mic(rate, ch, aec_ns_enabled, cb);
-        if ok {
+        let invalidated = mic.callback_token.load(Ordering::Acquire) != cb_token;
+        if ok && !invalidated {
             let effective_muted = mic.local_muted.load(Ordering::Acquire);
             capturer.set_muted(effective_muted);
             mic.running.store(true, Ordering::Release);
-            drop(capturer);
             let mut snap = self
                 .shared
                 .snapshot
@@ -2516,16 +2742,80 @@ where
             snap.mic_active = true;
             snap.mic_aec_ns_enabled = aec_ns_enabled;
             snap.mic_muted = effective_muted;
+            true
         } else {
+            if ok && invalidated {
+                // Concurrent `stop_native_mic()` invalidated this open while it was running;
+                // close the backend before releasing `capturer` so runtime and backend stay aligned.
+                capturer.close_mic();
+            }
             mic.running.store(false, Ordering::Release);
-            mic.callback_token.fetch_add(1, Ordering::AcqRel);
+            if !invalidated {
+                mic.callback_token.fetch_add(1, Ordering::AcqRel);
+            }
+            mic.ring.clear();
             mic.set_rms(0.0);
+            let mut snap = self
+                .shared
+                .snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            snap.mic_active = false;
+            snap.mic_rms_level = 0.0;
+            false
         }
-        ok
     }
 
     pub fn stop_native_mic(&self) {
         self.shared.stop_native_mic();
+    }
+
+    fn stop_native_mic_nonblocking(&self) {
+        let mic = &self.shared.mic;
+        mic.running.store(false, Ordering::Release);
+        let stop_token = mic
+            .callback_token
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        mic.ring.clear();
+        mic.set_rms(0.0);
+        if let Ok(mut capturer) = mic.capturer.try_lock() {
+            capturer.close_mic();
+            mic.running.store(false, Ordering::Release);
+            mic.ring.clear();
+            mic.set_rms(0.0);
+            let mut snap = self
+                .shared
+                .snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            snap.mic_active = false;
+            snap.mic_rms_level = 0.0;
+        } else {
+            // A timed-out worker or in-flight `open_mic()` holds `capturer`. Do not stall
+            // `stop()` behind it; finish closing once the lock frees iff no newer
+            // `start_native_mic()` has superseded `stop_token`.
+            let shared = Arc::clone(&self.shared);
+            let _ = thread::Builder::new()
+                .name("dm-mic-reap".to_owned())
+                .spawn(move || {
+                    let mut capturer = shared
+                        .mic
+                        .capturer
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if shared.mic.callback_token.load(Ordering::Acquire) != stop_token {
+                        return;
+                    }
+                    capturer.close_mic();
+                    shared.mic.running.store(false, Ordering::Release);
+                    shared.mic.ring.clear();
+                    shared.mic.set_rms(0.0);
+                    let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                    snap.mic_active = false;
+                    snap.mic_rms_level = 0.0;
+                });
+        }
     }
 
     pub fn set_native_mic_local_muted(&self, muted: bool) {
@@ -3889,7 +4179,7 @@ fn usb_worker_main<V, A, M>(
 
     shared_io.stop_async_reader();
 
-    if clear_transient_if_current(&shared, &shared.active_usb_gen, worker_gen) {
+    finish_worker_if_current(&shared, &shared.active_usb_gen, worker_gen, || {
         // Notify any pending surface detach waiters.
         shared.ack_all_surface_detaches();
 
@@ -3908,7 +4198,7 @@ fn usb_worker_main<V, A, M>(
             }
         }
         shared.running.store(false, Ordering::Release);
-    }
+    });
 }
 
 fn is_retryable_lan_drop(failure: Option<SessionFailure>) -> bool {
@@ -4576,7 +4866,7 @@ fn lan_worker_main<V, A, M>(
         break 'connect;
     }
 
-    if clear_transient_if_current(&shared, &shared.active_lan_gen, worker_gen) {
+    finish_worker_if_current(&shared, &shared.active_lan_gen, worker_gen, || {
         // Notify any pending surface detach waiters.
         shared.ack_all_surface_detaches();
 
@@ -4601,7 +4891,7 @@ fn lan_worker_main<V, A, M>(
             snap.worker_exits = shared.worker_exits.load(Ordering::Acquire);
         }
         shared.lan_running.store(false, Ordering::Release);
-    }
+    });
 }
 
 #[cfg(all(test, unix))]
@@ -5931,5 +6221,593 @@ mod tests {
         // Mute requested during open_mic must have been applied on completion.
         assert!(last_muted.load(Ordering::Acquire));
         assert!(rt.is_native_mic_local_muted());
+    }
+
+    #[test]
+    fn stale_exiting_lan_worker_blocked_in_close_mic_cannot_clobber_new_session() {
+        use std::sync::mpsc;
+
+        struct CloseBlockingMic {
+            entered_tx: Option<mpsc::Sender<()>>,
+            release_rx: Option<Arc<Mutex<mpsc::Receiver<()>>>>,
+            blocked_once: AtomicBool,
+        }
+
+        impl Default for CloseBlockingMic {
+            fn default() -> Self {
+                Self {
+                    entered_tx: None,
+                    release_rx: None,
+                    blocked_once: AtomicBool::new(false),
+                }
+            }
+        }
+
+        impl NativeMicCapturer for CloseBlockingMic {
+            fn open_mic(
+                &mut self,
+                _sample_rate_hz: u32,
+                _channels: u8,
+                _aec_ns_enabled: bool,
+                _callback: PcmCallback,
+            ) -> bool {
+                true
+            }
+
+            fn close_mic(&mut self) {
+                if !self.blocked_once.swap(true, Ordering::AcqRel) {
+                    if let Some(tx) = &self.entered_tx {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = &self.release_rx {
+                        let _ = rx
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .recv_timeout(Duration::from_secs(5));
+                    }
+                }
+            }
+
+            fn set_muted(&self, _muted: bool) {}
+
+            fn state(&self) -> crate::mic_abi::MicState {
+                crate::mic_abi::MicState::default()
+            }
+        }
+
+        struct ImmediateFailLanConnector;
+
+        impl LanTransportConnector for ImmediateFailLanConnector {
+            fn connect(
+                &self,
+                _options: &LanConnectOptions,
+                _cancel: &AtomicBool,
+                _media: LanRuntimeMedia,
+            ) -> Result<Box<dyn LanTransportSession>, String> {
+                Err("fatal simulated connect failure".to_owned())
+            }
+        }
+
+        struct BlockingLanConnector {
+            started: Arc<AtomicBool>,
+        }
+
+        impl LanTransportConnector for BlockingLanConnector {
+            fn connect(
+                &self,
+                _options: &LanConnectOptions,
+                cancel: &AtomicBool,
+                _media: LanRuntimeMedia,
+            ) -> Result<Box<dyn LanTransportSession>, String> {
+                self.started.store(true, Ordering::Release);
+                while !cancel.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err("cancelled".to_owned())
+            }
+        }
+
+        let (close_entered_tx, close_entered_rx) = mpsc::channel();
+        let (close_release_tx, close_release_rx) = mpsc::channel();
+        let mic = CloseBlockingMic {
+            entered_tx: Some(close_entered_tx),
+            release_rx: Some(Arc::new(Mutex::new(close_release_rx))),
+            blocked_once: AtomicBool::new(false),
+        };
+        let rt = MobileSessionRuntime::new(TestDecoder::default(), TestAudio, mic);
+        rt.set_lan_connector(Some(Arc::new(ImmediateFailLanConnector)));
+
+        let opts = LanConnectOptions {
+            host_ip: "127.0.0.1".to_owned(),
+            tcp_port: 17556,
+            expected_fingerprint: "AA:BB:CC:DD".to_owned(),
+            ..LanConnectOptions::default()
+        };
+        rt.start_lan(opts.clone()).expect("start gen 1 LAN worker");
+
+        // Wait until old worker exits its loop while current and blocks inside close_mic().
+        close_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("old LAN worker entered close_mic");
+
+        // stop_lan() waits WORKER_STOP_TIMEOUT (250ms), times out, bumps active_lan_gen, and reaps.
+        let t0 = Instant::now();
+        rt.stop_lan();
+        assert!(
+            t0.elapsed() >= Duration::from_millis(200),
+            "expected stop_lan() to time out waiting on blocked worker, got {:?}",
+            t0.elapsed()
+        );
+        let exits_before_new = rt.shared.worker_exits.load(Ordering::Acquire);
+
+        // Start a brand-new LAN session while the old worker is still blocked in close_mic().
+        let new_started = Arc::new(AtomicBool::new(false));
+        rt.set_lan_connector(Some(Arc::new(BlockingLanConnector {
+            started: Arc::clone(&new_started),
+        })));
+        rt.start_lan(opts).expect("start gen 2 LAN worker");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !new_started.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(new_started.load(Ordering::Acquire));
+        assert!(rt.is_lan_running());
+        let expected_state = rt.shared.snapshot.lock().unwrap().state.clone();
+        assert_ne!(expected_state, "idle");
+        assert_ne!(expected_state, "disconnected");
+
+        // Unblock old worker's close_mic() and give it time to finish its exit path.
+        let _ = close_release_tx.send(());
+        thread::sleep(Duration::from_millis(80));
+
+        assert!(
+            rt.is_lan_running(),
+            "stale LAN worker exit clobbered new session's lan_running"
+        );
+        let state_after = rt.shared.snapshot.lock().unwrap().state.clone();
+        assert_ne!(
+            state_after, "idle",
+            "stale LAN worker exit clobbered new session's state to idle"
+        );
+        assert_ne!(
+            state_after, "disconnected",
+            "stale LAN worker exit clobbered new session's state to disconnected"
+        );
+        assert_eq!(
+            rt.shared.worker_exits.load(Ordering::Acquire),
+            exits_before_new,
+            "stale LAN worker must not increment worker_exits"
+        );
+
+        rt.stop_lan();
+    }
+
+    #[test]
+    fn stale_exiting_usb_worker_blocked_in_close_mic_cannot_clobber_new_session() {
+        use std::sync::mpsc;
+
+        struct CloseBlockingMic {
+            entered_tx: Option<mpsc::Sender<()>>,
+            release_rx: Option<Arc<Mutex<mpsc::Receiver<()>>>>,
+            blocked_once: AtomicBool,
+        }
+
+        impl Default for CloseBlockingMic {
+            fn default() -> Self {
+                Self {
+                    entered_tx: None,
+                    release_rx: None,
+                    blocked_once: AtomicBool::new(false),
+                }
+            }
+        }
+
+        impl NativeMicCapturer for CloseBlockingMic {
+            fn open_mic(
+                &mut self,
+                _sample_rate_hz: u32,
+                _channels: u8,
+                _aec_ns_enabled: bool,
+                _callback: PcmCallback,
+            ) -> bool {
+                true
+            }
+
+            fn close_mic(&mut self) {
+                if !self.blocked_once.swap(true, Ordering::AcqRel) {
+                    if let Some(tx) = &self.entered_tx {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = &self.release_rx {
+                        let _ = rx
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .recv_timeout(Duration::from_secs(5));
+                    }
+                }
+            }
+
+            fn set_muted(&self, _muted: bool) {}
+
+            fn state(&self) -> crate::mic_abi::MicState {
+                crate::mic_abi::MicState::default()
+            }
+        }
+
+        let (close_entered_tx, close_entered_rx) = mpsc::channel();
+        let (close_release_tx, close_release_rx) = mpsc::channel();
+        let mic = CloseBlockingMic {
+            entered_tx: Some(close_entered_tx),
+            release_rx: Some(Arc::new(Mutex::new(close_release_rx))),
+            blocked_once: AtomicBool::new(false),
+        };
+        let rt = MobileSessionRuntime::new(TestDecoder::default(), TestAudio, mic);
+
+        // Pair 1: close peer end immediately so USB worker exits quickly into close_mic().
+        use std::os::fd::FromRawFd;
+        let (host_fd1, dev_fd1) = make_nonblock_socketpair();
+        let (host_fd1, dev_fd1) = unsafe {
+            (
+                OwnedFd::from_raw_fd(host_fd1),
+                OwnedFd::from_raw_fd(dev_fd1),
+            )
+        };
+        rt.start_usb_owned(dev_fd1, DeviceSessionConfig::default())
+            .expect("start gen 1 USB worker");
+        drop(host_fd1);
+
+        close_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("old USB worker entered close_mic");
+
+        // stop() waits 250ms, times out, bumps active_usb_gen, and spawns reaper.
+        let t0 = Instant::now();
+        rt.stop();
+        assert!(
+            t0.elapsed() >= Duration::from_millis(200),
+            "expected stop() to time out waiting on blocked USB worker, got {:?}",
+            t0.elapsed()
+        );
+        let exits_before_new = rt.shared.worker_exits.load(Ordering::Acquire);
+
+        // Start a brand-new USB session while old USB worker is still blocked in close_mic().
+        let (host_fd2, dev_fd2) = make_nonblock_socketpair();
+        let (host_fd2, dev_fd2) = unsafe {
+            (
+                OwnedFd::from_raw_fd(host_fd2),
+                OwnedFd::from_raw_fd(dev_fd2),
+            )
+        };
+        let cfg2 = rt.build_session_config(crate::runtime_abi::RuntimeDeviceConfigC::default());
+        rt.start_usb_owned(dev_fd2, cfg2)
+            .expect("start gen 2 USB worker");
+        let new_gen = rt.shared.active_usb_gen.load(Ordering::Acquire);
+        assert!(rt.is_usb_running());
+
+        // Release old worker's close_mic() block and give it time to complete its exit path.
+        let _ = close_release_tx.send(());
+        thread::sleep(Duration::from_millis(80));
+
+        if !rt.is_usb_running() {
+            let snap = rt.shared.snapshot.lock().unwrap();
+            panic!(
+                "stale USB worker exit clobbered new session's running flag (new_gen={new_gen}, active_gen={}, exits_before={exits_before_new}, exits_after={}, snap_state={:?}, snap_failure={:?}, snap_error={:?})",
+                rt.shared.active_usb_gen.load(Ordering::Acquire),
+                rt.shared.worker_exits.load(Ordering::Acquire),
+                snap.state,
+                snap.failure,
+                snap.error,
+            );
+        }
+        assert_eq!(
+            rt.shared
+                .active_usb_stop
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(g, _)| *g),
+            Some(new_gen),
+            "stale USB worker exit cleared new session's active_usb_stop"
+        );
+        assert_eq!(
+            rt.shared.worker_exits.load(Ordering::Acquire),
+            exits_before_new,
+            "stale USB worker must not increment worker_exits"
+        );
+        let snap_state = rt.shared.snapshot.lock().unwrap().state.clone();
+        assert_ne!(
+            snap_state, "idle",
+            "stale USB worker exit clobbered new session's snapshot.state"
+        );
+        assert_ne!(
+            snap_state, "disconnected",
+            "stale USB worker exit clobbered new session's snapshot.state"
+        );
+        assert_ne!(snap_state, "failed", "unexpected gen 2 USB session failure");
+
+        rt.stop();
+        drop(host_fd2);
+    }
+
+    #[test]
+    fn concurrent_start_and_stop_native_mic_preserves_running_invariant() {
+        use std::sync::mpsc;
+
+        #[derive(Default)]
+        struct RacingMic {
+            is_open: Arc<AtomicBool>,
+            entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+
+        impl NativeMicCapturer for RacingMic {
+            fn open_mic(
+                &mut self,
+                _sample_rate_hz: u32,
+                _channels: u8,
+                _aec_ns_enabled: bool,
+                _callback: PcmCallback,
+            ) -> bool {
+                self.is_open.store(true, Ordering::Release);
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                true
+            }
+
+            fn close_mic(&mut self) {
+                self.is_open.store(false, Ordering::Release);
+            }
+
+            fn set_muted(&self, _muted: bool) {}
+
+            fn state(&self) -> crate::mic_abi::MicState {
+                crate::mic_abi::MicState {
+                    open: self.is_open.load(Ordering::Acquire),
+                    ..crate::mic_abi::MicState::default()
+                }
+            }
+        }
+
+        for iter in 0..10 {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let backend_open = Arc::new(AtomicBool::new(false));
+            let mic = RacingMic {
+                is_open: Arc::clone(&backend_open),
+                entered_tx: Mutex::new(Some(entered_tx)),
+                release_rx: Mutex::new(Some(release_rx)),
+            };
+            let rt = Arc::new(MobileSessionRuntime::new(
+                TestDecoder::default(),
+                TestAudio,
+                mic,
+            ));
+
+            // Thread A enters open_mic() and pauses while holding capturer lock.
+            let rt_start = Arc::clone(&rt);
+            let starter = thread::spawn(move || rt_start.start_native_mic(48_000, 1, true, false));
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("start_native_mic entered open_mic");
+
+            // Thread B calls stop_native_mic() concurrently while open_mic() is in flight.
+            let rt_stop = Arc::clone(&rt);
+            let stopper = thread::spawn(move || rt_stop.stop_native_mic());
+
+            // Give Thread B a moment to run its pre-lock invalidation and wait on capturer lock.
+            thread::sleep(Duration::from_millis(15));
+            let _ = release_tx.send(());
+
+            let start_ok = starter.join().unwrap();
+            stopper.join().unwrap();
+
+            let open_after = backend_open.load(Ordering::Acquire);
+            let running_after = rt.is_native_mic_running();
+            let snap_active = rt.shared.snapshot.lock().unwrap().mic_active;
+            assert!(
+                !start_ok,
+                "iter {iter}: start_native_mic must return false when invalidated by stop"
+            );
+            assert!(
+                !open_after && !running_after && !snap_active,
+                "iter {iter}: expected all false after concurrent stop (open={open_after}, running={running_after}, snap={snap_active})"
+            );
+        }
+    }
+
+    #[test]
+    fn sync_touch_events_enforces_max_runtime_commands_bound() {
+        let rt = MobileSessionRuntime::new(
+            TestDecoder::default(),
+            TestAudio,
+            NoopMicCapturer::default(),
+        );
+        let events: Vec<InputEvent> = (0..1_000u32)
+            .map(|i| InputEvent {
+                kind: InputKind::TouchMove,
+                pointer_id: 1,
+                flags: 0,
+                x: i as f32,
+                y: i as f32,
+                dx: 0.0,
+                dy: 0.0,
+                keycode: 0,
+                timestamp_us: u64::from(i),
+            })
+            .collect();
+        assert!(rt.shared.sync_touch_events(events));
+        let q = rt.shared.commands.lock().unwrap();
+        assert!(
+            q.len() <= MAX_RUNTIME_COMMANDS,
+            "sync_touch_events bypassed MAX_RUNTIME_COMMANDS: len={}",
+            q.len()
+        );
+        assert_eq!(q.len(), MAX_RUNTIME_COMMANDS);
+        // Most recent move event should remain at the tail.
+        let last_ts = match &q.back().unwrap().command {
+            RuntimeCommand::SendInput(ev) => ev.timestamp_us,
+            _ => panic!("expected SendInput at back"),
+        };
+        assert_eq!(last_ts, 999);
+    }
+
+    #[test]
+    fn runtime_command_overflow_preserves_terminal_input_and_pen_events() {
+        let rt = MobileSessionRuntime::new(
+            TestDecoder::default(),
+            TestAudio,
+            NoopMicCapturer::default(),
+        );
+        // Seed critical terminal events: PenPhase::Up, TouchUp, Key (up, flags = 0).
+        assert!(rt.send_pen_input(PenPhase::Up as u8, 0, 0.2, 0.3, 0.0, 0.0, 0.0, 0.0));
+        assert!(rt.send_input(InputKind::TouchUp as u8, 1, 0, 0.4, 0.5, 0.0, 0.0, 0));
+        assert!(rt.send_input(InputKind::Key as u8, 0, 0, 0.0, 0.0, 0.0, 0.0, 0x04));
+
+        // Flood with 600 PenPhase::HoverMove and 600 TouchMove events.
+        for i in 0..600u32 {
+            assert!(rt.send_pen_input(
+                PenPhase::HoverMove as u8,
+                0,
+                i as f32 * 0.001,
+                0.5,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ));
+        }
+        let moves: Vec<InputEvent> = (0..600u32)
+            .map(|i| InputEvent {
+                kind: InputKind::TouchMove,
+                pointer_id: 2,
+                flags: 0,
+                x: i as f32 * 0.001,
+                y: 0.5,
+                dx: 0.0,
+                dy: 0.0,
+                keycode: 0,
+                timestamp_us: u64::from(i),
+            })
+            .collect();
+        assert!(rt.shared.sync_touch_events(moves));
+
+        let q = rt.shared.commands.lock().unwrap();
+        assert!(q.len() <= MAX_RUNTIME_COMMANDS, "len={}", q.len());
+        assert!(q.iter().any(|entry| matches!(
+            entry.command,
+            RuntimeCommand::SendPenInput(PenInputEvent {
+                phase: PenPhase::Up,
+                ..
+            })
+        )));
+        assert!(q.iter().any(|entry| matches!(
+            entry.command,
+            RuntimeCommand::SendInput(InputEvent {
+                kind: InputKind::TouchUp,
+                ..
+            })
+        )));
+        assert!(q.iter().any(|entry| matches!(
+            entry.command,
+            RuntimeCommand::SendInput(InputEvent {
+                kind: InputKind::Key,
+                keycode: 0x04,
+                ..
+            })
+        )));
+    }
+
+    #[test]
+    fn runtime_command_overflow_evicts_multi_touch_move_frame_atomically() {
+        let rt = MobileSessionRuntime::new(
+            TestDecoder::default(),
+            TestAudio,
+            NoopMicCapturer::default(),
+        );
+        // Critical multi-touch frame (Down + Move) must never be dropped or split.
+        let critical_frame = vec![
+            InputEvent {
+                kind: InputKind::TouchDown,
+                pointer_id: 1,
+                flags: K_INPUT_FLAG_MULTI_TOUCH_FRAME,
+                x: 0.1,
+                y: 0.1,
+                dx: 0.0,
+                dy: 0.0,
+                keycode: 0,
+                timestamp_us: 10,
+            },
+            InputEvent {
+                kind: InputKind::TouchMove,
+                pointer_id: 2,
+                flags: K_INPUT_FLAG_MULTI_TOUCH_FRAME | K_INPUT_FLAG_FRAME_COMMIT,
+                x: 0.2,
+                y: 0.2,
+                dx: 0.0,
+                dy: 0.0,
+                keycode: 0,
+                timestamp_us: 10,
+            },
+        ];
+        // Pure-move multi-touch frame (2 events) must be evicted atomically as a single unit.
+        let move_frame = vec![
+            InputEvent {
+                kind: InputKind::TouchMove,
+                pointer_id: 1,
+                flags: K_INPUT_FLAG_MULTI_TOUCH_FRAME,
+                x: 0.3,
+                y: 0.3,
+                dx: 0.0,
+                dy: 0.0,
+                keycode: 0,
+                timestamp_us: 20,
+            },
+            InputEvent {
+                kind: InputKind::TouchMove,
+                pointer_id: 2,
+                flags: K_INPUT_FLAG_MULTI_TOUCH_FRAME | K_INPUT_FLAG_FRAME_COMMIT,
+                x: 0.4,
+                y: 0.4,
+                dx: 0.0,
+                dy: 0.0,
+                keycode: 0,
+                timestamp_us: 20,
+            },
+        ];
+        assert!(rt.shared.sync_touch_events(critical_frame));
+        assert!(rt.shared.sync_touch_events(move_frame));
+
+        // Fill the remaining capacity exactly, then push one more critical KeyUp to force eviction.
+        let remaining = MAX_RUNTIME_COMMANDS - 4;
+        for i in 0..remaining {
+            assert!(rt.send_input(InputKind::TouchMove as u8, 3, 0, i as f32, 0.0, 0.0, 0.0, 0,));
+        }
+        assert_eq!(
+            rt.shared.commands.lock().unwrap().len(),
+            MAX_RUNTIME_COMMANDS
+        );
+        assert!(rt.send_input(InputKind::Key as u8, 0, 0, 0.0, 0.0, 0.0, 0.0, 0x28));
+
+        let q = rt.shared.commands.lock().unwrap();
+        assert!(q.len() <= MAX_RUNTIME_COMMANDS);
+        // Critical multi-touch frame (ts == 10) must be completely intact (2 events).
+        let ts10_count = q
+            .iter()
+            .filter(|e| matches!(e.command, RuntimeCommand::SendInput(ev) if ev.timestamp_us == 10))
+            .count();
+        assert_eq!(ts10_count, 2, "critical multi-touch frame was damaged");
+        // Pure-move multi-touch frame (ts == 20) must be completely evicted (0 events, never 1).
+        let ts20_count = q
+            .iter()
+            .filter(|e| matches!(e.command, RuntimeCommand::SendInput(ev) if ev.timestamp_us == 20))
+            .count();
+        assert_eq!(
+            ts20_count, 0,
+            "pure-move multi-touch frame was split instead of evicted atomically"
+        );
     }
 }
