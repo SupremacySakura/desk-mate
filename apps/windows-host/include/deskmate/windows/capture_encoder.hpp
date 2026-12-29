@@ -603,14 +603,23 @@ class MftEventLifecycle {
 
   template <typename BeginFn>
   BeginResult begin(BeginFn&& begin_fn) {
-    std::unique_lock lock(mutex_);
-    if (!accepting_ || closing_) {
-      return BeginResult::Closed;
+    BeginResult result;
+    std::function<void()> drained_cb;
+    {
+      std::unique_lock lock(mutex_);
+      if (!accepting_ || closing_) {
+        return BeginResult::Closed;
+      }
+      if (pending_ != 0 || begin_running_) {
+        return BeginResult::AlreadyPending;
+      }
+      result = run_begin_locked(lock, std::forward<BeginFn>(begin_fn));
+      drained_cb = take_drained_callback_locked();
     }
-    if (pending_ != 0 || begin_running_) {
-      return BeginResult::AlreadyPending;
+    if (drained_cb) {
+      drained_cb();
     }
-    return run_begin_locked(lock, std::forward<BeginFn>(begin_fn));
+    return result;
   }
 
   // Claims the outstanding BeginGetEvent request. Every invocation is counted
@@ -646,6 +655,11 @@ class MftEventLifecycle {
     }
     if (!should_rearm) {
       cv_.notify_all();
+      auto drained_cb = take_drained_callback_locked();
+      lock.unlock();
+      if (drained_cb) {
+        drained_cb();
+      }
       return RearmResult::Stopped;
     }
     if (begin_running_) {
@@ -674,21 +688,49 @@ class MftEventLifecycle {
   }
 
   void exit_callback() {
-    std::lock_guard lock(mutex_);
-    if (active_callbacks_ > 0) {
-      --active_callbacks_;
+    std::function<void()> drained_cb;
+    {
+      std::lock_guard lock(mutex_);
+      if (active_callbacks_ > 0) {
+        --active_callbacks_;
+      }
+      cv_.notify_all();
+      drained_cb = take_drained_callback_locked();
     }
-    cv_.notify_all();
+    if (drained_cb) {
+      drained_cb();
+    }
+  }
+
+  // Registers a one-shot callback invoked outside mutex_ once the lifecycle
+  // reaches the drained state. If already drained, invokes cb immediately.
+  void set_on_drained(std::function<void()> cb) {
+    std::function<void()> drained_cb;
+    {
+      std::lock_guard lock(mutex_);
+      on_drained_ = std::move(cb);
+      drained_cb = take_drained_callback_locked();
+    }
+    if (drained_cb) {
+      drained_cb();
+    }
   }
 
   // Stops new BeginGetEvent calls. Any already-running BeginGetEvent or
   // callback is allowed to finish and is tracked by wait_drained().
   void request_close() {
-    std::lock_guard lock(mutex_);
-    accepting_ = false;
-    closing_ = true;
-    deferred_rearm_ = false;
-    cv_.notify_all();
+    std::function<void()> drained_cb;
+    {
+      std::lock_guard lock(mutex_);
+      accepting_ = false;
+      closing_ = true;
+      deferred_rearm_ = false;
+      cv_.notify_all();
+      drained_cb = take_drained_callback_locked();
+    }
+    if (drained_cb) {
+      drained_cb();
+    }
   }
 
   [[nodiscard]] bool wait_drained(std::chrono::milliseconds timeout,
@@ -806,14 +848,31 @@ class MftEventLifecycle {
     }
   }
 
+  [[nodiscard]] std::function<void()> take_drained_callback_locked() {
+    if (on_drained_ && is_drained_locked()) {
+      return std::move(on_drained_);
+    }
+    return {};
+  }
+
   template <typename BeginFn>
   BeginResult run_begin_after_unlock(BeginFn&& begin_fn) {
-    std::unique_lock lock(mutex_);
-    return run_begin_locked(lock, std::forward<BeginFn>(begin_fn));
+    BeginResult result;
+    std::function<void()> drained_cb;
+    {
+      std::unique_lock lock(mutex_);
+      result = run_begin_locked(lock, std::forward<BeginFn>(begin_fn));
+      drained_cb = take_drained_callback_locked();
+    }
+    if (drained_cb) {
+      drained_cb();
+    }
+    return result;
   }
 
   mutable std::mutex mutex_;
   mutable std::condition_variable cv_;
+  std::function<void()> on_drained_;
   bool accepting_{true};
   bool closing_{false};
   bool deferred_rearm_{false};

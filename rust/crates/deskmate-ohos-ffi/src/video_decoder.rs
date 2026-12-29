@@ -1287,6 +1287,11 @@ impl VideoDecoder {
         self.shared.needs_recovery.swap(false, Ordering::AcqRel)
     }
 
+    #[cfg(test)]
+    pub(crate) fn mark_recovery_needed_for_test(&self, reason: &str) {
+        self.shared.mark_recovery_needed(reason);
+    }
+
     #[must_use]
     pub fn is_open(&self) -> bool {
         self.shared.open.load(Ordering::Acquire)

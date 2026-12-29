@@ -750,10 +750,47 @@ impl RuntimeCommand {
 }
 
 const MAX_RUNTIME_COMMANDS: usize = 512;
+const MAX_PENDING_MULTITOUCH_CONTACTS: usize = 32;
+const MIC_AUTO_REOPEN_COOLDOWN_NS: u64 = 500_000_000;
 
 struct QueuedCommand {
     session_epoch: u64,
     command: RuntimeCommand,
+}
+
+fn latest_wins_bit(cmd: &RuntimeCommand) -> Option<u32> {
+    match cmd {
+        RuntimeCommand::SetAudioPlaybackEnabled(_) => Some(0),
+        RuntimeCommand::SetWorkMode(_) => Some(1),
+        RuntimeCommand::SetStreamQuality(_, _) => Some(2),
+        RuntimeCommand::SetColorProfile(_) => Some(3),
+        RuntimeCommand::SetDynamicRangeMode(_) => Some(4),
+        RuntimeCommand::SetPreferredCodec(_) => Some(5),
+        RuntimeCommand::SetPreferredResolution(_, _) => Some(6),
+        RuntimeCommand::SetPreferredRefreshHz(_) => Some(7),
+        RuntimeCommand::SetClientHdrCapabilities { .. } => Some(8),
+        RuntimeCommand::SetClientHevc444Support(_) => Some(9),
+        RuntimeCommand::SetBackground(_) => Some(10),
+        RuntimeCommand::SetViewport(_, _) => Some(11),
+        RuntimeCommand::SetTouchEnabled(_) => Some(12),
+        RuntimeCommand::RequestMicHotStandby(_) => Some(13),
+        RuntimeCommand::SetMicMuted(_) => Some(14),
+        RuntimeCommand::SetMicCaptureGate { .. } => Some(15),
+        RuntimeCommand::TouchBarSubscribe { .. } => Some(16),
+        RuntimeCommand::ReportMicPermissionDenied => Some(17),
+        RuntimeCommand::RequestIdr => Some(18),
+        _ => None,
+    }
+}
+
+fn compute_latest_wins_mask(q: &VecDeque<QueuedCommand>) -> u32 {
+    let mut mask = 0u32;
+    for entry in q {
+        if let Some(bit) = latest_wins_bit(&entry.command) {
+            mask |= 1u32 << bit;
+        }
+    }
+    mask
 }
 
 fn find_queued_input_frame_end(q: &VecDeque<QueuedCommand>, start: usize) -> usize {
@@ -817,6 +854,49 @@ fn count_droppable_slots(q: &VecDeque<QueuedCommand>) -> usize {
     total
 }
 
+fn find_evictable_critical_range(q: &VecDeque<QueuedCommand>) -> Option<(usize, usize)> {
+    // Pass 1: oldest non-terminal SendInput frame or non-terminal SendPenInput.
+    let mut pos = 0usize;
+    while pos < q.len() {
+        let end = find_queued_input_frame_end(q, pos);
+        let non_terminal_input = (pos..end).all(|idx| match &q[idx].command {
+            RuntimeCommand::SendInput(ev) => !crate::engine_state::is_terminal_touch_kind(ev.kind),
+            RuntimeCommand::SendPenInput(pen) => {
+                !crate::engine_state::is_terminal_pen_phase(pen.phase)
+            }
+            _ => false,
+        });
+        if non_terminal_input {
+            return Some((pos, end));
+        }
+        pos = end.max(pos + 1);
+    }
+    // Pass 2: oldest non-input, non-surface-ack transient command.
+    for (idx, entry) in q.iter().enumerate() {
+        if matches!(
+            entry.command,
+            RuntimeCommand::SendTextInput(_)
+                | RuntimeCommand::TouchBarAction { .. }
+                | RuntimeCommand::SendClipboardText(_)
+                | RuntimeCommand::SendMicControl { .. }
+        ) {
+            return Some((idx, idx + 1));
+        }
+    }
+    // Pass 3 (last resort): oldest frame containing no acked SetSurface detach.
+    let mut pos = 0usize;
+    while pos < q.len() {
+        let end = find_queued_input_frame_end(q, pos);
+        let has_acked_surface = (pos..end)
+            .any(|idx| matches!(&q[idx].command, RuntimeCommand::SetSurface(_, seq) if *seq != 0));
+        if !has_acked_surface {
+            return Some((pos, end));
+        }
+        pos = end.max(pos + 1);
+    }
+    None
+}
+
 fn find_input_slice_frame_end(events: &[InputEvent], start: usize) -> usize {
     if start >= events.len() {
         return events.len();
@@ -837,49 +917,251 @@ fn find_input_slice_frame_end(events: &[InputEvent], start: usize) -> usize {
     events.len()
 }
 
-fn enqueue_frame_locked(
-    q: &mut VecDeque<QueuedCommand>,
-    session_epoch: u64,
-    frame: impl IntoIterator<Item = RuntimeCommand>,
-    frame_len: usize,
-    frame_droppable: bool,
-) {
-    if frame_len == 0 {
-        return;
-    }
-    if frame_droppable && q.len() + frame_len > MAX_RUNTIME_COMMANDS {
-        let needed = q.len() + frame_len - MAX_RUNTIME_COMMANDS;
-        if count_droppable_slots(q) < needed {
-            // Queue is saturated with critical/non-droppable commands; shed incoming move/hover/PCM frame.
-            return;
-        }
-    }
-    while q.len() + frame_len > MAX_RUNTIME_COMMANDS {
-        if let Some((start, end)) = find_droppable_range(q) {
-            q.drain(start..end);
-        } else {
-            // Queue contains only critical/non-droppable commands; preserve incoming critical frame.
-            break;
-        }
-    }
-    for command in frame {
-        q.push_back(QueuedCommand {
-            session_epoch,
-            command,
-        });
+struct CommandQueue {
+    queue: VecDeque<QueuedCommand>,
+    droppable_slots: usize,
+    latest_wins_mask: u32,
+    pending_multitouch_frame: Vec<InputEvent>,
+    pending_multitouch_epoch: u64,
+    input_resync_pending: bool,
+    pen_resync_pending: bool,
+}
+
+impl std::ops::Deref for CommandQueue {
+    type Target = VecDeque<QueuedCommand>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.queue
     }
 }
 
-fn enqueue_command_locked(
-    q: &mut VecDeque<QueuedCommand>,
-    session_epoch: u64,
-    cmd: RuntimeCommand,
-) {
-    let droppable = match &cmd {
-        RuntimeCommand::SendInput(ev) => crate::engine_state::is_coalescable_input_kind(ev.kind),
-        other => other.is_droppable_on_overflow(),
-    };
-    enqueue_frame_locked(q, session_epoch, std::iter::once(cmd), 1, droppable);
+impl CommandQueue {
+    fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            droppable_slots: 0,
+            latest_wins_mask: 0,
+            pending_multitouch_frame: Vec::new(),
+            pending_multitouch_epoch: 0,
+            input_resync_pending: false,
+            pen_resync_pending: false,
+        }
+    }
+
+    fn drain_range(&mut self, start: usize, end: usize, is_droppable: bool) {
+        let mut recompute_mask = false;
+        for entry in self.queue.drain(start..end) {
+            if is_droppable {
+                self.droppable_slots = self.droppable_slots.saturating_sub(1);
+            } else {
+                match &entry.command {
+                    RuntimeCommand::SendInput(_) => self.input_resync_pending = true,
+                    RuntimeCommand::SendPenInput(_) => self.pen_resync_pending = true,
+                    other if latest_wins_bit(other).is_some() => recompute_mask = true,
+                    _ => {}
+                }
+            }
+        }
+        if recompute_mask {
+            self.latest_wins_mask = compute_latest_wins_mask(&self.queue);
+        }
+    }
+
+    fn enqueue_frame(
+        &mut self,
+        session_epoch: u64,
+        frame: impl IntoIterator<Item = RuntimeCommand>,
+        frame_len: usize,
+        frame_droppable: bool,
+    ) {
+        if frame_len == 0 {
+            return;
+        }
+        if frame_droppable && self.queue.len() + frame_len > MAX_RUNTIME_COMMANDS {
+            let needed = self.queue.len() + frame_len - MAX_RUNTIME_COMMANDS;
+            if self.droppable_slots < needed {
+                // O(1) shed when saturated with critical/non-droppable commands.
+                return;
+            }
+        }
+        while self.queue.len() + frame_len > MAX_RUNTIME_COMMANDS {
+            if self.droppable_slots > 0 {
+                if let Some((start, end)) = find_droppable_range(&self.queue) {
+                    self.drain_range(start, end, true);
+                    continue;
+                }
+                self.droppable_slots = 0;
+            }
+            if let Some((start, end)) = find_evictable_critical_range(&self.queue) {
+                self.drain_range(start, end, false);
+            } else {
+                break;
+            }
+        }
+        for command in frame {
+            if let Some(bit) = latest_wins_bit(&command) {
+                self.latest_wins_mask |= 1u32 << bit;
+            }
+            self.queue.push_back(QueuedCommand {
+                session_epoch,
+                command,
+            });
+        }
+        if frame_droppable {
+            self.droppable_slots = self.droppable_slots.saturating_add(frame_len);
+        }
+    }
+
+    fn try_coalesce_latest_wins(
+        &mut self,
+        session_epoch: u64,
+        cmd: RuntimeCommand,
+    ) -> Option<RuntimeCommand> {
+        if let RuntimeCommand::SetSurface(surface, 0) = cmd {
+            for entry in self.queue.iter_mut().rev() {
+                if let RuntimeCommand::SetSurface(_, existing_seq) = &entry.command {
+                    if *existing_seq == 0 && entry.session_epoch == session_epoch {
+                        entry.command = RuntimeCommand::SetSurface(surface, 0);
+                        return None;
+                    }
+                    // Do not reorder past an acked detach or a previous session epoch.
+                    break;
+                }
+            }
+            return Some(RuntimeCommand::SetSurface(surface, 0));
+        }
+        let Some(bit) = latest_wins_bit(&cmd) else {
+            return Some(cmd);
+        };
+        if (self.latest_wins_mask & (1u32 << bit)) == 0 {
+            return Some(cmd);
+        }
+        for entry in self.queue.iter_mut().rev() {
+            if entry.session_epoch == session_epoch && latest_wins_bit(&entry.command) == Some(bit)
+            {
+                entry.command = cmd;
+                return None;
+            }
+        }
+        Some(cmd)
+    }
+
+    fn flush_pending_multitouch(&mut self, force_commit: bool) {
+        if self.pending_multitouch_frame.is_empty() {
+            return;
+        }
+        let mut frame = std::mem::take(&mut self.pending_multitouch_frame);
+        let epoch = self.pending_multitouch_epoch;
+        if force_commit {
+            if let Some(last) = frame.last_mut() {
+                last.flags |= K_INPUT_FLAG_FRAME_COMMIT;
+            }
+        }
+        let frame_len = frame.len();
+        let frame_droppable = frame
+            .iter()
+            .all(|ev| crate::engine_state::is_coalescable_input_kind(ev.kind));
+        self.enqueue_frame(
+            epoch,
+            frame.into_iter().map(RuntimeCommand::SendInput),
+            frame_len,
+            frame_droppable,
+        );
+    }
+
+    fn flush_pending_multitouch_for_epoch(&mut self, current_epoch: u64, force_commit: bool) {
+        if !self.pending_multitouch_frame.is_empty()
+            && self.pending_multitouch_epoch != current_epoch
+        {
+            self.pending_multitouch_frame.clear();
+            return;
+        }
+        self.flush_pending_multitouch(force_commit);
+    }
+
+    fn enqueue_command(&mut self, session_epoch: u64, cmd: RuntimeCommand) {
+        if matches!(
+            cmd,
+            RuntimeCommand::SendPenInput(_) | RuntimeCommand::SendTextInput(_)
+        ) || matches!(&cmd, RuntimeCommand::SetSurface(s, _) if s.address == 0)
+        {
+            self.flush_pending_multitouch_for_epoch(session_epoch, true);
+        }
+        let Some(cmd) = self.try_coalesce_latest_wins(session_epoch, cmd) else {
+            return;
+        };
+        let droppable = match &cmd {
+            RuntimeCommand::SendInput(ev) => {
+                crate::engine_state::is_coalescable_input_kind(ev.kind)
+            }
+            other => other.is_droppable_on_overflow(),
+        };
+        self.enqueue_frame(session_epoch, std::iter::once(cmd), 1, droppable);
+    }
+
+    /// Stages multi-touch frame contacts until `K_INPUT_FLAG_FRAME_COMMIT` arrives
+    /// so single-event callers (like HarmonyOS NAPI) never split a frame or drop
+    /// only its commit marker. Returns `true` when the consumer should be woken.
+    fn enqueue_single_input(&mut self, session_epoch: u64, ev: InputEvent) -> bool {
+        if (ev.flags & K_INPUT_FLAG_MULTI_TOUCH_FRAME) != 0 {
+            if !self.pending_multitouch_frame.is_empty()
+                && self.pending_multitouch_epoch != session_epoch
+            {
+                self.pending_multitouch_frame.clear();
+            }
+            if self.pending_multitouch_frame.is_empty() {
+                self.pending_multitouch_epoch = session_epoch;
+            }
+            if self.pending_multitouch_frame.len() >= MAX_PENDING_MULTITOUCH_CONTACTS {
+                self.flush_pending_multitouch(true);
+                self.pending_multitouch_epoch = session_epoch;
+            }
+            let commit = (ev.flags & K_INPUT_FLAG_FRAME_COMMIT) != 0;
+            self.pending_multitouch_frame.push(ev);
+            if commit {
+                self.flush_pending_multitouch(false);
+                return true;
+            }
+            return false;
+        }
+        self.flush_pending_multitouch_for_epoch(session_epoch, true);
+        self.enqueue_command(session_epoch, RuntimeCommand::SendInput(ev));
+        true
+    }
+
+    fn drain_all(&mut self) -> (Vec<QueuedCommand>, bool, bool) {
+        let items: Vec<QueuedCommand> = self.queue.drain(..).collect();
+        self.droppable_slots = 0;
+        self.latest_wins_mask = 0;
+        let input_resync = std::mem::replace(&mut self.input_resync_pending, false);
+        let pen_resync = std::mem::replace(&mut self.pen_resync_pending, false);
+        (items, input_resync, pen_resync)
+    }
+
+    fn clear_transient(&mut self) {
+        self.queue.retain(|entry| !entry.command.is_transient());
+        self.droppable_slots = count_droppable_slots(&self.queue);
+        self.latest_wins_mask = compute_latest_wins_mask(&self.queue);
+        self.pending_multitouch_frame.clear();
+        self.pending_multitouch_epoch = 0;
+        self.input_resync_pending = false;
+        self.pen_resync_pending = false;
+    }
+
+    #[cfg(test)]
+    fn input_resync_pending(&self) -> bool {
+        self.input_resync_pending
+    }
+
+    #[cfg(test)]
+    fn droppable_slots(&self) -> usize {
+        self.droppable_slots
+    }
+
+    #[cfg(test)]
+    fn pending_multitouch_len(&self) -> usize {
+        self.pending_multitouch_frame.len()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1000,6 +1282,14 @@ impl<V: VideoDecoderBackend> VideoDecoderBackend for SharedVideoDecoder<V> {
         guard.consume_keyframe_request()
     }
 
+    fn take_recovery_request(&mut self) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take_recovery_request()
+    }
+
     fn progress(&self) -> Option<VideoProgress> {
         if !self.is_active() {
             return None;
@@ -1105,6 +1395,8 @@ struct NativeMicState<M> {
     callback_token: Arc<AtomicU64>,
     local_muted: Arc<AtomicBool>,
     aec_enabled: AtomicBool,
+    permission_denied: AtomicBool,
+    last_auto_reopen_ns: AtomicU64,
     sample_rate_hz: AtomicU32,
     channels: AtomicU8,
     rms_bits: Arc<AtomicU32>,
@@ -1119,6 +1411,8 @@ impl<M: NativeMicCapturer> NativeMicState<M> {
             callback_token: Arc::new(AtomicU64::new(0)),
             local_muted: Arc::new(AtomicBool::new(true)),
             aec_enabled: AtomicBool::new(true),
+            permission_denied: AtomicBool::new(false),
+            last_auto_reopen_ns: AtomicU64::new(0),
             sample_rate_hz: AtomicU32::new(48_000),
             channels: AtomicU8::new(1),
             rms_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
@@ -1172,7 +1466,7 @@ struct RuntimeShared<V, A, M> {
     surface_ack_mutex: Mutex<u64>,
     surface_ack_cv: Condvar,
     session_epoch: AtomicU64,
-    commands: Mutex<VecDeque<QueuedCommand>>,
+    commands: Mutex<CommandQueue>,
     prefs: Mutex<MirroredPreferences>,
     touch: Mutex<DisplayTouchController>,
     snapshot: Mutex<RuntimeSnapshotFields>,
@@ -1274,11 +1568,7 @@ where
                 0
             };
             let session_epoch = self.session_epoch.load(Ordering::Acquire);
-            enqueue_command_locked(
-                &mut q,
-                session_epoch,
-                RuntimeCommand::SetSurface(surface, seq),
-            );
+            q.enqueue_command(session_epoch, RuntimeCommand::SetSurface(surface, seq));
             (seq != 0).then_some(seq)
         };
         self.wake.signal();
@@ -1289,9 +1579,20 @@ where
         {
             let mut q = self.commands.lock().unwrap_or_else(|e| e.into_inner());
             let session_epoch = self.session_epoch.load(Ordering::Acquire);
-            enqueue_command_locked(&mut q, session_epoch, cmd);
+            q.enqueue_command(session_epoch, cmd);
         }
         self.wake.signal();
+    }
+
+    fn enqueue_single_input(&self, ev: InputEvent) {
+        let should_wake = {
+            let mut q = self.commands.lock().unwrap_or_else(|e| e.into_inner());
+            let session_epoch = self.session_epoch.load(Ordering::Acquire);
+            q.enqueue_single_input(session_epoch, ev)
+        };
+        if should_wake {
+            self.wake.signal();
+        }
     }
 
     fn clear_transient_session_state(&self) -> u64 {
@@ -1301,7 +1602,7 @@ where
                 .session_epoch
                 .fetch_add(1, Ordering::AcqRel)
                 .wrapping_add(1);
-            q.retain(|entry| !entry.command.is_transient());
+            q.clear_transient();
             next_epoch
         };
         {
@@ -1392,6 +1693,7 @@ where
         {
             let mut q = self.commands.lock().unwrap_or_else(|e| e.into_inner());
             let session_epoch = self.session_epoch.load(Ordering::Acquire);
+            q.flush_pending_multitouch_for_epoch(session_epoch, true);
             let mut pos = 0usize;
             while pos < events.len() {
                 let end = find_input_slice_frame_end(&events, pos);
@@ -1399,8 +1701,7 @@ where
                 let frame_droppable = frame
                     .iter()
                     .all(|ev| crate::engine_state::is_coalescable_input_kind(ev.kind));
-                enqueue_frame_locked(
-                    &mut q,
+                q.enqueue_frame(
                     session_epoch,
                     frame.iter().copied().map(RuntimeCommand::SendInput),
                     frame.len(),
@@ -1458,7 +1759,7 @@ where
                 surface_ack_mutex: Mutex::new(0),
                 surface_ack_cv: Condvar::new(),
                 session_epoch: AtomicU64::new(1),
-                commands: Mutex::new(VecDeque::new()),
+                commands: Mutex::new(CommandQueue::new()),
                 prefs: Mutex::new(MirroredPreferences::default()),
                 touch: Mutex::new(DisplayTouchController::new()),
                 snapshot: Mutex::new(RuntimeSnapshotFields::default()),
@@ -2451,8 +2752,7 @@ where
             keycode,
             timestamp_us: self.shared.clock.now_ns_val() / 1_000,
         };
-        self.shared
-            .enqueue_command(RuntimeCommand::SendInput(event));
+        self.shared.enqueue_single_input(event);
         true
     }
 
@@ -2673,97 +2973,22 @@ where
         aec_ns_enabled: bool,
         start_muted: bool,
     ) -> bool {
-        let rate = sample_rate_hz.max(8_000);
-        let ch = channels.clamp(1, 2);
-        let mut capturer = self
-            .shared
+        self.shared
             .mic
-            .capturer
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        capturer.close_mic();
-        let mic = &self.shared.mic;
-        mic.running.store(false, Ordering::Release);
-        let cb_token = mic
-            .callback_token
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
-        mic.ring.clear();
-        mic.sample_rate_hz.store(rate, Ordering::Release);
-        mic.channels.store(ch, Ordering::Release);
-        mic.aec_enabled.store(aec_ns_enabled, Ordering::Release);
-        mic.local_muted.store(start_muted, Ordering::Release);
-        mic.set_rms(0.0);
-
-        let shared_weak = Arc::downgrade(&self.shared);
-        let ring = Arc::clone(&mic.ring);
-        let running = Arc::clone(&mic.running);
-        let callback_token = Arc::clone(&mic.callback_token);
-        let local_muted = Arc::clone(&mic.local_muted);
-        let rms_bits = Arc::clone(&mic.rms_bits);
-        let cb: PcmCallback = Arc::new(move |pcm: &[u8], sr: u32, c: u8| {
-            if !running.load(Ordering::Acquire)
-                || callback_token.load(Ordering::Acquire) != cb_token
-                || local_muted.load(Ordering::Acquire)
-            {
-                return;
-            }
-            let Some(shared) = shared_weak.upgrade() else {
-                return;
-            };
-            let rms = compute_pcm16_rms(pcm);
-            let clamped = if rms.is_finite() {
-                rms.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            if !running.load(Ordering::Acquire)
-                || callback_token.load(Ordering::Acquire) != cb_token
-                || local_muted.load(Ordering::Acquire)
-            {
-                return;
-            }
-            rms_bits.store(clamped.to_bits(), Ordering::Release);
-            let _ = ring.push(pcm, sr, c, cb_token);
-            shared.wake.signal();
-        });
-
-        let ok = capturer.open_mic(rate, ch, aec_ns_enabled, cb);
-        let invalidated = mic.callback_token.load(Ordering::Acquire) != cb_token;
-        if ok && !invalidated {
-            let effective_muted = mic.local_muted.load(Ordering::Acquire);
-            capturer.set_muted(effective_muted);
-            mic.running.store(true, Ordering::Release);
-            let mut snap = self
-                .shared
-                .snapshot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            snap.mic_active = true;
-            snap.mic_aec_ns_enabled = aec_ns_enabled;
-            snap.mic_muted = effective_muted;
-            true
-        } else {
-            if ok && invalidated {
-                // Concurrent `stop_native_mic()` invalidated this open while it was running;
-                // close the backend before releasing `capturer` so runtime and backend stay aligned.
-                capturer.close_mic();
-            }
-            mic.running.store(false, Ordering::Release);
-            if !invalidated {
-                mic.callback_token.fetch_add(1, Ordering::AcqRel);
-            }
-            mic.ring.clear();
-            mic.set_rms(0.0);
-            let mut snap = self
-                .shared
-                .snapshot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            snap.mic_active = false;
-            snap.mic_rms_level = 0.0;
-            false
-        }
+            .permission_denied
+            .store(false, Ordering::Release);
+        self.shared
+            .mic
+            .last_auto_reopen_ns
+            .store(0, Ordering::Release);
+        start_native_mic_inner(
+            &self.shared,
+            sample_rate_hz,
+            channels,
+            aec_ns_enabled,
+            Some(start_muted),
+            None,
+        )
     }
 
     pub fn stop_native_mic(&self) {
@@ -2902,6 +3127,10 @@ where
     }
 
     pub fn report_mic_permission_denied(&self) {
+        self.shared
+            .mic
+            .permission_denied
+            .store(true, Ordering::Release);
         self.shared
             .enqueue_command(RuntimeCommand::ReportMicPermissionDenied);
     }
@@ -3109,6 +3338,7 @@ fn apply_command_to_engine<I, D, O, V, A, M>(
             engine.send_mic_control(command, flags, sample_rate_hz, channels);
         }
         RuntimeCommand::ReportMicPermissionDenied => {
+            shared.mic.permission_denied.store(true, Ordering::Release);
             let _ = engine.send_mic_control(
                 MicControlCommand::StatusReport as u8,
                 K_MIC_CONTROL_FLAG_PERMISSION_DENIED,
@@ -3538,14 +3768,162 @@ fn initialize_engine<I, D, O, V, A, M>(
     engine.start_with_generation(shared.sessions_started.load(Ordering::Acquire));
 }
 
+fn start_native_mic_inner<V, A, M>(
+    shared: &Arc<RuntimeShared<V, A, M>>,
+    sample_rate_hz: u32,
+    channels: u8,
+    aec_ns_enabled: bool,
+    explicit_muted: Option<bool>,
+    expect_running_token: Option<u64>,
+) -> bool
+where
+    V: VideoDecoderBackend + Send + 'static,
+    A: AudioOutputBackend + Send + 'static,
+    M: NativeMicCapturer + Send + 'static,
+{
+    let rate = sample_rate_hz.max(8_000);
+    let ch = channels.clamp(1, 2);
+    let mut capturer = shared
+        .mic
+        .capturer
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mic = &shared.mic;
+    if let Some(expected_token) = expect_running_token {
+        if !mic.running.load(Ordering::Acquire)
+            || mic.permission_denied.load(Ordering::Acquire)
+            || mic.callback_token.load(Ordering::Acquire) != expected_token
+            || !capturer.state().needs_reopen
+        {
+            return false;
+        }
+    }
+    capturer.close_mic();
+    mic.running.store(false, Ordering::Release);
+    let cb_token = mic
+        .callback_token
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    mic.ring.clear();
+    mic.sample_rate_hz.store(rate, Ordering::Release);
+    mic.channels.store(ch, Ordering::Release);
+    mic.aec_enabled.store(aec_ns_enabled, Ordering::Release);
+    if let Some(start_muted) = explicit_muted {
+        mic.local_muted.store(start_muted, Ordering::Release);
+    }
+    mic.set_rms(0.0);
+
+    let shared_weak = Arc::downgrade(shared);
+    let ring = Arc::clone(&mic.ring);
+    let running = Arc::clone(&mic.running);
+    let callback_token = Arc::clone(&mic.callback_token);
+    let local_muted = Arc::clone(&mic.local_muted);
+    let rms_bits = Arc::clone(&mic.rms_bits);
+    let cb: PcmCallback = Arc::new(move |pcm: &[u8], sr: u32, c: u8| {
+        if !running.load(Ordering::Acquire)
+            || callback_token.load(Ordering::Acquire) != cb_token
+            || local_muted.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let Some(shared) = shared_weak.upgrade() else {
+            return;
+        };
+        let rms = compute_pcm16_rms(pcm);
+        let clamped = if rms.is_finite() {
+            rms.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if !running.load(Ordering::Acquire)
+            || callback_token.load(Ordering::Acquire) != cb_token
+            || local_muted.load(Ordering::Acquire)
+        {
+            return;
+        }
+        rms_bits.store(clamped.to_bits(), Ordering::Release);
+        let _ = ring.push(pcm, sr, c, cb_token);
+        shared.wake.signal();
+    });
+
+    let ok = capturer.open_mic(rate, ch, aec_ns_enabled, cb);
+    let invalidated = mic.callback_token.load(Ordering::Acquire) != cb_token;
+    if ok && !invalidated {
+        let effective_muted = mic.local_muted.load(Ordering::Acquire);
+        capturer.set_muted(effective_muted);
+        mic.running.store(true, Ordering::Release);
+        let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        snap.mic_active = true;
+        snap.mic_aec_ns_enabled = aec_ns_enabled;
+        snap.mic_muted = effective_muted;
+        true
+    } else {
+        if ok && invalidated {
+            // Concurrent `stop_native_mic()` invalidated this open while it was running;
+            // close the backend before releasing `capturer` so runtime and backend stay aligned.
+            capturer.close_mic();
+        }
+        mic.running.store(false, Ordering::Release);
+        if !invalidated {
+            mic.callback_token.fetch_add(1, Ordering::AcqRel);
+        }
+        mic.ring.clear();
+        mic.set_rms(0.0);
+        let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        snap.mic_active = false;
+        snap.mic_rms_level = 0.0;
+        false
+    }
+}
+
+fn maybe_reopen_native_mic<V, A, M>(shared: &Arc<RuntimeShared<V, A, M>>) -> bool
+where
+    V: VideoDecoderBackend + Send + 'static,
+    A: AudioOutputBackend + Send + 'static,
+    M: NativeMicCapturer + Send + 'static,
+{
+    let mic = &shared.mic;
+    if !mic.running.load(Ordering::Acquire) || mic.permission_denied.load(Ordering::Acquire) {
+        return false;
+    }
+    let now_ns = shared.clock.now_ns_val();
+    let last = mic.last_auto_reopen_ns.load(Ordering::Acquire);
+    if last != 0 && now_ns.saturating_sub(last) < MIC_AUTO_REOPEN_COOLDOWN_NS {
+        return false;
+    }
+    let needs_reopen = match mic.capturer.try_lock() {
+        Ok(capturer) => capturer.state().needs_reopen,
+        Err(_) => return false,
+    };
+    if !needs_reopen {
+        return false;
+    }
+    let observed_token = mic.callback_token.load(Ordering::Acquire);
+    if !mic.running.load(Ordering::Acquire) || mic.permission_denied.load(Ordering::Acquire) {
+        return false;
+    }
+    mic.last_auto_reopen_ns
+        .store(now_ns.max(1), Ordering::Release);
+    let rate = mic.sample_rate_hz.load(Ordering::Acquire).max(8_000);
+    let ch = mic.channels.load(Ordering::Acquire).clamp(1, 2);
+    let aec = mic.aec_enabled.load(Ordering::Acquire);
+    start_native_mic_inner(shared, rate, ch, aec, None, Some(observed_token))
+}
+
 fn drain_native_mic<I, D, O, V, A, M>(
     engine: &mut MobileEngine<I, SystemMonotonicClock, D, O>,
-    shared: &RuntimeShared<V, A, M>,
+    shared: &Arc<RuntimeShared<V, A, M>>,
 ) where
     I: ByteIo,
     D: VideoDecoderBackend,
     O: AudioOutputBackend,
+    V: VideoDecoderBackend + Send + 'static,
+    A: AudioOutputBackend + Send + 'static,
+    M: NativeMicCapturer + Send + 'static,
 {
+    if engine.session().state() == SessionState::Streaming {
+        let _ = maybe_reopen_native_mic(shared);
+    }
     let ring = Arc::clone(&shared.mic.ring);
     while let Some(packet) = ring.pop() {
         let _ = engine.send_uplink_mic_pcm(
@@ -3688,7 +4066,11 @@ fn usb_worker_main<V, A, M>(
                 .sessions_started
                 .fetch_add(1, Ordering::AcqRel)
                 .wrapping_add(1);
-            if is_usb_current(&shared, worker_gen) {
+            {
+                let _state_guard = shared.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !is_usb_current(&shared, worker_gen) {
+                    break 'session;
+                }
                 let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 snap.sessions_started = sessions;
                 snap.state = "starting".to_owned();
@@ -3748,11 +4130,38 @@ fn usb_worker_main<V, A, M>(
 
             // Drain queued commands from callers, dropping stale transient
             // commands that belonged to an earlier session epoch.
-            let pending: Vec<QueuedCommand> = {
+            let (pending, input_resync, pen_resync) = {
                 let mut q = shared.commands.lock().unwrap_or_else(|e| e.into_inner());
-                q.drain(..).collect()
+                q.drain_all()
             };
-            let had_commands = !pending.is_empty();
+            let had_commands = !pending.is_empty() || input_resync || pen_resync;
+            let resync_ts_us = shared.clock.now_ns_val() / 1_000;
+            if input_resync {
+                engine.send_input(InputEvent {
+                    kind: InputKind::TouchCancel,
+                    pointer_id: 0,
+                    flags: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    dx: 0.0,
+                    dy: 0.0,
+                    keycode: 0,
+                    timestamp_us: resync_ts_us,
+                });
+            }
+            if pen_resync {
+                engine.send_pen_input(PenInputEvent {
+                    phase: PenPhase::Cancel,
+                    flags: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    pressure: 0.0,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    twist: 0.0,
+                    timestamp_us: resync_ts_us,
+                });
+            }
             for entry in pending {
                 if entry.command.is_transient() && entry.session_epoch != session_epoch {
                     continue;
@@ -3915,12 +4324,17 @@ fn usb_worker_main<V, A, M>(
                     diag.observe_recovery_request(RecoveryRequestSource::RenderStall, 0, now_ns);
                 }
             }
-            mirror_engine_snapshot(
-                &engine,
-                &shared,
-                now_ns,
-                Some((io_after.bytes_read, io_after.bytes_written)),
-            );
+            {
+                let _state_guard = shared.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if is_usb_current(&shared, worker_gen) {
+                    mirror_engine_snapshot(
+                        &engine,
+                        &shared,
+                        now_ns,
+                        Some((io_after.bytes_read, io_after.bytes_written)),
+                    );
+                }
+            }
 
             if engine.session().is_terminal() {
                 let stop_req =
@@ -3932,10 +4346,13 @@ fn usb_worker_main<V, A, M>(
                 } else {
                     failure_reason.clone()
                 };
-                if !stop_req && is_usb_current(&shared, worker_gen) {
-                    let mut diag = shared.diag.lock().unwrap_or_else(|e| e.into_inner());
-                    let gen = engine.snapshot().session_generation;
-                    diag.note_disconnect(reason, gen, fd as u64, unix_now_ms());
+                if !stop_req {
+                    let _state_guard = shared.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if is_usb_current(&shared, worker_gen) {
+                        let mut diag = shared.diag.lock().unwrap_or_else(|e| e.into_inner());
+                        let gen = engine.snapshot().session_generation;
+                        diag.note_disconnect(reason, gen, fd as u64, unix_now_ms());
+                    }
                 }
                 let hung_up = engine.session().io().hung_up();
                 let requested_rebuild =
@@ -3976,48 +4393,50 @@ fn usb_worker_main<V, A, M>(
 
         let terminal = engine.session().is_terminal();
         engine.stop();
-        let current = is_usb_current(&shared, worker_gen);
-        if current {
-            let final_now = shared.clock.now_ns_val();
-            let io = engine.session().io();
-            let io_stats = io.stats();
-            mirror_engine_snapshot(
-                &engine,
-                &shared,
-                final_now,
-                Some((io_stats.bytes_read, io_stats.bytes_written)),
-            );
-            if let Some((reason, mut error)) = fd_failure {
-                if !init_error.is_empty() && !error.contains(&init_error) {
-                    error = format!("{error} ({init_error})");
-                }
-                let generation = engine.snapshot().session_generation;
-                shared
-                    .diag
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .note_disconnect(reason, generation, fd as u64, unix_now_ms());
-                let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                snap.state = "failed".to_owned();
-                snap.failure = "io_error".to_owned();
-                snap.error = error;
-            } else if terminal {
-                let error = io.last_error();
-                if !error.is_empty() {
+        {
+            let _state_guard = shared.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if is_usb_current(&shared, worker_gen) {
+                let final_now = shared.clock.now_ns_val();
+                let io = engine.session().io();
+                let io_stats = io.stats();
+                mirror_engine_snapshot(
+                    &engine,
+                    &shared,
+                    final_now,
+                    Some((io_stats.bytes_read, io_stats.bytes_written)),
+                );
+                if let Some((reason, mut error)) = fd_failure {
+                    if !init_error.is_empty() && !error.contains(&init_error) {
+                        error = format!("{error} ({init_error})");
+                    }
+                    let generation = engine.snapshot().session_generation;
                     shared
-                        .snapshot
+                        .diag
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .error = error;
-                }
-            } else {
-                let error = io.last_error();
-                if !error.is_empty() && error != init_error {
-                    shared
-                        .snapshot
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .error = error;
+                        .note_disconnect(reason, generation, fd as u64, unix_now_ms());
+                    let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                    snap.state = "failed".to_owned();
+                    snap.failure = "io_error".to_owned();
+                    snap.error = error;
+                } else if terminal {
+                    let error = io.last_error();
+                    if !error.is_empty() {
+                        shared
+                            .snapshot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .error = error;
+                    }
+                } else {
+                    let error = io.last_error();
+                    if !error.is_empty() && error != init_error {
+                        shared
+                            .snapshot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .error = error;
+                    }
                 }
             }
         }
@@ -4033,8 +4452,12 @@ fn usb_worker_main<V, A, M>(
                 break 'session;
             }
             let _ = shared.clear_transient_session_state();
-            shared.stop_native_mic();
+            shared.stop_native_mic_if_current(&shared.active_usb_gen, worker_gen);
             {
+                let _state_guard = shared.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !is_usb_current(&shared, worker_gen) {
+                    break 'session;
+                }
                 let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 snap.state = "disconnected".to_owned();
                 snap.failure = hold_failure;
@@ -4053,9 +4476,9 @@ fn usb_worker_main<V, A, M>(
                 {
                     break 'session;
                 }
-                let pending: Vec<QueuedCommand> = {
+                let (pending, _, _) = {
                     let mut q = shared.commands.lock().unwrap_or_else(|e| e.into_inner());
-                    q.drain(..).collect()
+                    q.drain_all()
                 };
                 for entry in pending {
                     if let RuntimeCommand::SetSurface(s, detach_seq) = entry.command {
@@ -4068,6 +4491,11 @@ fn usb_worker_main<V, A, M>(
                 if shared.reconnect_requested.swap(false, Ordering::AcqRel) {
                     reconnect_attempts = 0;
                     {
+                        let _state_guard =
+                            shared.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if !is_usb_current(&shared, worker_gen) {
+                            break 'session;
+                        }
                         let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                         snap.failure.clear();
                         snap.error.clear();
@@ -4144,7 +4572,11 @@ fn usb_worker_main<V, A, M>(
 
         if rebuild && !worker_stop.load(Ordering::Acquire) && is_usb_current(&shared, worker_gen) {
             let _ = shared.clear_transient_session_state();
-            if is_usb_current(&shared, worker_gen) {
+            {
+                let _state_guard = shared.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !is_usb_current(&shared, worker_gen) {
+                    break 'session;
+                }
                 let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 snap.state = "reconnecting".to_owned();
             }
@@ -4314,12 +4746,17 @@ fn lan_worker_main<V, A, M>(
                 .sessions_started
                 .fetch_add(1, Ordering::AcqRel)
                 .wrapping_add(1);
-            let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-            snap.sessions_started = sessions;
-            snap.state = "connecting".to_owned();
-            snap.transport = "lan_connecting".to_owned();
-            snap.lan_error.clear();
-            drop(snap);
+            {
+                let _state_guard = shared.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !is_lan_current(&shared, worker_gen) {
+                    break 'connect;
+                }
+                let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                snap.sessions_started = sessions;
+                snap.state = "connecting".to_owned();
+                snap.transport = "lan_connecting".to_owned();
+                snap.lan_error.clear();
+            }
             config_template.rebuild(&shared)
         };
         attempt = attempt.saturating_add(1);
@@ -4361,12 +4798,17 @@ fn lan_worker_main<V, A, M>(
                 {
                     auto_reconnect_attempts += 1;
                     let now_ns = shared.clock.now_ns_val();
-                    shared
-                        .diag
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .note_reconnect_attempt("lan_auto_recover", now_ns);
                     {
+                        let _state_guard =
+                            shared.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if !is_lan_current(&shared, worker_gen) {
+                            break 'connect;
+                        }
+                        shared
+                            .diag
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .note_reconnect_attempt("lan_auto_recover", now_ns);
                         let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                         snap.state = "reconnecting".to_owned();
                         snap.lan_error = err;
@@ -4424,31 +4866,76 @@ fn lan_worker_main<V, A, M>(
                     last_tcp_port = qr_port;
                 }
             }
-            let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-            snap.state = if was_streaming_on_link {
-                "streaming".to_owned()
-            } else {
-                "connecting".to_owned()
-            };
-            if !initial_stats.ip.is_empty() {
-                snap.lan_ip = initial_stats.ip.clone();
+            {
+                let _state_guard = shared.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !is_lan_current(&shared, worker_gen) {
+                    session.interrupt();
+                    drop(session);
+                    break 'connect;
+                }
+                let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                snap.state = if was_streaming_on_link {
+                    "streaming".to_owned()
+                } else {
+                    "connecting".to_owned()
+                };
+                if !initial_stats.ip.is_empty() {
+                    snap.lan_ip = initial_stats.ip.clone();
+                }
+                if !initial_stats.host_name.is_empty() {
+                    snap.lan_host_name = initial_stats.host_name.clone();
+                }
+                if !initial_stats.fingerprint.is_empty() {
+                    snap.lan_fingerprint = initial_stats.fingerprint.clone();
+                }
+                snap.lan_is_usb_ip = initial_stats.is_usb_ip;
+                snap.transport = canonical_lan_transport_tag(&initial_stats).to_owned();
             }
-            if !initial_stats.host_name.is_empty() {
-                snap.lan_host_name = initial_stats.host_name.clone();
-            }
-            if !initial_stats.fingerprint.is_empty() {
-                snap.lan_fingerprint = initial_stats.fingerprint.clone();
-            }
-            snap.lan_is_usb_ip = initial_stats.is_usb_ip;
-            snap.transport = canonical_lan_transport_tag(&initial_stats).to_owned();
         }
 
         let mut rebuild = false;
         while !cancel.load(Ordering::Acquire) && is_lan_current(&shared, worker_gen) {
-            let pending: Vec<QueuedCommand> = {
+            let (pending, input_resync, pen_resync) = {
                 let mut q = shared.commands.lock().unwrap_or_else(|e| e.into_inner());
-                q.drain(..).collect()
+                q.drain_all()
             };
+            let resync_ts_us = shared.clock.now_ns_val() / 1_000;
+            if input_resync {
+                let ev = InputEvent {
+                    kind: InputKind::TouchCancel,
+                    pointer_id: 0,
+                    flags: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    dx: 0.0,
+                    dy: 0.0,
+                    keycode: 0,
+                    timestamp_us: resync_ts_us,
+                };
+                if let Some(engine) = session.mobile_engine() {
+                    engine.send_input(ev);
+                } else {
+                    let _ = session.send_input(&ev);
+                }
+            }
+            if pen_resync {
+                let pen = PenInputEvent {
+                    phase: PenPhase::Cancel,
+                    flags: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    pressure: 0.0,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    twist: 0.0,
+                    timestamp_us: resync_ts_us,
+                };
+                if let Some(engine) = session.mobile_engine() {
+                    engine.send_pen_input(pen);
+                } else {
+                    let _ = session.send_pen_input(&pen);
+                }
+            }
             for entry in pending {
                 if entry.command.is_transient() && entry.session_epoch != session_epoch {
                     continue;
@@ -4564,6 +5051,11 @@ fn lan_worker_main<V, A, M>(
                         last_tcp_port = port;
                     }
                     {
+                        let _state_guard =
+                            shared.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if !is_lan_current(&shared, worker_gen) {
+                            break;
+                        }
                         let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                         snap.state = "reconnecting".to_owned();
                     }
@@ -4605,17 +5097,21 @@ fn lan_worker_main<V, A, M>(
                     auto_reconnect_attempts += 1;
                     let now_ns = shared.clock.now_ns_val();
                     {
-                        let mut diag = shared.diag.lock().unwrap_or_else(|e| e.into_inner());
-                        diag.note_reconnect_attempt("lan_auto_recover", now_ns);
-                    }
-                    {
-                        let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                        snap.state = "reconnecting".to_owned();
-                        if let Some(f) = term_failure {
-                            snap.failure = session_failure_name(f).to_owned();
-                        }
-                        if !st.error.is_empty() {
-                            snap.lan_error = st.error;
+                        let _state_guard =
+                            shared.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if is_lan_current(&shared, worker_gen) {
+                            let mut diag = shared.diag.lock().unwrap_or_else(|e| e.into_inner());
+                            diag.note_reconnect_attempt("lan_auto_recover", now_ns);
+                            drop(diag);
+                            let mut snap =
+                                shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                            snap.state = "reconnecting".to_owned();
+                            if let Some(f) = term_failure {
+                                snap.failure = session_failure_name(f).to_owned();
+                            }
+                            if !st.error.is_empty() {
+                                snap.lan_error = st.error;
+                            }
                         }
                     }
                     rebuild = true;
@@ -4626,18 +5122,23 @@ fn lan_worker_main<V, A, M>(
                             .map(|f| session_failure_name(f).to_owned())
                             .unwrap_or_else(|| "lan_session_terminal".to_owned());
                         let gen = shared.sessions_started.load(Ordering::Acquire);
-                        shared
-                            .diag
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .note_disconnect(reason, gen, gen, unix_now_ms());
+                        let _state_guard =
+                            shared.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if is_lan_current(&shared, worker_gen) {
+                            shared
+                                .diag
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .note_disconnect(reason, gen, gen, unix_now_ms());
+                            if let Some(f) = term_failure {
+                                let mut snap =
+                                    shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                                snap.failure = session_failure_name(f).to_owned();
+                            }
+                        }
                     }
                     if !st.error.is_empty() {
                         fatal_error = Some(st.error);
-                    }
-                    if let Some(f) = term_failure {
-                        let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                        snap.failure = session_failure_name(f).to_owned();
                     }
                 }
                 break;
@@ -4671,7 +5172,12 @@ fn lan_worker_main<V, A, M>(
                             );
                     }
                 }
-                mirror_engine_snapshot(engine, &shared, now_ns, None);
+                {
+                    let _state_guard = shared.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if is_lan_current(&shared, worker_gen) {
+                        mirror_engine_snapshot(engine, &shared, now_ns, None);
+                    }
+                }
             }
             let lan_video = session.take_video_frames();
             let lan_audio = session.take_audio_frames();
@@ -4694,23 +5200,29 @@ fn lan_worker_main<V, A, M>(
                     dec.pump();
                     let progress = dec.progress();
                     drop(dec);
-                    let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                    snap.frames_received =
-                        snap.frames_received.saturating_add(lan_video.len() as u64);
-                    snap.frames = snap.frames.saturating_add(rendered);
-                    snap.decoder_rendered = snap.decoder_rendered.saturating_add(rendered);
-                    snap.decoder_submitted = snap.decoder_submitted.saturating_add(rendered);
-                    snap.frames_dropped = snap.frames_dropped.saturating_add(dropped);
-                    snap.decoder_dropped = snap.decoder_dropped.saturating_add(dropped);
-                    if let Some(d) = progress {
-                        snap.decode_avg_ms = d.decode_avg_ms;
-                        snap.decoder_keyframes_rendered = d.keyframes_rendered;
-                        snap.decoder_waiting_for_keyframe = d.waiting_for_keyframe;
-                        snap.decoder_deferred_idr_pending = d.deferred_idr_pending;
-                        snap.decoder_waiting_keyframe_drops = d.waiting_keyframe_drops;
-                    }
-                    let (rx_total, rend_total) = (snap.frames_received, snap.frames);
-                    drop(snap);
+                    let (rx_total, rend_total) = {
+                        let _state_guard =
+                            shared.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if !is_lan_current(&shared, worker_gen) {
+                            break;
+                        }
+                        let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                        snap.frames_received =
+                            snap.frames_received.saturating_add(lan_video.len() as u64);
+                        snap.frames = snap.frames.saturating_add(rendered);
+                        snap.decoder_rendered = snap.decoder_rendered.saturating_add(rendered);
+                        snap.decoder_submitted = snap.decoder_submitted.saturating_add(rendered);
+                        snap.frames_dropped = snap.frames_dropped.saturating_add(dropped);
+                        snap.decoder_dropped = snap.decoder_dropped.saturating_add(dropped);
+                        if let Some(d) = progress {
+                            snap.decode_avg_ms = d.decode_avg_ms;
+                            snap.decoder_keyframes_rendered = d.keyframes_rendered;
+                            snap.decoder_waiting_for_keyframe = d.waiting_for_keyframe;
+                            snap.decoder_deferred_idr_pending = d.deferred_idr_pending;
+                            snap.decoder_waiting_keyframe_drops = d.waiting_keyframe_drops;
+                        }
+                        (snap.frames_received, snap.frames)
+                    };
                     let now = shared.clock.now_ns_val();
                     let mut diag = shared.diag.lock().unwrap_or_else(|e| e.into_inner());
                     diag.observe_receive(rx_total, now);
@@ -4788,6 +5300,10 @@ fn lan_worker_main<V, A, M>(
                 diag.observe_unrecoverable(stats.unrecoverable, now_ns);
             }
             {
+                let _state_guard = shared.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !is_lan_current(&shared, worker_gen) {
+                    break;
+                }
                 let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 if session.is_streaming() {
                     snap.state = "streaming".to_owned();
@@ -6809,5 +7325,602 @@ mod tests {
             ts20_count, 0,
             "pure-move multi-touch frame was split instead of evicted atomically"
         );
+    }
+
+    #[test]
+    fn send_input_preserves_multitouch_frame_commit_under_key_saturation() {
+        let rt = MobileSessionRuntime::new(
+            TestDecoder::default(),
+            TestAudio,
+            NoopMicCapturer::default(),
+        );
+        // Exact Codex P1-01 repro: 511 non-droppable Keys, then single-event
+        // TouchDown(MULTI_TOUCH_FRAME) + TouchMove(MULTI_TOUCH_FRAME | FRAME_COMMIT).
+        for i in 0..511u32 {
+            assert!(rt.send_input(
+                InputKind::Key as u8,
+                0,
+                0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0x04 + (i % 20),
+            ));
+        }
+        assert!(rt.send_input(
+            InputKind::TouchDown as u8,
+            1,
+            K_INPUT_FLAG_MULTI_TOUCH_FRAME,
+            0.25,
+            0.35,
+            0.0,
+            0.0,
+            0,
+        ));
+        {
+            let q = rt.shared.commands.lock().unwrap();
+            assert_eq!(q.pending_multitouch_len(), 1);
+            assert_eq!(q.len(), 511);
+        }
+        assert!(rt.send_input(
+            InputKind::TouchMove as u8,
+            2,
+            K_INPUT_FLAG_MULTI_TOUCH_FRAME | K_INPUT_FLAG_FRAME_COMMIT,
+            0.55,
+            0.65,
+            0.0,
+            0.0,
+            0,
+        ));
+
+        let q = rt.shared.commands.lock().unwrap();
+        assert_eq!(q.pending_multitouch_len(), 0);
+        assert!(
+            q.len() <= MAX_RUNTIME_COMMANDS,
+            "queue exceeded strict bound: len={}",
+            q.len()
+        );
+        assert_eq!(q.len(), MAX_RUNTIME_COMMANDS);
+        assert!(q.input_resync_pending());
+        let len = q.len();
+        match (&q[len - 2].command, &q[len - 1].command) {
+            (RuntimeCommand::SendInput(down), RuntimeCommand::SendInput(mv)) => {
+                assert_eq!(down.kind, InputKind::TouchDown);
+                assert_eq!(down.pointer_id, 1);
+                assert_eq!(
+                    down.flags & K_INPUT_FLAG_MULTI_TOUCH_FRAME,
+                    K_INPUT_FLAG_MULTI_TOUCH_FRAME
+                );
+                assert_eq!(mv.kind, InputKind::TouchMove);
+                assert_eq!(mv.pointer_id, 2);
+                assert_ne!(mv.flags & K_INPUT_FLAG_MULTI_TOUCH_FRAME, 0);
+                assert_ne!(mv.flags & K_INPUT_FLAG_FRAME_COMMIT, 0);
+            }
+            _ => panic!("expected atomic TouchDown + TouchMove(FRAME_COMMIT) pair at tail"),
+        }
+    }
+
+    #[test]
+    fn send_input_flushes_pending_multitouch_on_non_mt_cap_and_epoch_reset() {
+        let rt = MobileSessionRuntime::new(
+            TestDecoder::default(),
+            TestAudio,
+            NoopMicCapturer::default(),
+        );
+        // 1) Non-multi-touch event flushes staged MT frame first with FRAME_COMMIT set.
+        assert!(rt.send_input(
+            InputKind::TouchDown as u8,
+            1,
+            K_INPUT_FLAG_MULTI_TOUCH_FRAME,
+            0.1,
+            0.2,
+            0.0,
+            0.0,
+            0,
+        ));
+        assert!(rt.send_input(InputKind::Key as u8, 0, 0, 0.0, 0.0, 0.0, 0.0, 0x28));
+        {
+            let q = rt.shared.commands.lock().unwrap();
+            assert_eq!(q.pending_multitouch_len(), 0);
+            assert_eq!(q.len(), 2);
+            match &q[0].command {
+                RuntimeCommand::SendInput(ev) => {
+                    assert_eq!(ev.kind, InputKind::TouchDown);
+                    assert_ne!(ev.flags & K_INPUT_FLAG_FRAME_COMMIT, 0);
+                }
+                _ => panic!("expected flushed TouchDown first"),
+            }
+            assert!(matches!(
+                q[1].command,
+                RuntimeCommand::SendInput(InputEvent {
+                    kind: InputKind::Key,
+                    keycode: 0x28,
+                    ..
+                })
+            ));
+        }
+
+        // 2) Session epoch reset drops staged MT frame without leaking across sessions.
+        assert!(rt.send_input(
+            InputKind::TouchDown as u8,
+            3,
+            K_INPUT_FLAG_MULTI_TOUCH_FRAME,
+            0.3,
+            0.4,
+            0.0,
+            0.0,
+            0,
+        ));
+        assert_eq!(
+            rt.shared.commands.lock().unwrap().pending_multitouch_len(),
+            1
+        );
+        let _ = rt.shared.clear_transient_session_state();
+        assert_eq!(
+            rt.shared.commands.lock().unwrap().pending_multitouch_len(),
+            0
+        );
+        assert_eq!(rt.shared.commands.lock().unwrap().len(), 0);
+
+        // 3) Exceeding MAX_PENDING_MULTITOUCH_CONTACTS flushes cleanly instead of growing unbounded.
+        for i in 0..(MAX_PENDING_MULTITOUCH_CONTACTS + 2) {
+            assert!(rt.send_input(
+                InputKind::TouchMove as u8,
+                (i % 10) as u8,
+                K_INPUT_FLAG_MULTI_TOUCH_FRAME,
+                0.5,
+                0.5,
+                0.0,
+                0.0,
+                0,
+            ));
+        }
+        {
+            let q = rt.shared.commands.lock().unwrap();
+            assert_eq!(q.len(), MAX_PENDING_MULTITOUCH_CONTACTS);
+            assert_eq!(q.pending_multitouch_len(), 2);
+            match &q.back().unwrap().command {
+                RuntimeCommand::SendInput(ev) => {
+                    assert_ne!(ev.flags & K_INPUT_FLAG_FRAME_COMMIT, 0);
+                }
+                _ => panic!("expected committed frame tail"),
+            }
+        }
+    }
+
+    #[test]
+    fn command_queue_strictly_bounded_under_2000_key_flood() {
+        let rt = MobileSessionRuntime::new(
+            TestDecoder::default(),
+            TestAudio,
+            NoopMicCapturer::default(),
+        );
+        for i in 0..2_000u32 {
+            assert!(rt.send_input(
+                InputKind::Key as u8,
+                0,
+                0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0x04 + (i % 50),
+            ));
+            let len = rt.shared.commands.lock().unwrap().len();
+            assert!(
+                len <= MAX_RUNTIME_COMMANDS,
+                "key {i} pushed queue past strict bound: len={len}"
+            );
+        }
+        assert!(rt.send_input(
+            InputKind::TouchDown as u8,
+            1,
+            K_INPUT_FLAG_MULTI_TOUCH_FRAME,
+            0.2,
+            0.3,
+            0.0,
+            0.0,
+            0,
+        ));
+        assert!(rt.send_input(
+            InputKind::TouchMove as u8,
+            2,
+            K_INPUT_FLAG_MULTI_TOUCH_FRAME | K_INPUT_FLAG_FRAME_COMMIT,
+            0.4,
+            0.5,
+            0.0,
+            0.0,
+            0,
+        ));
+        let (drained, input_resync, pen_resync) = {
+            let mut q = rt.shared.commands.lock().unwrap();
+            assert_eq!(q.len(), MAX_RUNTIME_COMMANDS);
+            assert_eq!(q.droppable_slots(), 0);
+            assert!(q.input_resync_pending());
+            q.drain_all()
+        };
+        assert!(input_resync);
+        assert!(!pen_resync);
+        assert_eq!(drained.len(), MAX_RUNTIME_COMMANDS);
+        let tail_commit = matches!(
+            &drained[drained.len() - 1].command,
+            RuntimeCommand::SendInput(ev)
+                if ev.kind == InputKind::TouchMove
+                    && (ev.flags & K_INPUT_FLAG_FRAME_COMMIT) != 0
+        );
+        let tail_down = matches!(
+            &drained[drained.len() - 2].command,
+            RuntimeCommand::SendInput(ev)
+                if ev.kind == InputKind::TouchDown
+                    && (ev.flags & K_INPUT_FLAG_MULTI_TOUCH_FRAME) != 0
+        );
+        assert!(tail_down && tail_commit, "touch frame lost at tail");
+    }
+
+    #[test]
+    fn latest_wins_state_commands_coalesce_in_place() {
+        let rt = MobileSessionRuntime::new(
+            TestDecoder::default(),
+            TestAudio,
+            NoopMicCapturer::default(),
+        );
+        for w in 1..=200u32 {
+            rt.set_viewport(w, w + 1);
+            rt.set_mic_muted(w % 2 == 0);
+            let _ = rt.request_idr();
+            rt.set_audio_playback_enabled(w % 3 == 0);
+            rt.shared.enqueue_surface_command(
+                RuntimeSurface {
+                    address: w as usize,
+                    owner: None,
+                },
+                false,
+            );
+        }
+        // An acked detach surface must NOT be overwritten or reordered past.
+        let detach_seq = rt
+            .shared
+            .enqueue_surface_command(RuntimeSurface::default(), true);
+        assert!(detach_seq.is_some());
+        let _ = rt.shared.enqueue_surface_command(
+            RuntimeSurface {
+                address: 0xDEAD,
+                owner: None,
+            },
+            false,
+        );
+
+        let q = rt.shared.commands.lock().unwrap();
+        assert_eq!(
+            q.len(),
+            7,
+            "expected 4 coalesced state cmds + 1 unacked surf + 1 acked detach + 1 post-detach surf, got {}",
+            q.len()
+        );
+        assert!(q
+            .iter()
+            .any(|e| matches!(e.command, RuntimeCommand::SetViewport(200, 201))));
+        assert!(q
+            .iter()
+            .any(|e| matches!(e.command, RuntimeCommand::SetMicMuted(true))));
+        assert!(q.iter().any(|e| matches!(
+            e.command,
+            RuntimeCommand::SetSurface(RuntimeSurface { address: 0, .. }, seq) if seq != 0
+        )));
+        assert!(q.iter().any(|e| matches!(
+            e.command,
+            RuntimeCommand::SetSurface(
+                RuntimeSurface {
+                    address: 0xDEAD,
+                    ..
+                },
+                0
+            )
+        )));
+    }
+
+    #[test]
+    fn command_queue_mixed_critical_and_droppable_multitouch_stays_bounded_and_atomic() {
+        let rt = MobileSessionRuntime::new(
+            TestDecoder::default(),
+            TestAudio,
+            NoopMicCapturer::default(),
+        );
+        for frame_idx in 0..400u64 {
+            let is_critical = frame_idx % 5 == 0;
+            let frame = vec![
+                InputEvent {
+                    kind: if is_critical {
+                        InputKind::TouchDown
+                    } else {
+                        InputKind::TouchMove
+                    },
+                    pointer_id: 1,
+                    flags: K_INPUT_FLAG_MULTI_TOUCH_FRAME,
+                    x: frame_idx as f32,
+                    y: 0.1,
+                    dx: 0.0,
+                    dy: 0.0,
+                    keycode: 0,
+                    timestamp_us: frame_idx,
+                },
+                InputEvent {
+                    kind: InputKind::TouchMove,
+                    pointer_id: 2,
+                    flags: K_INPUT_FLAG_MULTI_TOUCH_FRAME | K_INPUT_FLAG_FRAME_COMMIT,
+                    x: frame_idx as f32,
+                    y: 0.2,
+                    dx: 0.0,
+                    dy: 0.0,
+                    keycode: 0,
+                    timestamp_us: frame_idx,
+                },
+            ];
+            assert!(rt.shared.sync_touch_events(frame));
+            let q = rt.shared.commands.lock().unwrap();
+            assert!(q.len() <= MAX_RUNTIME_COMMANDS, "len={}", q.len());
+            assert_eq!(
+                q.droppable_slots(),
+                count_droppable_slots(&q),
+                "droppable_slots drifted at frame {frame_idx}"
+            );
+            // Every multi-touch frame in the queue must remain strictly paired (2 events).
+            assert_eq!(
+                q.len() % 2,
+                0,
+                "multi-touch frame split at frame {frame_idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_lan_worker_heartbeat_timeout_does_not_clobber_new_session_failure() {
+        use std::sync::mpsc;
+
+        struct ControlledLanSession {
+            entered_tx: Option<mpsc::Sender<()>>,
+            release_rx: Option<Arc<Mutex<mpsc::Receiver<()>>>>,
+            terminal_failure: Option<SessionFailure>,
+            streaming: bool,
+            stats: LanLinkStats,
+            pumped: bool,
+        }
+
+        impl LanTransportSession for ControlledLanSession {
+            fn pump(&mut self) -> bool {
+                if !self.pumped {
+                    self.pumped = true;
+                    if let Some(tx) = self.entered_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = &self.release_rx {
+                        let _ = rx
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .recv_timeout(Duration::from_secs(5));
+                    }
+                    if self.terminal_failure.is_some() {
+                        return false;
+                    }
+                }
+                if self.terminal_failure.is_some() {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(2));
+                true
+            }
+            fn interrupt(&self) {}
+            fn stats(&self) -> LanLinkStats {
+                self.stats.clone()
+            }
+            fn is_streaming(&self) -> bool {
+                self.streaming
+            }
+            fn tcp_port(&self) -> u16 {
+                17555
+            }
+            fn terminal_failure(&self) -> Option<SessionFailure> {
+                self.terminal_failure
+            }
+        }
+
+        struct ControlledLanConnector {
+            call: std::sync::atomic::AtomicUsize,
+            old_entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            old_release_rx: Arc<Mutex<mpsc::Receiver<()>>>,
+        }
+
+        impl LanTransportConnector for ControlledLanConnector {
+            fn connect(
+                &self,
+                _options: &LanConnectOptions,
+                _cancel: &AtomicBool,
+                _media: LanRuntimeMedia,
+            ) -> Result<Box<dyn LanTransportSession>, String> {
+                let idx = self.call.fetch_add(1, Ordering::AcqRel);
+                let stats = LanLinkStats {
+                    ip: "127.0.0.1".to_owned(),
+                    fingerprint: "AA:BB:CC:DD".to_owned(),
+                    ..LanLinkStats::default()
+                };
+                if idx == 0 {
+                    Ok(Box::new(ControlledLanSession {
+                        entered_tx: self.old_entered_tx.lock().unwrap().take(),
+                        release_rx: Some(Arc::clone(&self.old_release_rx)),
+                        terminal_failure: Some(SessionFailure::HeartbeatTimeout),
+                        streaming: false,
+                        stats,
+                        pumped: false,
+                    }))
+                } else {
+                    Ok(Box::new(ControlledLanSession {
+                        entered_tx: None,
+                        release_rx: None,
+                        terminal_failure: None,
+                        streaming: true,
+                        stats,
+                        pumped: false,
+                    }))
+                }
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let connector = Arc::new(ControlledLanConnector {
+            call: std::sync::atomic::AtomicUsize::new(0),
+            old_entered_tx: Mutex::new(Some(entered_tx)),
+            old_release_rx: Arc::new(Mutex::new(release_rx)),
+        });
+
+        let rt = MobileSessionRuntime::new(
+            TestDecoder::default(),
+            TestAudio,
+            NoopMicCapturer::default(),
+        );
+        rt.set_lan_connector(Some(connector));
+
+        let opts = LanConnectOptions {
+            host_ip: "127.0.0.1".to_owned(),
+            tcp_port: 17555,
+            expected_fingerprint: "AA:BB:CC:DD".to_owned(),
+            ..LanConnectOptions::default()
+        };
+        rt.start_lan(opts.clone()).expect("start lan 1");
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("old lan worker entered pump");
+
+        // Stop times out while old worker is blocked in pump(), then bumps active_lan_gen.
+        rt.stop_lan();
+
+        // Start healthy new LAN session which reaches streaming.
+        rt.start_lan(opts).expect("start lan 2");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if rt.shared.snapshot.lock().unwrap().state == "streaming" {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(rt.shared.snapshot.lock().unwrap().state, "streaming");
+
+        // Release old LAN worker so it returns false with HeartbeatTimeout.
+        let _ = release_tx.send(());
+        thread::sleep(Duration::from_millis(60));
+
+        let snap = rt.shared.snapshot.lock().unwrap();
+        assert_eq!(snap.state, "streaming", "stale LAN worker clobbered state");
+        assert!(
+            snap.failure.is_empty(),
+            "stale LAN worker polluted snap.failure with {:?}",
+            snap.failure
+        );
+        drop(snap);
+        rt.stop_lan();
+    }
+
+    #[test]
+    fn native_mic_auto_reopens_on_error_preserving_local_muted() {
+        #[derive(Default)]
+        struct ReopenableMic {
+            open_calls: Arc<std::sync::atomic::AtomicUsize>,
+            close_calls: Arc<std::sync::atomic::AtomicUsize>,
+            is_open: Arc<AtomicBool>,
+            muted: Arc<AtomicBool>,
+            needs_reopen: Arc<AtomicBool>,
+            last_set_muted: Arc<Mutex<Vec<bool>>>,
+        }
+
+        impl NativeMicCapturer for ReopenableMic {
+            fn open_mic(
+                &mut self,
+                _sample_rate_hz: u32,
+                _channels: u8,
+                _aec_ns_enabled: bool,
+                _callback: PcmCallback,
+            ) -> bool {
+                self.open_calls.fetch_add(1, Ordering::AcqRel);
+                self.is_open.store(true, Ordering::Release);
+                self.needs_reopen.store(false, Ordering::Release);
+                true
+            }
+            fn close_mic(&mut self) {
+                self.close_calls.fetch_add(1, Ordering::AcqRel);
+                self.is_open.store(false, Ordering::Release);
+                self.needs_reopen.store(false, Ordering::Release);
+            }
+            fn set_muted(&self, muted: bool) {
+                self.muted.store(muted, Ordering::Release);
+                self.last_set_muted.lock().unwrap().push(muted);
+            }
+            fn state(&self) -> crate::mic_abi::MicState {
+                crate::mic_abi::MicState {
+                    sample_rate_hz: 48_000,
+                    channels: 1,
+                    open: self.is_open.load(Ordering::Acquire),
+                    aec_ns_enabled: true,
+                    muted: self.muted.load(Ordering::Acquire),
+                    needs_reopen: self.needs_reopen.load(Ordering::Acquire),
+                    rms_level: 0.0,
+                }
+            }
+        }
+
+        let open_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let needs_reopen = Arc::new(AtomicBool::new(false));
+        let muted_flag = Arc::new(AtomicBool::new(false));
+        let mic = ReopenableMic {
+            open_calls: Arc::clone(&open_calls),
+            close_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            is_open: Arc::new(AtomicBool::new(false)),
+            muted: Arc::clone(&muted_flag),
+            needs_reopen: Arc::clone(&needs_reopen),
+            last_set_muted: Arc::new(Mutex::new(Vec::new())),
+        };
+        let rt = MobileSessionRuntime::new(TestDecoder::default(), TestAudio, mic);
+
+        assert!(rt.start_native_mic(48_000, 1, true, true));
+        assert_eq!(open_calls.load(Ordering::Acquire), 1);
+        assert!(rt.is_native_mic_local_muted());
+        assert!(muted_flag.load(Ordering::Acquire));
+
+        // Simulate OH_AudioCapturer on_error() setting needs_reopen while muted.
+        needs_reopen.store(true, Ordering::Release);
+        assert!(rt.native_mic_needs_reopen());
+        assert!(maybe_reopen_native_mic(&rt.shared));
+        assert_eq!(open_calls.load(Ordering::Acquire), 2);
+        assert!(!rt.native_mic_needs_reopen());
+        assert!(rt.is_native_mic_running());
+        assert!(
+            rt.is_native_mic_local_muted(),
+            "auto-reopen must preserve local_muted=true"
+        );
+        assert!(muted_flag.load(Ordering::Acquire));
+
+        // Cooldown prevents immediate spin-loop reopen.
+        needs_reopen.store(true, Ordering::Release);
+        assert!(!maybe_reopen_native_mic(&rt.shared));
+        assert_eq!(open_calls.load(Ordering::Acquire), 2);
+
+        // Fail closed when permission was denied (even after cooldown expires).
+        rt.shared
+            .mic
+            .last_auto_reopen_ns
+            .store(0, Ordering::Release);
+        rt.report_mic_permission_denied();
+        assert!(!maybe_reopen_native_mic(&rt.shared));
+        assert_eq!(open_calls.load(Ordering::Acquire), 2);
+
+        // Fail closed when mic is stopped.
+        rt.shared
+            .mic
+            .permission_denied
+            .store(false, Ordering::Release);
+        rt.stop_native_mic();
+        needs_reopen.store(true, Ordering::Release);
+        assert!(!maybe_reopen_native_mic(&rt.shared));
+        assert_eq!(open_calls.load(Ordering::Acquire), 2);
     }
 }

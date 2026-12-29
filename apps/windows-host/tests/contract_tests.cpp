@@ -160,6 +160,10 @@ struct HostControllerDisplayTestAccess {
                                    std::uint64_t gen) {
     return controller.is_mic_owner_current(link_id, gen);
   }
+
+  static std::mutex& mutex(HostController& controller) {
+    return controller.mutex_;
+  }
 };
 #endif
 
@@ -17244,8 +17248,125 @@ void test_w2a_updater_work_dir_validation() {
                                 err));
   CHECK(err.empty());
   CHECK(out_dir.is_absolute());
-  CHECK(out_dir.parent_path() == valid_tmp);
+  CHECK(out_dir == valid_tmp / std::filesystem::path(L"DeskMateUpdate-12345"));
   CHECK(out_dir.filename() == std::filesystem::path(L"DeskMateUpdate-12345"));
+
+  // Explicitly verify both without and with a trailing directory separator.
+  const auto tmp_no_slash =
+      (valid_tmp / std::filesystem::path(L"dm-tmp-dir")).lexically_normal();
+  const auto tmp_with_slash = tmp_no_slash / "";
+  CHECK(resolve_update_work_dir(tmp_no_slash, std::error_code{}, 12345U,
+                                out_dir, err));
+  CHECK(err.empty());
+  CHECK(out_dir == tmp_no_slash / std::filesystem::path(L"DeskMateUpdate-12345"));
+  CHECK(out_dir.parent_path() == tmp_no_slash);
+  CHECK(out_dir.filename() == std::filesystem::path(L"DeskMateUpdate-12345"));
+
+  CHECK(resolve_update_work_dir(tmp_with_slash, std::error_code{}, 12345U,
+                                out_dir, err));
+  CHECK(err.empty());
+  CHECK(out_dir ==
+        tmp_with_slash / std::filesystem::path(L"DeskMateUpdate-12345"));
+  CHECK(out_dir.parent_path() == tmp_no_slash);
+  CHECK(out_dir.filename() == std::filesystem::path(L"DeskMateUpdate-12345"));
+}
+
+void test_cr2_session_ending_joins_capture_before_reading_display_state() {
+#ifndef _WIN32
+  using namespace deskmate::windows;
+
+  std::atomic<int> remove_calls{0};
+  std::atomic<bool> capture_started{false};
+  std::atomic<bool> capture_finished{false};
+  std::atomic<bool> saw_capture_finished_at_destroy{false};
+  std::atomic<bool> mutex_unlocked_at_destroy{false};
+  std::mutex start_mu;
+  std::condition_variable start_cv;
+
+  VirtualDisplayManagerTestAccess::DriverHooks driver;
+  driver.add_parsec = [&]() -> std::optional<int> { return 0; };
+  driver.update_parsec = [&](std::uint32_t& err) {
+    err = 0;
+    return true;
+  };
+  driver.expose_monitor = [&]() {
+    MonitorInfo info;
+    info.handle = 0x7701U;
+    info.name = "\\\\.\\DISPLAY77";
+    info.friendly_name = "Parsec Virtual Display Adapter";
+    info.width = 1920;
+    info.height = 1080;
+    info.refresh_hz = 60;
+    info.is_virtual = true;
+    info.adapter_low = 0x77U;
+    info.target_id = 0x7701U;
+    return info;
+  };
+
+  HostController controller;
+  driver.remove_parsec = [&](std::uint16_t, std::uint32_t& err) {
+    err = 0;
+    remove_calls.fetch_add(1, std::memory_order_acq_rel);
+    saw_capture_finished_at_destroy.store(
+        capture_finished.load(std::memory_order_acquire),
+        std::memory_order_release);
+    std::unique_lock<std::mutex> try_lk(
+        HostControllerDisplayTestAccess::mutex(controller), std::try_to_lock);
+    mutex_unlocked_at_destroy.store(try_lk.owns_lock(),
+                                    std::memory_order_release);
+    return true;
+  };
+
+  HostControllerDisplayTestAccess::Operations ops;
+  HostControllerDisplayTestAccess::setup(controller, std::move(ops), driver);
+  auto& vdd = HostControllerDisplayTestAccess::vdd(controller);
+
+  std::string log;
+  const std::uintptr_t h = vdd.create_display(1, 1920, 1080, 60, log);
+  CHECK(h != 0);
+
+  auto ch = std::make_shared<HostControllerDisplayTestAccess::Channel>();
+  ch->link_id = 1;
+  ch->key = "cr2-session-end-race";
+  ch->device_id = "cr2-race-dev";
+  ch->owns_virtual_display = false;
+  ch->monitor_handle = 0;
+  ch->capture_work_mode = deskmate::protocol::WorkMode::MirrorDisplay;
+  HostControllerDisplayTestAccess::add(controller, ch);
+
+  ch->capture_sync.start([&]() {
+    {
+      std::lock_guard lk(start_mu);
+      capture_started.store(true, std::memory_order_release);
+    }
+    start_cv.notify_all();
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    {
+      std::lock_guard lock(HostControllerDisplayTestAccess::mutex(controller));
+      ch->owns_virtual_display = true;
+      ch->monitor_handle = h;
+      ch->capture_work_mode = deskmate::protocol::WorkMode::ExtendedDisplay;
+    }
+    capture_finished.store(true, std::memory_order_release);
+  });
+  ch->capture_sync.request_sync(true);
+
+  {
+    std::unique_lock lk(start_mu);
+    CHECK(start_cv.wait_for(lk, std::chrono::seconds(2), [&] {
+      return capture_started.load(std::memory_order_acquire);
+    }));
+  }
+
+  controller.handle_host_system_event(HostSystemEvent::SessionEnding);
+
+  CHECK(capture_finished.load(std::memory_order_acquire));
+  CHECK(saw_capture_finished_at_destroy.load(std::memory_order_acquire));
+  CHECK(mutex_unlocked_at_destroy.load(std::memory_order_acquire));
+  CHECK(remove_calls.load(std::memory_order_acquire) == 1);
+  CHECK(ch->capture_work_mode == deskmate::protocol::WorkMode::ExtendedDisplay);
+  CHECK(!ch->owns_virtual_display);
+#endif
 }
 
 void test_w3a_session_ending_vs_will_sleep() {
@@ -17521,6 +17642,57 @@ void test_w3a_mft_reaper_bounds_retries_and_exposes_stats() {
   CHECK(trigger_shutdown_calls.load() == 1);
 }
 
+void test_cr2_mft_reaper_reaps_abandoned_without_new_task() {
+  using namespace deskmate::windows;
+  using namespace deskmate::windows::capture_detail;
+  using namespace std::chrono_literals;
+
+  auto stuck_life = std::make_shared<MftEventLifecycle>();
+  CHECK(stuck_life->begin([] { return true; }) ==
+        MftEventLifecycle::BeginResult::Started);
+  CHECK(stuck_life->enter_callback() ==
+        MftEventLifecycle::CallbackEntry::Claimed);
+
+  auto stuck_res = std::make_shared<MockMftShutdown>();
+  const std::weak_ptr<MockMftShutdown> stuck_weak = stuck_res;
+  std::atomic<int> shutdown_calls{0};
+
+  MftReaper reaper(15ms, 2ms, 3);
+  reaper.retire(stuck_life,
+                [stuck_res = std::move(stuck_res), &shutdown_calls] {
+                  ++shutdown_calls;
+                  stuck_res->run();
+                });
+
+  CHECK(reaper.wait_until_idle(1s));
+  const auto after_abandon = reaper.stats();
+  CHECK(after_abandon.pending_count == 0);
+  CHECK(after_abandon.abandoned_count == 1);
+  CHECK(after_abandon.reaped_count == 0);
+  CHECK(!stuck_weak.expired());
+  CHECK(shutdown_calls.load() == 0);
+
+  // Late callback exits; do NOT enqueue any extra trigger task.
+  CHECK(stuck_life->finish_callback(true, false, false, [] { return true; }) ==
+        MftEventLifecycle::RearmResult::Stopped);
+  stuck_life->exit_callback();
+
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  MftReaper::Stats final_stats{};
+  while (std::chrono::steady_clock::now() < deadline) {
+    final_stats = reaper.stats();
+    if (final_stats.abandoned_count == 0 && shutdown_calls.load() == 1) {
+      break;
+    }
+    std::this_thread::sleep_for(5ms);
+  }
+  CHECK(final_stats.pending_count == 0);
+  CHECK(final_stats.abandoned_count == 0);
+  CHECK(final_stats.reaped_count == 1);
+  CHECK(shutdown_calls.load() == 1);
+  CHECK(stuck_weak.expired());
+}
+
 void test_w4a_updater_url_allowlist_and_download_limit() {
   using deskmate::platform::kMaxUpdateArtifactBytes;
   using deskmate::windows::effective_update_download_limit;
@@ -17772,10 +17944,12 @@ int main(int argc, char** argv) {
   test_w2a_virtual_display_keepalive_join_concurrency();
   test_capture_sync_worker_concurrent_stop_and_join();
   test_w2a_updater_work_dir_validation();
+  test_cr2_session_ending_joins_capture_before_reading_display_state();
   test_w3a_session_ending_vs_will_sleep();
   test_w3a_usb_conflict_poll_and_vendor_scoping();
   test_w3a_parsec_elevation_retry_guard();
   test_w3a_mft_reaper_bounds_retries_and_exposes_stats();
+  test_cr2_mft_reaper_reaps_abandoned_without_new_task();
   test_w4a_updater_url_allowlist_and_download_limit();
 
   if (failures != 0) {

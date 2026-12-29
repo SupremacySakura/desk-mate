@@ -9,6 +9,10 @@ publish.workspace = true
 name = "deskmate-desktop"
 path = "src/main.rs"
 
+[[test]]
+name = "gpui_p0_regression"
+harness = false
+
 [features]
 default = []
 native-shim = ["deskmate-platform/native-shim"]

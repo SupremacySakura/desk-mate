@@ -329,7 +329,12 @@ impl StudioTextInput {
         }
         if let Some(cb) = self.on_submit.clone() {
             let text = self.content.to_string();
-            cb(&text, window, cx);
+            // Defer callback until the exclusive StudioTextInput borrow ends so
+            // submit handlers (e.g. search jump / rename commit / state observers)
+            // cannot panic with entity reentrancy.
+            window.defer(cx, move |window, cx| {
+                cb(&text, window, cx);
+            });
         }
     }
 

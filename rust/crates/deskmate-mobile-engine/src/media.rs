@@ -106,6 +106,11 @@ pub trait VideoDecoderBackend {
     fn flush(&mut self) -> Result<(), String>;
     fn close(&mut self);
     fn consume_keyframe_request(&mut self) -> bool;
+    /// Returns `true` if the backend detected buffer/codec loss requiring a
+    /// full decoder reopen and fresh IDR keyframe.
+    fn take_recovery_request(&mut self) -> bool {
+        false
+    }
     fn is_open(&self) -> bool;
     fn progress(&self) -> Option<VideoProgress> {
         None
@@ -150,6 +155,9 @@ impl<T: VideoDecoderBackend + ?Sized> VideoDecoderBackend for Box<T> {
     }
     fn consume_keyframe_request(&mut self) -> bool {
         (**self).consume_keyframe_request()
+    }
+    fn take_recovery_request(&mut self) -> bool {
+        (**self).take_recovery_request()
     }
     fn is_open(&self) -> bool {
         (**self).is_open()

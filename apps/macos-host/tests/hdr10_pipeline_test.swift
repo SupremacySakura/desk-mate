@@ -2061,6 +2061,138 @@ private func testBoundedTeardownAndFirstFrameWatchdog() {
     print("PASS BoundedTeardownPolicy and FirstFrameWatchdogPolicy checks")
 }
 
+private func testFirstFrameWatchdogSuspendedCancelStress() {
+    // 1. Starting the watchdog when already stopping or not started must never SIGTRAP.
+    let stoppedPipeline = CapturePipeline(
+        displayID: 1,
+        width: 640,
+        height: 360,
+        frameRate: 60,
+        codec: "hevc",
+        onFrame: { _, _ in },
+        onFailure: { _, _ in }
+    )
+    stoppedPipeline.requestStop()
+    for _ in 0..<200 {
+        stoppedPipeline.startFirstFrameWatchdogForTesting(timeoutSeconds: 0.2)
+        stoppedPipeline.cancelFirstFrameWatchdogForTesting()
+    }
+
+    let notStartedPipeline = CapturePipeline(
+        displayID: 2,
+        width: 640,
+        height: 360,
+        frameRate: 60,
+        codec: "hevc",
+        onFrame: { _, _ in },
+        onFailure: { _, _ in }
+    )
+    for _ in 0..<200 {
+        notStartedPipeline.startFirstFrameWatchdogForTesting(timeoutSeconds: 0.2)
+        notStartedPipeline.cancelFirstFrameWatchdogForTesting()
+    }
+
+    // 2. Concurrent start/cancel/stop race across multiple queues.
+    let racePipeline = CapturePipeline(
+        displayID: 3,
+        width: 640,
+        height: 360,
+        frameRate: 60,
+        codec: "hevc",
+        onFrame: { _, _ in },
+        onFailure: { _, _ in }
+    )
+    let group = DispatchGroup()
+    let qStart = DispatchQueue(label: "dev.deskmate.test.wd.start", qos: .userInteractive, attributes: .concurrent)
+    let qCancel = DispatchQueue(label: "dev.deskmate.test.wd.cancel", qos: .userInteractive, attributes: .concurrent)
+    let qState = DispatchQueue(label: "dev.deskmate.test.wd.state", qos: .userInteractive, attributes: .concurrent)
+    let iterations = 2_000
+
+    group.enter()
+    qStart.async {
+        for _ in 0..<iterations {
+            racePipeline.startFirstFrameWatchdogForTesting(timeoutSeconds: 1.0)
+        }
+        group.leave()
+    }
+    group.enter()
+    qCancel.async {
+        for i in 0..<iterations {
+            if i % 3 == 0 {
+                racePipeline.requestStop()
+            } else {
+                racePipeline.cancelFirstFrameWatchdogForTesting()
+            }
+        }
+        group.leave()
+    }
+    group.enter()
+    qState.async {
+        for i in 0..<iterations {
+            racePipeline.setStartedForTesting(i % 2 == 0, stopping: i % 5 == 0)
+        }
+        group.leave()
+    }
+    let raceWait = group.wait(timeout: .now() + 15.0)
+    expect(raceWait == .success, "watchdog concurrent race test timed out")
+    racePipeline.requestStop()
+
+    // 3. Rapid repeated create -> start watchdog -> cancel -> deallocate cycles.
+    for _ in 0..<500 {
+        autoreleasepool {
+            let p = CapturePipeline(
+                displayID: 4,
+                width: 640,
+                height: 360,
+                frameRate: 60,
+                codec: "hevc",
+                onFrame: { _, _ in },
+                onFailure: { _, _ in }
+            )
+            p.setStartedForTesting(true, stopping: false)
+            p.startFirstFrameWatchdogForTesting(timeoutSeconds: 5.0)
+            p.cancelFirstFrameWatchdogForTesting()
+            p.requestStop()
+        }
+    }
+
+    print("PASS CapturePipeline first-frame watchdog suspended-cancel stress test (no SIGTRAP)")
+}
+
+private func testBoundedTeardownCancellationStress() {
+    let iterations = 5_000
+    let sem = DispatchSemaphore(value: 0)
+    var asyncTimeouts = 0
+    var blockingTimeouts = 0
+    let testQueue = DispatchQueue(label: "dev.deskmate.test.teardown.stress", qos: .utility, attributes: .concurrent)
+
+    Task.detached {
+        for _ in 0..<iterations {
+            let outcome = await BoundedTeardownPolicy.runAsyncWithTimeout(timeoutNs: 500_000_000) {}
+            if outcome == .timedOut {
+                asyncTimeouts += 1
+            }
+        }
+        for _ in 0..<iterations {
+            let outcome = await BoundedTeardownPolicy.runBlockingWithTimeout(
+                timeoutNs: 500_000_000,
+                queue: testQueue
+            ) {}
+            if outcome == .timedOut {
+                blockingTimeouts += 1
+            }
+        }
+        sem.signal()
+    }
+
+    let waited = sem.wait(timeout: .now() + 30.0)
+    expect(waited == .success, "bounded teardown 5000-iteration stress test timed out")
+    expect(asyncTimeouts == 0, "runAsyncWithTimeout had \(asyncTimeouts) false timeouts in \(iterations) immediate completions")
+    expect(blockingTimeouts == 0, "runBlockingWithTimeout had \(blockingTimeouts) false timeouts in \(iterations) immediate completions")
+
+    print("PASS BoundedTeardownPolicy cancellation stress test (0/\(iterations) async, 0/\(iterations) blocking false timeouts)")
+}
+
 @main
 private enum Hdr10PipelineTest {
     static func main() {
@@ -2081,5 +2213,7 @@ private enum Hdr10PipelineTest {
         testCaptureLifecycleGenerationTransitions()
         testVirtualDisplayReclaimPolicy()
         testBoundedTeardownAndFirstFrameWatchdog()
+        testFirstFrameWatchdogSuspendedCancelStress()
+        testBoundedTeardownCancellationStress()
     }
 }

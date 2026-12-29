@@ -122,7 +122,9 @@ impl StudioMainWindow {
         focus_handle.focus(window, cx);
 
         // Wire Enter-to-submit on search, rename, and custom hex inputs (IME-safe).
-        let view_for_search_submit = cx.entity().clone();
+        // Use a weak view handle so `StudioMainWindow -> search_input -> on_submit`
+        // cannot form a strong reference cycle when the window closes to tray.
+        let view_for_search_submit = cx.weak_entity();
         search_input.update(cx, |input, _| {
             input.set_on_submit(move |raw, _w, cx| {
                 let query = raw.trim();
@@ -132,7 +134,7 @@ impl StudioMainWindow {
                 if let Some(first) = search_settings_items(query).first() {
                     let section = first.section;
                     let item_id = first.id;
-                    view_for_search_submit.update(cx, |this, cx| {
+                    let _ = view_for_search_submit.update(cx, |this, cx| {
                         this.jump_to_settings_item(section, Some(item_id), cx);
                     });
                 }
@@ -151,9 +153,12 @@ impl StudioMainWindow {
             });
         });
 
+        // Do not capture `rename_input` strongly here: capturing it creates a
+        // self-cycle (`rename_input -> on_submit -> rename_input`) and is
+        // redundant because `commit_device_rename` clears `renaming_device_id`,
+        // which causes the `state` observer below to reset `rename_input`.
         let st_for_rename_submit = state.clone();
         let cmd_for_rename_submit = Rc::clone(&callbacks.on_exec_command);
-        let rename_input_submit = rename_input.clone();
         let root_focus_after_rename = focus_handle.clone();
         rename_input.update(cx, |input, _| {
             input.set_on_submit(move |raw, window, cx| {
@@ -166,7 +171,6 @@ impl StudioMainWindow {
                         &cmd_for_rename_submit,
                         cx,
                     );
-                    rename_input_submit.update(cx, |i, cx| i.set_content("", cx));
                     root_focus_after_rename.focus(window, cx);
                 }
             });
@@ -488,6 +492,16 @@ impl StudioMainWindow {
     pub fn topology_viewport_size(&self) -> Option<(f32, f32)> {
         (*self.canvas_bounds.borrow())
             .map(|b| (f32::from(b.size.width), f32::from(b.size.height)))
+    }
+
+    /// Returns the settings sidebar search input entity.
+    pub fn search_input(&self) -> &Entity<StudioTextInput> {
+        &self.search_input
+    }
+
+    /// Returns the sidebar inline device rename input entity.
+    pub fn rename_input(&self) -> &Entity<StudioTextInput> {
+        &self.rename_input
     }
 }
 

@@ -378,6 +378,7 @@ where
     frames_rendered: u64,
     frames_dropped: u64,
     decoder_recoveries: u64,
+    last_decoder_recovery_reopen_ns: u64,
     p010_streak_stream_key: Option<(u32, u32)>,
     p010_recovery_streak: u32,
     input_events_sent: u64,
@@ -431,6 +432,7 @@ where
             frames_rendered: 0,
             frames_dropped: 0,
             decoder_recoveries: 0,
+            last_decoder_recovery_reopen_ns: 0,
             p010_streak_stream_key: None,
             p010_recovery_streak: 0,
             input_events_sent: 0,
@@ -1182,6 +1184,7 @@ where
     }
 
     pub(crate) fn pump_decoder(&mut self) {
+        const DECODER_RECOVERY_REOPEN_COOLDOWN_NS: u64 = 500_000_000;
         let (is_10bit, stream_key) = self
             .session
             .boundary()
@@ -1194,9 +1197,38 @@ where
             self.p010_streak_stream_key = stream_key;
             self.p010_recovery_streak = 0;
         }
-        let decoder = self.session.boundary_mut().decoder_mut();
-        decoder.pump();
-        if decoder.consume_keyframe_request() {
+        self.session.boundary_mut().decoder_mut().pump();
+        if self.session.state() == SessionState::Streaming
+            && self
+                .session
+                .boundary_mut()
+                .decoder_mut()
+                .take_recovery_request()
+        {
+            let now_ns = self.clock.now_ns();
+            if self.last_decoder_recovery_reopen_ns == 0
+                || now_ns.saturating_sub(self.last_decoder_recovery_reopen_ns)
+                    >= DECODER_RECOVERY_REOPEN_COOLDOWN_NS
+            {
+                self.last_decoder_recovery_reopen_ns = now_ns.max(1);
+                self.decoder_recoveries = self.decoder_recoveries.saturating_add(1);
+                let reopened = self.session.boundary_mut().reopen_active_stream();
+                self.check_main10_fallback();
+                if reopened {
+                    self.readiness.decoder = self.decoder_progress().unwrap_or_default();
+                    self.readiness.stage = ReadinessStage::default();
+                    self.readiness.packets = false;
+                }
+                let _ = self.session.request_idr();
+                return;
+            }
+        }
+        if self
+            .session
+            .boundary_mut()
+            .decoder_mut()
+            .consume_keyframe_request()
+        {
             self.decoder_recoveries = self.decoder_recoveries.saturating_add(1);
             let _ = self.session.request_idr();
             if is_10bit && !self.prefs.runtime_main10_fallback {
@@ -1276,6 +1308,7 @@ where
         self.clipboard.clear();
         self.p010_streak_stream_key = None;
         self.p010_recovery_streak = 0;
+        self.last_decoder_recovery_reopen_ns = 0;
         self.session.stop();
         self.session.boundary_mut().decoder.close();
         self.audio.close();

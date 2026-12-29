@@ -71,7 +71,9 @@ class MftReaper {
   explicit MftReaper(
       std::chrono::milliseconds drain_timeout = std::chrono::seconds(30),
       std::chrono::milliseconds retry_delay = std::chrono::milliseconds(250),
-      std::size_t max_retries = kDefaultMaxRetries);
+      std::size_t max_retries = kDefaultMaxRetries,
+      std::chrono::milliseconds abandoned_poll_interval =
+          std::chrono::milliseconds(0));
   ~MftReaper();
 
   void retire(std::shared_ptr<MftEventLifecycle> lifecycle,
@@ -86,15 +88,21 @@ class MftReaper {
     std::size_t attempts{0};
   };
 
+  struct Sync {
+    mutable std::mutex mutex;
+    std::condition_variable cv;
+    bool abandoned_wake{false};
+  };
+
   void try_reap_abandoned();
   void run();
 
   const std::chrono::milliseconds drain_timeout_;
   const std::chrono::milliseconds retry_delay_;
   const std::size_t max_retries_;
+  const std::chrono::milliseconds abandoned_poll_interval_;
   std::atomic<bool> stopping_{false};
-  mutable std::mutex mutex_;
-  std::condition_variable cv_;
+  const std::shared_ptr<Sync> sync_;
   std::deque<Item> queue_;
   std::deque<Item> abandoned_;
   std::size_t abandoned_checking_{0};

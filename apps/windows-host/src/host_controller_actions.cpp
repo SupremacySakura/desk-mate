@@ -2581,11 +2581,6 @@ void HostController::handle_session_ending() {
     }
     ch->stop_requested.store(true, std::memory_order_release);
     ch->capture_sync.request_stop();
-    if (ch->owns_virtual_display &&
-        ch->capture_work_mode ==
-            deskmate::protocol::WorkMode::ExtendedDisplay) {
-      capture_snapback_before_destroy_unlocked(ch);
-    }
   }
   if (policy.stop_audio_and_mic) {
     stop_audio_capture();
@@ -2599,6 +2594,17 @@ void HostController::handle_session_ending() {
       continue;
     }
     ch->capture_sync.stop_and_join();
+    bool should_capture_snapback = false;
+    {
+      std::lock_guard lock(mutex_);
+      should_capture_snapback =
+          ch->owns_virtual_display &&
+          ch->capture_work_mode ==
+              deskmate::protocol::WorkMode::ExtendedDisplay;
+    }
+    if (should_capture_snapback) {
+      capture_snapback_before_destroy_unlocked(ch);
+    }
     if (policy.stop_captures) {
       stop_capture_for_channel(ch);
     }

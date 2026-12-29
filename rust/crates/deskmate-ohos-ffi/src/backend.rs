@@ -361,6 +361,10 @@ impl VideoDecoderBackend for VideoDecoder {
         VideoDecoder::consume_keyframe_request(self)
     }
 
+    fn take_recovery_request(&mut self) -> bool {
+        VideoDecoder::consume_recovery_request(self)
+    }
+
     fn is_open(&self) -> bool {
         VideoDecoder::is_open(self)
     }
@@ -471,5 +475,183 @@ impl MicCapturerBackend for MicCapturer {
 
     fn aec_ns_enabled(&self) -> bool {
         MicCapturer::aec_ns_enabled(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use deskmate_mobile_engine::AudioOutputBackend;
+    use deskmate_protocol::host_session::HostSession;
+    use deskmate_protocol::io::{ByteIo, IoResult, ManualClock};
+    use deskmate_protocol::protocol::{
+        CapabilitySet, DisplayResolution, PixelFormat, VideoEncoder,
+    };
+    use deskmate_protocol::session::{
+        HostSessionConfig, NoopHostBoundary, SessionState, VideoSendStatus,
+    };
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Pipe {
+        bytes: VecDeque<u8>,
+    }
+
+    #[derive(Clone)]
+    struct DirectedIo {
+        inbound: Rc<RefCell<Pipe>>,
+        outbound: Rc<RefCell<Pipe>>,
+    }
+
+    impl ByteIo for DirectedIo {
+        fn read(&mut self, destination: &mut [u8]) -> IoResult {
+            let mut pipe = self.inbound.borrow_mut();
+            if pipe.bytes.is_empty() {
+                return IoResult::would_block();
+            }
+            let amount = destination.len().min(pipe.bytes.len());
+            for slot in &mut destination[..amount] {
+                *slot = pipe.bytes.pop_front().unwrap();
+            }
+            IoResult::ok(amount)
+        }
+
+        fn write(&mut self, source: &[u8]) -> IoResult {
+            self.outbound.borrow_mut().bytes.extend(source);
+            IoResult::ok(source.len())
+        }
+    }
+
+    #[derive(Default)]
+    struct NoopAudio;
+
+    impl AudioOutputBackend for NoopAudio {
+        fn open(&mut self, _sample_rate_hz: u32, _channels: u8) -> bool {
+            true
+        }
+        fn push(&mut self, _pcm_data: &[u8]) {}
+        fn reset_buffer(&mut self) {}
+        fn close(&mut self) {}
+        fn is_open(&self) -> bool {
+            true
+        }
+    }
+
+    fn caps() -> CapabilitySet {
+        CapabilitySet {
+            encoders: vec![VideoEncoder::H264],
+            pixel_formats: vec![PixelFormat::Nv12],
+            resolutions: vec![DisplayResolution {
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+            }],
+        }
+    }
+
+    #[test]
+    fn ohos_video_decoder_recovery_request_reopens_via_mobile_engine() {
+        let host_to_device = Rc::new(RefCell::new(Pipe::default()));
+        let device_to_host = Rc::new(RefCell::new(Pipe::default()));
+        let clock = Arc::new(ManualClock::new(1_000_000_000));
+        let mut host = HostSession::new(
+            DirectedIo {
+                inbound: Rc::clone(&device_to_host),
+                outbound: Rc::clone(&host_to_device),
+            },
+            Arc::clone(&clock),
+            HostSessionConfig {
+                capabilities: caps(),
+                video_stream_id: 0x4242,
+                ..HostSessionConfig::default()
+            },
+            NoopHostBoundary,
+        );
+        let mut engine = MobileEngine::new(
+            DirectedIo {
+                inbound: host_to_device,
+                outbound: device_to_host,
+            },
+            Arc::clone(&clock),
+            DeviceSessionConfig {
+                session_nonce: 0x1357,
+                capabilities: caps(),
+                ..DeviceSessionConfig::default()
+            },
+            VideoDecoder::new(-1),
+            NoopAudio,
+            None,
+        );
+        let fake_window = sys::mock::create_window(false);
+        unsafe {
+            engine
+                .set_surface(fake_window.cast::<c_void>())
+                .expect("set_surface");
+        }
+        host.start();
+        engine.start();
+        for _ in 0..6 {
+            engine.pump();
+            host.pump();
+        }
+        assert_eq!(host.state(), SessionState::Streaming);
+        assert_eq!(
+            host.send_video_frame(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x88], 1_000, true),
+            VideoSendStatus::Sent
+        );
+        host.pump();
+        engine.pump();
+        assert_eq!(engine.session().state(), SessionState::Streaming);
+        assert!(engine.session().boundary().decoder().is_open());
+        let opens_before = engine.session().boundary().decoder_opens();
+
+        // Simulate OH_VideoDecoder buffer loss setting needs_recovery.
+        engine
+            .session()
+            .boundary()
+            .decoder()
+            .mark_recovery_needed_for_test("mock buffer loss");
+        engine.pump();
+        engine.pump();
+        host.pump();
+
+        assert_eq!(
+            engine.session().boundary().decoder_opens(),
+            opens_before + 1,
+            "MobileEngine::pump() must reopen OHOS VideoDecoder on recovery request"
+        );
+        assert!(engine.session().boundary().decoder().is_open());
+        assert!(
+            !engine
+                .session()
+                .boundary()
+                .decoder()
+                .consume_recovery_request(),
+            "recovery flag must be consumed by MobileEngine::pump()"
+        );
+        assert!(
+            host.pending_idr_request().is_some(),
+            "MobileEngine::pump() must request a fresh IDR after reopening OHOS VideoDecoder"
+        );
+
+        // Subsequent recovery IDR is accepted cleanly by the reopened OHOS VideoDecoder.
+        assert_eq!(
+            host.send_video_frame(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x99], 2_000, true),
+            VideoSendStatus::Sent
+        );
+        host.pump();
+        engine.pump();
+        let stats = engine.session().boundary().decoder().stats();
+        assert!(
+            stats.frames_submitted >= 1,
+            "recovery IDR must be submitted to reopened OHOS VideoDecoder"
+        );
+
+        engine.stop();
     }
 }

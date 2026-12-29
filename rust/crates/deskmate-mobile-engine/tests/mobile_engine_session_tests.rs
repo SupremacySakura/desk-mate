@@ -72,6 +72,7 @@ struct FakeVideoDecoder {
     pumps: usize,
     closes: usize,
     keyframe_request: bool,
+    recovery_request: bool,
 }
 
 impl VideoDecoderBackend for FakeVideoDecoder {
@@ -117,6 +118,10 @@ impl VideoDecoderBackend for FakeVideoDecoder {
 
     fn consume_keyframe_request(&mut self) -> bool {
         std::mem::take(&mut self.keyframe_request)
+    }
+
+    fn take_recovery_request(&mut self) -> bool {
+        std::mem::take(&mut self.recovery_request)
     }
 
     fn is_open(&self) -> bool {
@@ -179,7 +184,7 @@ fn capabilities() -> CapabilitySet {
 fn session_pair() -> (TestHost, TestEngine) {
     let host_to_device = Rc::new(RefCell::new(Pipe::default()));
     let device_to_host = Rc::new(RefCell::new(Pipe::default()));
-    let clock = Arc::new(ManualClock::default());
+    let clock = Arc::new(ManualClock::new(1_000_000_000));
     let host = HostSession::new(
         DirectedIo {
             inbound: Rc::clone(&device_to_host),
@@ -212,6 +217,123 @@ fn session_pair() -> (TestHost, TestEngine) {
         engine.set_surface(0x1234usize as *mut c_void).unwrap();
     }
     (host, engine)
+}
+
+#[test]
+fn take_recovery_request_reopens_decoder_requests_idr_and_respects_cooldown() {
+    let host_to_device = Rc::new(RefCell::new(Pipe::default()));
+    let device_to_host = Rc::new(RefCell::new(Pipe::default()));
+    let clock = Arc::new(ManualClock::new(1_000_000_000));
+    let mut host = HostSession::new(
+        DirectedIo {
+            inbound: Rc::clone(&device_to_host),
+            outbound: Rc::clone(&host_to_device),
+        },
+        Arc::clone(&clock),
+        HostSessionConfig {
+            capabilities: capabilities(),
+            video_stream_id: 0x1122_3344,
+            ..HostSessionConfig::default()
+        },
+        NoopHostBoundary,
+    );
+    let mut engine = MobileEngine::new(
+        DirectedIo {
+            inbound: host_to_device,
+            outbound: device_to_host,
+        },
+        Arc::clone(&clock),
+        DeviceSessionConfig {
+            session_nonce: 0xaabb_ccdd,
+            capabilities: capabilities(),
+            ..DeviceSessionConfig::default()
+        },
+        FakeVideoDecoder::default(),
+        FakeAudioOutput::default(),
+        None,
+    );
+    unsafe {
+        engine.set_surface(0x1234usize as *mut c_void).unwrap();
+    }
+    drive_to_streaming(&mut host, &mut engine);
+    assert_eq!(engine.session().state(), SessionState::Streaming);
+    let initial_opens = engine.session().boundary().decoder().opens.len();
+    let initial_closes = engine.session().boundary().decoder().closes;
+
+    // Trigger backend recovery request.
+    engine
+        .session_mut()
+        .boundary_mut()
+        .decoder_mut()
+        .recovery_request = true;
+    engine.pump();
+    engine.pump();
+    host.pump();
+    assert_eq!(
+        engine.session().boundary().decoder().opens.len(),
+        initial_opens + 1,
+        "take_recovery_request must reopen the active decoder"
+    );
+    assert_eq!(
+        engine.session().boundary().decoder().closes,
+        initial_closes + 1,
+        "take_recovery_request must close before reopening"
+    );
+    let idr1 = host
+        .pending_idr_request()
+        .expect("take_recovery_request must request a fresh IDR");
+
+    // Repeat within 500ms cooldown: must NOT reopen again.
+    clock.advance_ns(100_000_000);
+    engine
+        .session_mut()
+        .boundary_mut()
+        .decoder_mut()
+        .recovery_request = true;
+    engine.pump();
+    engine.pump();
+    host.pump();
+    assert_eq!(
+        engine.session().boundary().decoder().opens.len(),
+        initial_opens + 1,
+        "cooldown must suppress back-to-back reopen"
+    );
+
+    // Send recovery IDR to clear first request, then advance past 500ms cooldown.
+    assert_eq!(
+        host.send_video_frame(&[0xaa, 0xbb, 0xcc, 0xdd], 9_999, true),
+        VideoSendStatus::Sent
+    );
+    host.pump();
+    engine.pump();
+    let last_frame = engine
+        .session()
+        .boundary()
+        .decoder()
+        .frames
+        .last()
+        .expect("recovery IDR must be pushed to reopened decoder");
+    assert_eq!(last_frame.1, 9_999);
+    assert!(last_frame.2);
+
+    // After 500ms cooldown elapses, a new recovery request reopens and requests IDR again.
+    clock.advance_ns(500_000_000);
+    engine
+        .session_mut()
+        .boundary_mut()
+        .decoder_mut()
+        .recovery_request = true;
+    engine.pump();
+    engine.pump();
+    host.pump();
+    assert_eq!(
+        engine.session().boundary().decoder().opens.len(),
+        initial_opens + 2
+    );
+    let idr2 = host
+        .pending_idr_request()
+        .expect("second recovery after cooldown must request a fresh IDR");
+    assert!(idr2.recovery_id >= idr1.recovery_id);
 }
 
 fn drive_to_streaming(host: &mut TestHost, engine: &mut TestEngine) {
@@ -323,7 +445,7 @@ fn first_idr_of_new_stream_keeps_its_decoder_open() {
 fn session_pair_with_caps() -> (TestHost, TestEngine, Arc<ManualClock>) {
     let host_to_device = Rc::new(RefCell::new(Pipe::default()));
     let device_to_host = Rc::new(RefCell::new(Pipe::default()));
-    let clock = Arc::new(ManualClock::default());
+    let clock = Arc::new(ManualClock::new(1_000_000_000));
     let host_caps = HostCapabilities {
         host_os: HostOs::MacOS,
         trackpad_backend: TrackpadBackend::NativeVirtualHid,

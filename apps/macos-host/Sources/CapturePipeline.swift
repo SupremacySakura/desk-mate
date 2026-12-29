@@ -239,14 +239,18 @@ enum BoundedTeardownPolicy {
             }
 
             let timeoutTask = Task.detached(priority: .utility) {
-                try? await Task.sleep(nanoseconds: timeoutNs)
+                do {
+                    try await Task.sleep(nanoseconds: timeoutNs)
+                } catch {
+                    return
+                }
                 resumeOnce(.timedOut)
             }
 
             Task.detached(priority: .utility) {
                 await operation()
-                timeoutTask.cancel()
                 resumeOnce(.completed)
+                timeoutTask.cancel()
             }
         }
     }
@@ -270,14 +274,18 @@ enum BoundedTeardownPolicy {
             }
 
             let timeoutTask = Task.detached(priority: .utility) {
-                try? await Task.sleep(nanoseconds: timeoutNs)
+                do {
+                    try await Task.sleep(nanoseconds: timeoutNs)
+                } catch {
+                    return
+                }
                 resumeOnce(.timedOut)
             }
 
             queue.async {
                 operation()
-                timeoutTask.cancel()
                 resumeOnce(.completed)
+                timeoutTask.cancel()
             }
         }
     }
@@ -609,35 +617,58 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         timer?.cancel()
     }
 
+    internal func setStartedForTesting(_ isStarted: Bool, stopping isStopping: Bool = false) {
+        locked {
+            started = isStarted
+            stopping = isStopping
+            if !isStarted {
+                runtimeFailure = nil
+            }
+        }
+    }
+
+    internal func startFirstFrameWatchdogForTesting(
+        timeoutSeconds: TimeInterval = FirstFrameWatchdogPolicy.defaultTimeoutSeconds
+    ) {
+        startFirstFrameWatchdog(timeoutSeconds: timeoutSeconds)
+    }
+
+    internal func cancelFirstFrameWatchdogForTesting() {
+        cancelFirstFrameWatchdog()
+    }
+
     private func startFirstFrameWatchdog(
         timeoutSeconds: TimeInterval = FirstFrameWatchdogPolicy.defaultTimeoutSeconds
     ) {
-        let newTimer = DispatchSource.makeTimerSource(queue: Self.watchdogQueue)
         let delayNs = max(100_000_000, Int((timeoutSeconds * 1_000_000_000.0).rounded()))
-        newTimer.schedule(deadline: .now() + .nanoseconds(delayNs))
-        newTimer.setEventHandler { [weak self] in
-            self?.handleFirstFrameWatchdogFired(timeoutSeconds: timeoutSeconds)
-        }
+        // Create, configure, install, and resume the DispatchSourceTimer under the
+        // same lock so no concurrent cancel/stop/deinit can ever release a
+        // suspended DispatchSource (which triggers libdispatch SIGTRAP).
         let previousTimer = locked { () -> DispatchSourceTimer? in
             let prev = firstFrameWatchdogTimer
             guard !stopping, started, runtimeFailure == nil else {
                 firstFrameWatchdogTimer = nil
                 return prev
             }
+            let newTimer = DispatchSource.makeTimerSource(queue: Self.watchdogQueue)
+            newTimer.schedule(deadline: .now() + .nanoseconds(delayNs))
+            newTimer.setEventHandler { [weak self, weak newTimer] in
+                guard let self, let fired = newTimer else { return }
+                self.handleFirstFrameWatchdogFired(timer: fired, timeoutSeconds: timeoutSeconds)
+            }
             firstFrameWatchdogTimer = newTimer
+            newTimer.resume()
             return prev
         }
         previousTimer?.cancel()
-        let shouldResume = locked { firstFrameWatchdogTimer === newTimer }
-        if shouldResume {
-            newTimer.resume()
-        } else {
-            newTimer.cancel()
-        }
     }
 
-    private func handleFirstFrameWatchdogFired(timeoutSeconds: TimeInterval) {
+    private func handleFirstFrameWatchdogFired(
+        timer: DispatchSourceTimer,
+        timeoutSeconds: TimeInterval
+    ) {
         let snapshot = locked { () -> (Int, VideoEncoderCore?, ResolvedStreamColorConfig)? in
+            guard firstFrameWatchdogTimer === timer else { return nil }
             firstFrameWatchdogTimer = nil
             guard !stopping, started, runtimeFailure == nil else { return nil }
             return (framesReceived, encoder, resolvedColorConfig)

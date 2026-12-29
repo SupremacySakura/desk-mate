@@ -50,6 +50,16 @@ sha256_of_file() {
   fi
 }
 
+file_size_of_file() {
+  local file="$1"
+  wc -c < "$file" | tr -d '[:space:]'
+}
+
+read_sha256_sidecar() {
+  local sha_file="$1"
+  awk 'NR==1 {sub(/\r$/, "", $1); print tolower($1)}' "$sha_file"
+}
+
 upload_to_existing_release() {
   # Treat each (artifact, artifact.sha256) as an atomic pair so partial uploads
   # self-heal without publishing a freshly built sidecar for an older remote binary.
@@ -66,9 +76,11 @@ upload_to_existing_release() {
     has_manifest=1
   fi
 
-  verify_remote_sha_against_manifest() {
+  verify_artifact_against_manifest() {
     local bin_name="$1"
-    local remote_sha="$2"
+    local actual_sha="$2"
+    local actual_size="$3"
+    local source_label="$4"
     if [[ "$has_manifest" -eq 0 ]]; then
       return 0
     fi
@@ -80,12 +92,27 @@ upload_to_existing_release() {
       fi
       manifest_downloaded=1
     fi
-    python3 - "${tmp_dir}/update-manifest.json" "$bin_name" "$remote_sha" <<'PYMANIFEST'
+    python3 - "${tmp_dir}/update-manifest.json" "$bin_name" "$actual_sha" "$actual_size" "$source_label" <<'PYMANIFEST'
 import json
 import pathlib
 import sys
 
-manifest_path, bin_name, remote_sha = sys.argv[1], sys.argv[2], sys.argv[3].lower()
+manifest_path, bin_name, actual_sha, actual_size_raw, source_label = (
+    sys.argv[1],
+    sys.argv[2],
+    sys.argv[3].lower(),
+    sys.argv[4],
+    sys.argv[5],
+)
+try:
+    actual_size = int(actual_size_raw)
+except ValueError:
+    print(
+        f"ERROR: invalid byte size for {source_label} {bin_name}: '{actual_size_raw}'",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
 data = json.loads(pathlib.Path(manifest_path).read_text(encoding="utf-8"))
 artifacts = data.get("artifacts")
 if not isinstance(artifacts, dict):
@@ -98,14 +125,29 @@ for platform, entry in artifacts.items():
     url = str(entry.get("url", "")).split("?", 1)[0].split("#", 1)[0]
     if url == bin_name or url.endswith("/" + bin_name):
         matched += 1
-        expected = str(entry.get("sha256", "")).lower()
-        if expected != remote_sha:
+        expected_sha = str(entry.get("sha256", "")).lower()
+        if expected_sha != actual_sha:
             print(
-                f"ERROR: remote {bin_name} sha256 ({remote_sha}) disagrees with "
-                f"update-manifest.json[{platform}] ({expected})",
+                f"ERROR: {source_label} {bin_name} sha256 ({actual_sha}) disagrees with "
+                f"update-manifest.json[{platform}] ({expected_sha})",
                 file=sys.stderr,
             )
             sys.exit(1)
+        if "size" in entry and entry["size"] is not None:
+            expected_size = entry["size"]
+            if isinstance(expected_size, bool) or not isinstance(expected_size, int):
+                print(
+                    f"ERROR: update-manifest.json[{platform}] has non-integer size ({expected_size!r})",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            if expected_size != actual_size:
+                print(
+                    f"ERROR: {source_label} {bin_name} size ({actual_size}) disagrees with "
+                    f"update-manifest.json[{platform}] ({expected_size})",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
 if matched == 0:
     print(f"Note: update-manifest.json has no entry for {bin_name}; skipping manifest check.")
 PYMANIFEST
@@ -116,7 +158,7 @@ PYMANIFEST
     "$DMG_PATH"
     "$ZIP_PATH"
   )
-  local bin_path sha_path bin_name sha_name has_bin has_sha remote_sha
+  local bin_path sha_path bin_name sha_name has_bin has_sha remote_sha remote_size local_sha local_size sidecar_sha
   for bin_path in "${PAIRS[@]}"; do
     sha_path="${bin_path}.sha256"
     bin_name="$(basename "$bin_path")"
@@ -133,6 +175,26 @@ PYMANIFEST
     if [[ "$has_bin" -eq 1 && "$has_sha" -eq 1 ]]; then
       echo "Release $RELEASE_TAG already contains $bin_name and $sha_name; skipping pair."
     elif [[ "$has_bin" -eq 0 && "$has_sha" -eq 0 ]]; then
+      local_sha="$(sha256_of_file "$bin_path")"
+      if [[ ! "$local_sha" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "ERROR: invalid SHA-256 computed for local $bin_name: '$local_sha'" >&2
+        exit 1
+      fi
+      local_size="$(file_size_of_file "$bin_path")"
+      if [[ ! "$local_size" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: invalid byte size computed for local $bin_name: '$local_size'" >&2
+        exit 1
+      fi
+      sidecar_sha="$(read_sha256_sidecar "$sha_path")"
+      if [[ ! "$sidecar_sha" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "ERROR: invalid SHA-256 in local sidecar $sha_name: '$sidecar_sha'" >&2
+        exit 1
+      fi
+      if [[ "$sidecar_sha" != "$local_sha" ]]; then
+        echo "ERROR: local sidecar $sha_name ($sidecar_sha) does not match local $bin_name ($local_sha)" >&2
+        exit 1
+      fi
+      verify_artifact_against_manifest "$bin_name" "$local_sha" "$local_size" "local"
       missing+=("$bin_path" "$sha_path")
     elif [[ "$has_bin" -eq 1 && "$has_sha" -eq 0 ]]; then
       echo "Release $RELEASE_TAG already contains $bin_name but is missing $sha_name; downloading remote binary to compute matching checksum."
@@ -146,7 +208,12 @@ PYMANIFEST
         echo "ERROR: invalid SHA-256 computed for remote $bin_name: '$remote_sha'" >&2
         exit 1
       fi
-      verify_remote_sha_against_manifest "$bin_name" "$remote_sha"
+      remote_size="$(file_size_of_file "${tmp_dir}/${bin_name}")"
+      if [[ ! "$remote_size" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: invalid byte size computed for remote $bin_name: '$remote_size'" >&2
+        exit 1
+      fi
+      verify_artifact_against_manifest "$bin_name" "$remote_sha" "$remote_size" "remote"
       printf '%s  %s\n' "$remote_sha" "$bin_name" > "${tmp_dir}/${sha_name}"
       missing+=("${tmp_dir}/${sha_name}")
     else
