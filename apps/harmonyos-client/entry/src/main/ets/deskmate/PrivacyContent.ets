@@ -5,8 +5,8 @@ export interface PrivacySection {
 
 export const APP_DISPLAY_NAME: string = '桌伴副屏';
 export const FALLBACK_BUNDLE_NAME: string = 'com.supremacy.deskmate';
-export const FALLBACK_VERSION_NAME: string = '2.5.2';
-export const FALLBACK_VERSION_CODE: number = 1027002;
+export const FALLBACK_VERSION_NAME: string = '2.5.3';
+export const FALLBACK_VERSION_CODE: number = 1027003;
 export const DEVELOPER_NAME: string = 'SupremacySakura';
 export const CONTACT_EMAIL: string = '3118654731@qq.com';
 export const PRIVACY_UPDATED_DATE: string = '2026-12-22';

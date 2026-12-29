@@ -8,6 +8,27 @@
 
 ---
 
+## [2.5.3] - 2026-12-29
+
+本次为全面稳定性维护版本，保持 v2.5.x 线缆协议（`K_WIRE_VERSION = 1`）与现有配置兼容，相对 `v2.5.2` 的最终净差异如下。
+
+### 问题修复
+
+- **四端核心会话、队列与并发稳定性修复**：修复移动端超时退出工作线程污染新会话状态与失败标记、麦克风并发启停及迟到回调竞态、解码器回滚失败黑屏与视频/命令队列无界增长问题；保证多指触控整帧原子入队（覆盖鸿蒙单点输入入口）以及视频队列溢出时的 GOP 完整性与 IDR 恢复门禁；补齐鸿蒙 FFI 空指针防御、静音态切换 AEC/NS 保持静音、解码器缓冲丢失自动重建与麦克风异常自动重开；修复 Android `surfaceDestroyed` 同步解绑、`AudioPlayer` 重开失败永久失声与 JNI 单锁阻塞 UI 线程问题。
+- **macOS 采集管线、虚拟屏与 USB 诊断修复**：修复 `CapturePipeline` 启动取消与首帧看门狗生命周期竞态、`startCaptureIfNeeded` 与 `stopCapture` 并发覆写、`DMVirtualHIDSession` 释放同步、虚拟屏重复创建防重入及 `UsbNetHelper-rs` 异常拔插清理问题；修正未应答局域网握手误报 USB 授权提示，并细化 `awaiting_client_hello` 下的 USB 排查引导与连接日志。
+- **Windows 采集编码、虚拟屏与系统退出清理修复**：修复编码器暂停超时并发释放、DXGI 枚举错误处理、双显卡 WGC 回退跨适配器失配、虚拟屏保活线程并发以及注销/关机时的采集停止与窗口回弹清理；修复特殊 `TEMP` 路径下的更新器与 Touch Bar 闪退、ADB 占用误报、Parsec 提权冷却与异步 MFT 弃置资源自动回收。
+- **桌面配置迁移与鸿蒙响应式修复**：接入桌面端 v2.4 → v2.5 无损配置迁移与损坏配置备份保护；修复 HarmonyOS 遮罩首帧判断、原生 `surface_generation` 快速重建同步、次级 `@Builder`/`ForEach` 响应式更新及 `DisplayHudOverlay` 抽屉行状态同步与减弱动态效果联动。
+
+### 性能与体验优化
+
+- **桌面端键盘无障碍与空闲开销优化**：桌面工作台补齐键盘焦点与快捷交互（`Escape` 分层关闭菜单/弹窗/重命名/搜索、`Tab`/`Shift+Tab` 导航、`Cmd/Ctrl+F` 搜索定位及 IME 安全回车提交）；macOS 诊断报告改为缓存并按需刷新以降低后台轮询开销；优化 `UsbNetHelper-rs` 空闲唤醒与多处传输锁持有范围。
+- **移动端原生状态指示与文案打磨**：统一将 Android 与 HarmonyOS 共 20 处原始 Unicode 状态圆点及裸箭头替换为原生圆点视图与矢量图标，对齐 Android 浅/深色 Quiet Squircle 主题色令牌并打磨用户可见文案。
+- **自动更新与发布链路安全加固**：macOS 与 Windows 自动更新统一加固 HTTPS 仓库前缀、重定向与字节大小校验及自更新退出保护；强化 `release-manifest.py` 严格清单校验与 `check-bundle` 发布包一致性核验，确保部分重传时的产物与校验文件一致。
+
+安装与使用说明请参阅 [README](https://github.com/SupremacySakura/desk-mate/blob/v2.5.3/README.md)。
+
+---
+
 ## [2.5.2] - 2026-12-29
 
 本次为稳定性维护版本，相对 `v2.5.1` 的最终净差异如下。
