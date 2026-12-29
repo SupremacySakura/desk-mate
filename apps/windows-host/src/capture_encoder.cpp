@@ -6168,6 +6168,13 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
           [&] { retired->codec_api.Reset(); },
           [&] { retired->event_state.reset(); });
     });
+    const auto stats = reaper_->stats();
+    if (stats.pending_count > 1 || stats.abandoned_count > 0) {
+      push_diag_log("[capture] MftReaper queue depth: pending=" +
+                    std::to_string(stats.pending_count) +
+                    " abandoned=" + std::to_string(stats.abandoned_count) +
+                    " reaped=" + std::to_string(stats.reaped_count));
+    }
   }
 
   static std::int64_t steady_now_ms() {
@@ -7154,8 +7161,8 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
 std::unique_ptr<CaptureEncoder> make_capture_encoder() {
   // Each capture owns the reaper through its destructor, even if the static
   // owner has already been destroyed during process teardown.
-  static const auto reaper = std::make_shared<capture_detail::MftReaper>();
-  return std::make_unique<DxgiCaptureEncoder>(reaper);
+  return std::make_unique<DxgiCaptureEncoder>(
+      capture_detail::shared_global_mft_reaper());
 }
 
 }  // namespace deskmate::windows

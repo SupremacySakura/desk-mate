@@ -41,12 +41,33 @@ public final class BackgroundAudioService extends Service {
     static final String EXTRA_SERVICE_TYPE = "service_type";
     static final String EXTRA_MEDIA_SESSION_WANTED = "media_session_wanted";
 
+    private static volatile boolean startPending;
+    private static volatile boolean serviceActive;
+    private static volatile boolean mediaSessionActive;
+    private static volatile int activeServiceType;
+
     private MediaSession mediaSession;
     private PowerManager.WakeLock wakeLock;
     private boolean foregroundStarted;
     private int activeServiceTypeMask;
     private boolean activeMediaSessionWanted;
     private String activeChannelLabel = "USB";
+
+    static boolean isStartPending() {
+        return startPending;
+    }
+
+    static boolean isServiceActive() {
+        return serviceActive;
+    }
+
+    static boolean isMediaSessionActive() {
+        return mediaSessionActive;
+    }
+
+    static int getActiveServiceType() {
+        return activeServiceType;
+    }
 
     static boolean startOrUpdate(Context context, String title, String text,
                                  String channelLabel, int serviceTypeMask,
@@ -61,10 +82,12 @@ public final class BackgroundAudioService extends Service {
         intent.putExtra(EXTRA_CHANNEL_LABEL, channelLabel);
         intent.putExtra(EXTRA_SERVICE_TYPE, serviceTypeMask);
         intent.putExtra(EXTRA_MEDIA_SESSION_WANTED, mediaSessionWanted);
+        startPending = true;
         try {
             context.startForegroundService(intent);
             return true;
         } catch (IllegalStateException | SecurityException e) {
+            startPending = false;
             Log.w(TAG, "startForegroundService rejected: " + e.getMessage());
             return false;
         }
@@ -88,6 +111,7 @@ public final class BackgroundAudioService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        startPending = false;
         final String action = intent != null ? intent.getAction() : null;
         if (ACTION_STOP.equals(action)) {
             stopForegroundAndSelf();
@@ -153,6 +177,9 @@ public final class BackgroundAudioService extends Service {
                 Log.i(TAG, "foreground keep-alive started type=" + resolvedType
                     + " channel=" + channelLabel + " media=" + mediaWanted);
             }
+            serviceActive = true;
+            mediaSessionActive = mediaWanted && mediaSession != null;
+            activeServiceType = resolvedType;
         } catch (IllegalStateException | SecurityException e) {
             Log.w(TAG, "startForeground failed: " + e.getMessage());
             stopForegroundAndSelf();
@@ -169,6 +196,10 @@ public final class BackgroundAudioService extends Service {
     @Override
     public void onDestroy() {
         releaseResources();
+        startPending = false;
+        serviceActive = false;
+        mediaSessionActive = false;
+        activeServiceType = 0;
         if (foregroundStarted) {
             foregroundStarted = false;
             Log.i(TAG, "foreground keep-alive stopped");
@@ -185,6 +216,10 @@ public final class BackgroundAudioService extends Service {
         foregroundStarted = false;
         activeServiceTypeMask = 0;
         activeMediaSessionWanted = false;
+        startPending = false;
+        serviceActive = false;
+        mediaSessionActive = false;
+        activeServiceType = 0;
         stopSelf();
     }
 
@@ -227,7 +262,9 @@ public final class BackgroundAudioService extends Service {
                         // alive if the service is still maintaining a work-mode link.
                         releaseMediaSession();
                         activeMediaSessionWanted = false;
+                        mediaSessionActive = false;
                         activeServiceTypeMask = BackgroundKeepAlivePolicy.FGS_TYPE_CONNECTED_DEVICE;
+                        activeServiceType = BackgroundKeepAlivePolicy.FGS_TYPE_CONNECTED_DEVICE;
                         if (foregroundStarted) {
                             final String fallbackTitle = "桌伴副屏 · 后台连接中";
                             final String fallbackText = "正在通过 " + activeChannelLabel + " 维持副屏连接";
@@ -333,6 +370,7 @@ public final class BackgroundAudioService extends Service {
     }
 
     private void releaseMediaSession() {
+        mediaSessionActive = false;
         if (mediaSession != null) {
             final MediaSession active = mediaSession;
             mediaSession = null;

@@ -1066,7 +1066,9 @@ final class VideoEncoderCore {
         )
         let maxQ = Self.maxQuality(for: preset)
         let targetQuality: Double
-        if wasIdleClamped || targetBps < prevConfigured {
+        if wasIdleClamped {
+            targetQuality = min(maxQ, estimatedQ)
+        } else if targetBps < prevConfigured {
             targetQuality = min(maxQ, min(prevQuality, estimatedQ))
         } else {
             targetQuality = min(maxQ, max(prevQuality, estimatedQ))

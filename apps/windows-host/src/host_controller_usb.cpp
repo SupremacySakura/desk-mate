@@ -272,6 +272,7 @@ void HostController::discovery_loop() {
     bool any_candidate_driver_missing = false;
     bool any_aoa_driver_missing = false;
     bool port_busy_now = false;
+    std::vector<std::uint16_t> busy_vendor_ids;
     std::string latest_driver_hint;
     std::string latest_error;
 
@@ -353,6 +354,7 @@ void HostController::discovery_loop() {
         if (transport == nullptr) {
           if (busy) {
             port_busy_now = true;
+            busy_vendor_ids.push_back(dev.vendor_id);
           }
           if (missing) {
             any_driver_missing = true;
@@ -536,6 +538,7 @@ void HostController::discovery_loop() {
                                       &protocol_unsupported, &busy)) {
           if (busy) {
             port_busy_now = true;
+            busy_vendor_ids.push_back(dev.vendor_id);
           }
           if (missing) {
             any_driver_missing = true;
@@ -597,6 +600,7 @@ void HostController::discovery_loop() {
         suspected_non_aoa_label_.clear();
         usb_conflicts_.clear();
         usb_conflicts_dismissed_ = false;
+        usb_conflicts_manual_scan_ = false;
         usb_conflicts_message_.clear();
       } else if (usb_tether_present || has_usb_ip_channel) {
         // Suppress missing-AOA driver prompts while USB Tethering is active.
@@ -626,25 +630,42 @@ void HostController::discovery_loop() {
         } else if (scanned.empty() && !pnp_driver_missing) {
           discovery_error_.clear();
         }
-        if (port_busy_now) {
-          const auto now = std::chrono::steady_clock::now();
-          if (last_conflict_scan_at_.time_since_epoch().count() == 0 ||
-              now - last_conflict_scan_at_ >= std::chrono::seconds(2)) {
-            last_conflict_scan_at_ = now;
-            need_conflict_scan = true;
-          }
-        } else if (scanned.empty()) {
+        const auto now = std::chrono::steady_clock::now();
+        const bool scan_due =
+            last_conflict_scan_at_.time_since_epoch().count() == 0 ||
+            now - last_conflict_scan_at_ >= std::chrono::seconds(2);
+        const auto poll_decision = evaluate_usb_conflict_poll({
+            false,
+            port_busy_now,
+            scanned.empty(),
+            usb_conflicts_manual_scan_,
+            scan_due,
+        });
+        if (poll_decision.clear_manual_flag) {
+          usb_conflicts_manual_scan_ = false;
+        }
+        if (poll_decision.clear_conflicts) {
           usb_conflicts_.clear();
+        }
+        if (poll_decision.clear_dismissed) {
           usb_conflicts_dismissed_ = false;
+        }
+        if (poll_decision.clear_message) {
+          usb_conflicts_message_.clear();
+        }
+        if (poll_decision.trigger_scan) {
+          last_conflict_scan_at_ = now;
+          need_conflict_scan = true;
         }
       }
     }
     if (need_conflict_scan) {
-      auto detected = scan_usb_conflicts();
+      auto detected = filter_usb_conflicts_for_busy_devices(
+          scan_usb_conflicts(), busy_vendor_ids);
       bool conflicts_changed = false;
       {
         std::lock_guard lock(mutex_);
-        if (channels_.empty()) {
+        if (channels_.empty() && port_busy_error_) {
           if (detected.size() != usb_conflicts_.size()) {
             conflicts_changed = true;
           } else {

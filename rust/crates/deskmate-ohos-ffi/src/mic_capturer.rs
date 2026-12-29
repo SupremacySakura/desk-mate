@@ -39,6 +39,7 @@ struct CapturerCallbackCtx {
     reset_accum: Arc<AtomicBool>,
     rms_level_bits: Arc<AtomicU32>,
     rms_sink: Option<Arc<AtomicU32>>,
+    needs_reopen: Arc<AtomicBool>,
     /// Pre-allocated with capacity `chunk_bytes * 2` inside `open()`.
     /// `on_read_data` never grows this buffer.
     accum: Vec<u8>,
@@ -114,6 +115,7 @@ pub struct MicCapturer {
     reset_accum: Arc<AtomicBool>,
     rms_level_bits: Arc<AtomicU32>,
     rms_sink: Option<Arc<AtomicU32>>,
+    needs_reopen: Arc<AtomicBool>,
 }
 
 impl Default for MicCapturer {
@@ -141,6 +143,7 @@ impl MicCapturer {
             reset_accum: Arc::new(AtomicBool::new(false)),
             rms_level_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
             rms_sink: None,
+            needs_reopen: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -205,6 +208,7 @@ impl MicCapturer {
         }
 
         self.reset_accum.store(false, Ordering::Release);
+        self.needs_reopen.store(false, Ordering::Release);
         self.store_rms_level(0.0);
 
         let ctx_ptr = Box::into_raw(Box::new(CapturerCallbackCtx {
@@ -216,6 +220,7 @@ impl MicCapturer {
             reset_accum: Arc::clone(&self.reset_accum),
             rms_level_bits: Arc::clone(&self.rms_level_bits),
             rms_sink: self.rms_sink.clone(),
+            needs_reopen: Arc::clone(&self.needs_reopen),
             accum: Vec::with_capacity(chunk_bytes * 2),
         }));
 
@@ -290,7 +295,13 @@ impl MicCapturer {
         self.aec_ns_enabled = false;
         self.muted.store(false, Ordering::Release);
         self.reset_accum.store(false, Ordering::Release);
+        self.needs_reopen.store(false, Ordering::Release);
         self.store_rms_level(0.0);
+    }
+
+    #[must_use]
+    pub fn needs_reopen(&self) -> bool {
+        self.needs_reopen.load(Ordering::Acquire)
     }
 
     pub fn set_muted(&self, muted: bool) {
@@ -431,9 +442,16 @@ impl MicCapturer {
 
     unsafe extern "C" fn on_error(
         _capturer: *mut sys::OH_AudioCapturer,
-        _user_data: *mut c_void,
+        user_data: *mut c_void,
         _error: sys::OH_AudioStream_Result,
     ) -> i32 {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if !user_data.is_null() {
+                (*user_data.cast::<CapturerCallbackCtx>())
+                    .needs_reopen
+                    .store(true, Ordering::Release);
+            }
+        }));
         0
     }
 }
@@ -469,7 +487,7 @@ impl deskmate_mobile_engine::mic_abi::NativeMicCapturer for MicCapturer {
             open: self.is_open(),
             aec_ns_enabled: self.aec_ns_enabled(),
             muted: self.is_muted(),
-            needs_reopen: false,
+            needs_reopen: self.needs_reopen(),
             rms_level: self.rms_level(),
         }
     }
@@ -502,5 +520,39 @@ mod tests {
         // Explicit close resets mute state.
         capturer.close();
         assert!(!capturer.is_muted());
+    }
+
+    #[test]
+    fn on_error_sets_needs_reopen_and_open_close_reset_it() {
+        use deskmate_mobile_engine::mic_abi::NativeMicCapturer;
+
+        let mut capturer = MicCapturer::new();
+        assert!(capturer.open(48_000, 1, false, Box::new(|_, _, _| {})));
+        assert!(!capturer.state().needs_reopen);
+
+        let ctx_ptr = capturer.active.as_ref().expect("active capturer").ctx_ptr;
+        unsafe {
+            assert_eq!(
+                MicCapturer::on_error(ptr::null_mut(), ctx_ptr.cast(), -1),
+                0
+            );
+        }
+        assert!(capturer.state().needs_reopen);
+
+        // Reopen must clear needs_reopen.
+        assert!(capturer.open(48_000, 1, false, Box::new(|_, _, _| {})));
+        assert!(!capturer.state().needs_reopen);
+
+        // Close must also clear needs_reopen.
+        let ctx_ptr = capturer.active.as_ref().expect("active capturer").ctx_ptr;
+        unsafe {
+            assert_eq!(
+                MicCapturer::on_error(ptr::null_mut(), ctx_ptr.cast(), -1),
+                0
+            );
+        }
+        assert!(capturer.state().needs_reopen);
+        capturer.close();
+        assert!(!capturer.state().needs_reopen);
     }
 }

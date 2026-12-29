@@ -95,7 +95,9 @@ export class BackgroundAudioKeeper {
   private desiredAvSessionWanted: boolean = false;
   private lastTitle: string = '';
   private cancelListenerRegistered: boolean = false;
+  private userStoppedAvSession: boolean = false;
   private onSystemCancelled: () => void = () => {};
+  private onMediaSessionStop: () => void = () => {};
   private queue: Promise<void> = Promise.resolve();
 
   private readonly handleTaskCancel = (info: backgroundTaskManager.ContinuousTaskCancelInfo): void => {
@@ -114,6 +116,14 @@ export class BackgroundAudioKeeper {
 
   setSystemCancelCallback(cb: () => void): void {
     this.onSystemCancelled = cb;
+  }
+
+  setMediaSessionStopCallback(cb: () => void): void {
+    this.onMediaSessionStop = cb;
+  }
+
+  clearMediaSessionStopSuppression(): void {
+    this.userStoppedAvSession = false;
   }
 
   private ensureTaskCancelListener(): void {
@@ -167,8 +177,14 @@ export class BackgroundAudioKeeper {
   ): void {
     const cleanHost: string = hostName.trim();
     const title: string = cleanHost.length > 0 ? `${cleanHost} · 音频输出` : '桌伴副屏 · 音频输出';
-    const nextModes: Array<string> = plan.active ? plan.bgModes.slice() : [];
-    const nextAvWanted: boolean = plan.active && plan.avSessionWanted;
+    if (!plan.active) {
+      this.userStoppedAvSession = false;
+    }
+    const suppressAv: boolean = plan.active && this.userStoppedAvSession;
+    const nextModes: Array<string> = plan.active
+      ? (suppressAv ? plan.bgModes.filter((m: string) => m !== 'audioPlayback') : plan.bgModes.slice())
+      : [];
+    const nextAvWanted: boolean = plan.active && plan.avSessionWanted && !suppressAv;
 
     if (
       plan.active === this.desiredActive &&
@@ -214,6 +230,7 @@ export class BackgroundAudioKeeper {
     this.desiredActive = false;
     this.desiredBgModes = [];
     this.desiredAvSessionWanted = false;
+    this.userStoppedAvSession = false;
     this.lastTitle = '';
     this.enqueue(async () => {
       await this.ensureStopped(context);
@@ -236,6 +253,7 @@ export class BackgroundAudioKeeper {
           this.updatePlaybackState(avSession.PlaybackState.PLAYBACK_STATE_PAUSE);
         });
         created.on('stop', () => {
+          this.userStoppedAvSession = true;
           this.desiredAvSessionWanted = false;
           const nextModes: Array<string> = this.desiredBgModes.filter((m: string) => m !== 'audioPlayback');
           this.desiredBgModes = nextModes;
@@ -247,10 +265,12 @@ export class BackgroundAudioKeeper {
                 await backgroundTaskManager.updateBackgroundRunning(context, nextModes);
                 this.activeBgModes = nextModes.slice();
               } catch (_err) {
-                // Ignore update failure during stop.
+                this.running = false;
+                this.activeBgModes = [];
               }
             }
           });
+          this.onMediaSessionStop();
         });
       } catch (err) {
         const e: BusinessError = err as BusinessError;
@@ -341,6 +361,11 @@ export class BackgroundAudioKeeper {
         hilog.warn(DOMAIN, TAG, 'updateBackgroundRunning failed: %{public}d %{public}s', e.code, e.message);
         this.running = false;
         this.activeBgModes = [];
+        this.desiredActive = false;
+        this.desiredBgModes = [];
+        this.desiredAvSessionWanted = false;
+        this.lastTitle = '';
+        await this.ensureSessionStopped();
       }
     }
   }

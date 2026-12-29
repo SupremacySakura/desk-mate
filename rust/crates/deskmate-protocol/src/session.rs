@@ -808,6 +808,18 @@ impl EndpointCore {
         }
     }
 
+    pub(crate) fn transition_with_timeout(
+        &mut self,
+        state: SessionState,
+        timeout_failure: SessionFailure,
+        timeout_ns: u64,
+        now_ns: u64,
+    ) {
+        self.state = state;
+        self.timeout_failure = Some(timeout_failure);
+        self.deadline_ns = Some(now_ns.saturating_add(timeout_ns));
+    }
+
     pub(crate) fn begin_liveness(&mut self, now_ns: u64) {
         self.liveness_active = true;
         self.last_valid_message_ns = now_ns;

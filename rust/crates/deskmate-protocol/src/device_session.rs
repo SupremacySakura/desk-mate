@@ -1113,7 +1113,16 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
                     else {
                         return;
                     };
-                    if header.video_stream_id != sid || message.config_id < self.highest_config_id {
+                    if header.video_stream_id != sid {
+                        self.fail_with(SessionFailure::UnexpectedMessage, true);
+                        return;
+                    }
+                    let is_active_stream_dup = self.core.state() == SessionState::Streaming
+                        && self
+                            .core
+                            .negotiated_stream()
+                            .is_some_and(|s| s.config_id == cfg_id && s.video_stream_id == sid);
+                    if message.config_id < self.highest_config_id && !is_active_stream_dup {
                         self.fail_with(SessionFailure::UnexpectedMessage, true);
                         return;
                     }
@@ -1841,30 +1850,21 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
             }
             return;
         }
-        if let (Some(rollback_state), Some(config_id)) = (
-            self.reconfiguration_previous_state.take(),
-            self.core.negotiated_stream().map(|s| s.config_id),
-        ) {
-            self.last_failed_config_id = Some(config_id);
-            self.last_failed_reason = Some(failure);
-            self.reconfiguration = Some(ReconfigurationStatus {
-                config_id,
-                phase: ReconfigurationPhase::Failed,
-                failure: Some(failure),
-                resuming: false,
-            });
-            self.core
-                .transition(rollback_state, None, self.clock.now_ns());
-            if notify_peer {
-                self.queue_control(
-                    ControlOpcode::ProtocolError,
-                    0,
-                    config_id,
-                    vec![failure as u8],
-                    0,
-                );
+        if let Some(rollback_state) = self.reconfiguration_previous_state.take() {
+            if self.core.negotiated_stream().is_some() {
+                self.reconfiguration = Some(ReconfigurationStatus {
+                    config_id: 0,
+                    phase: ReconfigurationPhase::Failed,
+                    failure: Some(failure),
+                    resuming: false,
+                });
+                self.core
+                    .transition(rollback_state, None, self.clock.now_ns());
+                if notify_peer {
+                    self.queue_control(ControlOpcode::ProtocolError, 0, 0, vec![failure as u8], 0);
+                }
+                return;
             }
-            return;
         }
         self.fail_with(failure, notify_peer);
     }
@@ -1918,10 +1918,15 @@ mod tests {
 
     #[test]
     fn received_frames_queue_is_bounded_and_preserves_keyframes() {
+        let config = DeviceSessionConfig {
+            session_nonce: 1,
+            protocol_revision: 1,
+            ..DeviceSessionConfig::default()
+        };
         let mut session = DeviceSession::new(
             DummyIo,
             SteadyClock::new(),
-            DeviceSessionConfig::default(),
+            config,
             NoopDeviceBoundary,
             None,
         );
@@ -1950,6 +1955,108 @@ mod tests {
         assert_eq!(
             session.received_frames.last().unwrap().header.seq,
             K_MAX_QUEUED_VIDEO_FRAMES as u32 + 9
+        );
+    }
+
+    fn streaming_device_session(
+        config_id: u32,
+        video_stream_id: u32,
+    ) -> DeviceSession<DummyIo, SteadyClock, NoopDeviceBoundary> {
+        use crate::protocol::{DisplayResolution, PixelFormat, VideoEncoder};
+
+        let config = DeviceSessionConfig {
+            session_nonce: 1,
+            protocol_revision: 1,
+            ..DeviceSessionConfig::default()
+        };
+        let mut session = DeviceSession::new(
+            DummyIo,
+            SteadyClock::new(),
+            config,
+            NoopDeviceBoundary,
+            None,
+        );
+        let profile = StreamProfile {
+            encoder: VideoEncoder::H264,
+            pixel_format: PixelFormat::Nv12,
+            resolution: DisplayResolution {
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+            },
+        };
+        session.core.set_session_nonce(1, 0);
+        session.core.set_negotiated_stream(NegotiatedStream {
+            profile,
+            config_id,
+            video_stream_id,
+        });
+        session.core.transition(SessionState::Streaming, None, 0);
+        session.last_commit_succeeded = true;
+        session.last_committed_config_id = Some(config_id);
+        session.last_committed_stream_id = Some(video_stream_id);
+        session.committed_stream_id = Some(video_stream_id);
+        session.highest_config_id = config_id;
+        session
+    }
+
+    #[test]
+    fn duplicate_stream_commit_for_active_stream_survives_aborted_higher_prepare() {
+        use crate::protocol::MessageType;
+        use crate::session::write_u32;
+
+        let mut session = streaming_device_session(1, 10);
+        // Simulate a newer StreamPrepare raising highest_config_id and later aborting.
+        session.highest_config_id = 2;
+        session.last_failed_config_id = Some(2);
+
+        let header = Header {
+            msg_type: MessageType::Control as u8,
+            flags: 0,
+            video_stream_id: 10,
+            seq: 1,
+            ..Header::default()
+        };
+        let msg = ControlMessage {
+            opcode: ControlOpcode::StreamCommit,
+            proto_rev: 0,
+            config_id: 1,
+            body: write_u32(10),
+        };
+        session.process_control(&header, &msg);
+
+        assert_eq!(session.state(), SessionState::Streaming);
+        assert_eq!(session.failure(), None);
+        assert_eq!(
+            session.core.negotiated_stream().map(|s| s.config_id),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn abort_reconfiguration_without_prepared_config_leaves_last_failed_config_id_untouched() {
+        let mut session = streaming_device_session(1, 10);
+        session.last_failed_config_id = Some(99);
+        session.reconfiguration_previous_state = Some(SessionState::Paused);
+        session.core.transition(
+            SessionState::Reconfiguring,
+            Some(SessionFailure::PrepareTimeout),
+            0,
+        );
+
+        session.abort_reconfiguration(SessionFailure::PrepareTimeout, true);
+
+        assert_eq!(session.state(), SessionState::Paused);
+        assert_eq!(session.last_failed_config_id, Some(99));
+        assert_eq!(
+            session
+                .reconfiguration()
+                .map(|r| (r.config_id, r.phase, r.failure)),
+            Some((
+                0,
+                ReconfigurationPhase::Failed,
+                Some(SessionFailure::PrepareTimeout)
+            ))
         );
     }
 }

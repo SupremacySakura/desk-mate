@@ -47,8 +47,11 @@ bool finish_retired_mft_resources(MftEventLifecycle* lifecycle,
 }
 
 MftReaper::MftReaper(std::chrono::milliseconds drain_timeout,
-                     std::chrono::milliseconds retry_delay)
-    : drain_timeout_(drain_timeout), retry_delay_(retry_delay) {}
+                     std::chrono::milliseconds retry_delay,
+                     std::size_t max_retries)
+    : drain_timeout_(drain_timeout),
+      retry_delay_(retry_delay),
+      max_retries_(std::max<std::size_t>(1, max_retries)) {}
 
 MftReaper::~MftReaper() {
   {
@@ -71,7 +74,7 @@ void MftReaper::retire(std::shared_ptr<MftEventLifecycle> lifecycle,
     if (!thread_.joinable()) {
       thread_ = std::thread([this] { run(); });
     }
-    queue_.push_back({std::move(lifecycle), std::move(action)});
+    queue_.push_back({std::move(lifecycle), std::move(action), 0});
   }
   cv_.notify_all();
 }
@@ -79,8 +82,60 @@ void MftReaper::retire(std::shared_ptr<MftEventLifecycle> lifecycle,
 bool MftReaper::wait_until_idle(std::chrono::milliseconds timeout) {
   std::unique_lock lock(mutex_);
   return cv_.wait_for(lock, timeout, [this] {
-    return queue_.empty() && !active_;
+    return queue_.empty() && !active_item_;
   });
+}
+
+MftReaper::Stats MftReaper::stats() const {
+  std::lock_guard lock(mutex_);
+  Stats out;
+  out.pending_count = queue_.size() + (active_item_ ? 1U : 0U);
+  out.abandoned_count = abandoned_.size() + abandoned_checking_;
+  out.reaped_count = reaped_count_;
+  return out;
+}
+
+void MftReaper::try_reap_abandoned() {
+  std::deque<Item> check;
+  {
+    std::lock_guard lock(mutex_);
+    if (abandoned_.empty() || stopping_.load()) {
+      return;
+    }
+    check.swap(abandoned_);
+    abandoned_checking_ = check.size();
+  }
+  std::deque<Item> still_abandoned;
+  std::uint64_t reaped_here = 0;
+  for (auto& item : check) {
+    if (stopping_.load()) {
+      still_abandoned.push_back(std::move(item));
+      continue;
+    }
+    if (item.lifecycle == nullptr ||
+        item.lifecycle->wait_drained(std::chrono::milliseconds(0),
+                                     &stopping_)) {
+      if (!stopping_.load()) {
+        if (item.action) {
+          item.action();
+        }
+        item = {};
+        ++reaped_here;
+      } else {
+        still_abandoned.push_back(std::move(item));
+      }
+    } else {
+      still_abandoned.push_back(std::move(item));
+    }
+  }
+  {
+    std::lock_guard lock(mutex_);
+    abandoned_checking_ = 0;
+    for (auto& item : still_abandoned) {
+      abandoned_.push_back(std::move(item));
+    }
+    reaped_count_ += reaped_here;
+  }
 }
 
 void MftReaper::run() {
@@ -96,27 +151,59 @@ void MftReaper::run() {
       }
       auto item = std::move(queue_.front());
       queue_.pop_front();
+      active_item_ = true;
       active_ = item.lifecycle;
       lock.unlock();
+      // Opportunistically reap any previously abandoned items whose callbacks
+      // finally exited without blocking the live queue.
+      try_reap_abandoned();
       const bool finished = finish_retired_mft_resources(
           item.lifecycle.get(), drain_timeout_, item.action, &stopping_);
       if (finished) {
         item = {};
       }
+      bool log_abandoned = false;
+      std::size_t abandoned_attempts = 0;
+      std::size_t pending_now = 0;
+      std::size_t abandoned_now = 0;
+      std::uint64_t reaped_now = 0;
       lock.lock();
       auto active = std::move(active_);
-      if (!finished) {
-        queue_.push_back(std::move(item));
-        cv_.wait_for(lock, retry_delay_, [this] { return stopping_.load(); });
+      active_item_ = false;
+      if (finished) {
+        ++reaped_count_;
+      } else if (!stopping_.load()) {
+        ++item.attempts;
+        if (item.attempts >= max_retries_) {
+          abandoned_attempts = item.attempts;
+          abandoned_.push_back(std::move(item));
+          pending_now = queue_.size();
+          abandoned_now = abandoned_.size() + abandoned_checking_;
+          reaped_now = reaped_count_;
+          log_abandoned = true;
+        } else {
+          queue_.push_back(std::move(item));
+          cv_.wait_for(lock, retry_delay_, [this] { return stopping_.load(); });
+        }
       }
       cv_.notify_all();
       // Destroy any last COM-state reference outside the queue mutex.
       lock.unlock();
+      if (log_abandoned) {
+        std::fprintf(
+            stderr,
+            "[capture] MftReaper: abandoning stuck async MFT callback after "
+            "%zu retries (pending=%zu, abandoned=%zu, reaped=%llu)\n",
+            abandoned_attempts, pending_now, abandoned_now,
+            static_cast<unsigned long long>(reaped_now));
+      }
       active.reset();
       lock.lock();
     }
     std::deque<Item> remaining;
     remaining.swap(queue_);
+    std::deque<Item> remaining_abandoned;
+    remaining_abandoned.swap(abandoned_);
     lock.unlock();
     // Stop waiting at process exit. RTWorkQ still owns any running callback,
     // whose state pins the generator, transform and DXGI device manager.
@@ -128,7 +215,16 @@ void MftReaper::run() {
 #endif
 }
 
+std::shared_ptr<MftReaper> shared_global_mft_reaper() {
+  static const auto reaper = std::make_shared<MftReaper>();
+  return reaper;
+}
+
 }  // namespace capture_detail
+
+MftReaperDiagnostics mft_reaper_diagnostics() {
+  return capture_detail::shared_global_mft_reaper()->stats();
+}
 
 double resolve_effective_refresh_hz(double negotiated_hz,
                                     double fallback_hz) noexcept {

@@ -30,6 +30,18 @@
 namespace deskmate::windows {
 namespace {
 
+ParsecElevationRetryGuard& parsec_elevation_retry_guard() {
+  static ParsecElevationRetryGuard guard;
+  return guard;
+}
+
+std::int64_t steady_now_ms_for_elevation() {
+  return static_cast<std::int64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
 #ifdef _WIN32
 // Parsec Virtual Display Adapter device interface GUID:
 // {00b41627-04c4-429e-a26e-0265cf50c8fa}
@@ -252,28 +264,19 @@ bool register_parsec_custom_resolution(int width, int height, int refresh_hz,
   if (write_parsec_custom_mode_direct(width, height, refresh_hz, error,
                                       target_slot)) {
     chosen_slot_out = target_slot;
+    parsec_elevation_retry_guard().record_result(
+        width, height, refresh_hz, target_slot, true,
+        steady_now_ms_for_elevation());
     return true;
   }
 
-  struct ElevatedAttemptKey {
-    int w{};
-    int h{};
-    int hz{};
-    int slot{};
-  };
-  static std::mutex s_elevate_mutex;
-  static ElevatedAttemptKey s_last_elevate_attempt{};
-  {
-    std::lock_guard elock(s_elevate_mutex);
-    if (s_last_elevate_attempt.w == width &&
-        s_last_elevate_attempt.h == height &&
-        s_last_elevate_attempt.hz == refresh_hz &&
-        s_last_elevate_attempt.slot == target_slot) {
-      return false;
-    }
-    s_last_elevate_attempt = {width, height, refresh_hz, target_slot};
+  auto& elevate_guard = parsec_elevation_retry_guard();
+  if (!elevate_guard.try_begin_attempt(width, height, refresh_hz, target_slot,
+                                       steady_now_ms_for_elevation())) {
+    return false;
   }
 
+  bool succeeded = false;
   wchar_t exe_path[MAX_PATH]{};
   const DWORD exe_len = GetModuleFileNameW(
       nullptr, exe_path, static_cast<DWORD>(std::size(exe_path)));
@@ -299,11 +302,15 @@ bool register_parsec_custom_resolution(int width, int height, int refresh_hz,
       if (verified >= 0) {
         chosen_slot_out = verified;
         error.clear();
-        return true;
+        succeeded = true;
       }
+    } else if (GetLastError() == ERROR_CANCELLED) {
+      error = "已取消管理员授权，未能注册 Parsec 自定义分辨率（稍后可重试）";
     }
   }
-  return false;
+  elevate_guard.record_result(width, height, refresh_hz, target_slot,
+                              succeeded, steady_now_ms_for_elevation());
+  return succeeded;
 }
 
 bool send_mtt_vdd_command(const std::string& command, std::string& response,
@@ -1208,6 +1215,83 @@ bool query_monitor_source_dpi_scale(
 #endif
 
 }  // namespace
+
+std::string ParsecElevationRetryGuard::make_key(int width, int height,
+                                                int refresh_hz, int slot) {
+  return std::to_string(width) + "x" + std::to_string(height) + "@" +
+         std::to_string(refresh_hz) + "#" + std::to_string(slot);
+}
+
+bool ParsecElevationRetryGuard::try_begin_attempt(int width, int height,
+                                                  int refresh_hz, int slot,
+                                                  std::int64_t now_ms,
+                                                  bool explicit_retry) {
+  std::lock_guard lock(mutex_);
+  const std::string key = make_key(width, height, refresh_hz, slot);
+  auto it = entries_.find(key);
+  if (it != entries_.end()) {
+    auto& entry = it->second;
+    if (entry.in_flight) {
+      return false;
+    }
+    if (!explicit_retry) {
+      if (entry.succeeded) {
+        return false;
+      }
+      if (now_ms >= entry.last_failure_ms &&
+          (now_ms - entry.last_failure_ms) < kFailureCooldownMs) {
+        return false;
+      }
+    }
+    entry.in_flight = true;
+    return true;
+  }
+  if (entries_.size() >= kMaxTrackedEntries) {
+    for (auto erase_it = entries_.begin(); erase_it != entries_.end();) {
+      if (!erase_it->second.in_flight && !erase_it->second.succeeded &&
+          now_ms >= erase_it->second.last_failure_ms &&
+          (now_ms - erase_it->second.last_failure_ms) >= kFailureCooldownMs) {
+        erase_it = entries_.erase(erase_it);
+      } else {
+        ++erase_it;
+      }
+    }
+    if (entries_.size() >= kMaxTrackedEntries) {
+      for (auto erase_it = entries_.begin(); erase_it != entries_.end();
+           ++erase_it) {
+        if (!erase_it->second.in_flight) {
+          entries_.erase(erase_it);
+          break;
+        }
+      }
+    }
+  }
+  Entry entry;
+  entry.in_flight = true;
+  entries_.emplace(key, entry);
+  return true;
+}
+
+void ParsecElevationRetryGuard::record_result(int width, int height,
+                                              int refresh_hz, int slot,
+                                              bool succeeded,
+                                              std::int64_t now_ms) {
+  std::lock_guard lock(mutex_);
+  auto& entry = entries_[make_key(width, height, refresh_hz, slot)];
+  entry.in_flight = false;
+  if (succeeded) {
+    entry.succeeded = true;
+    entry.last_failure_ms = 0;
+  } else {
+    entry.succeeded = false;
+    entry.last_failure_ms = now_ms;
+  }
+}
+
+void ParsecElevationRetryGuard::reset() {
+  std::lock_guard lock(mutex_);
+  entries_.clear();
+}
 
 std::string summarize_current_active_display_paths() {
 #ifdef _WIN32
@@ -2158,6 +2242,7 @@ std::uintptr_t VirtualDisplayManager::create_display(
 void VirtualDisplayManager::reset_create_backoff() {
   std::lock_guard lock(mutex_);
   create_backoff_.record_success();
+  parsec_elevation_retry_guard().reset();
 }
 
 bool VirtualDisplayManager::apply_display_mode(

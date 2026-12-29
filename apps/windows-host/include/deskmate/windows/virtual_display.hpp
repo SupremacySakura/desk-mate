@@ -287,6 +287,33 @@ void clear_mirror_source_identity_cache(std::uintptr_t& monitor_handle,
 bool write_parsec_custom_mode_direct(int width, int height, int refresh_hz,
                                      std::string& error, int slot = 0);
 
+// Tracks Parsec VDD elevated mode-registration attempts so rapid automatic
+// retries do not spam UAC prompts, while failed or cancelled attempts expire
+// after a short cooldown and explicit retries can proceed immediately.
+class ParsecElevationRetryGuard {
+ public:
+  static constexpr std::int64_t kFailureCooldownMs = 30000;
+  static constexpr std::size_t kMaxTrackedEntries = 32;
+
+  [[nodiscard]] bool try_begin_attempt(int width, int height, int refresh_hz,
+                                       int slot, std::int64_t now_ms,
+                                       bool explicit_retry = false);
+  void record_result(int width, int height, int refresh_hz, int slot,
+                     bool succeeded, std::int64_t now_ms);
+  void reset();
+
+ private:
+  struct Entry {
+    bool succeeded{false};
+    bool in_flight{false};
+    std::int64_t last_failure_ms{0};
+  };
+
+  static std::string make_key(int width, int height, int refresh_hz, int slot);
+  std::mutex mutex_;
+  std::unordered_map<std::string, Entry> entries_;
+};
+
 // Manages programmatic virtual extended monitors on Windows using installed IddCx
 // user-mode bridges (Parsec Virtual Display Driver via IOCTLs and MttVDD /
 // Virtual-Display-Driver via MTTVirtualDisplayPipe), plus DisplayConfig extend

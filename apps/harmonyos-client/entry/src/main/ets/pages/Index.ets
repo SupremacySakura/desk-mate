@@ -387,6 +387,8 @@ struct Index {
   @State private displayTransitionTitle: string = '';
   @State private displayTransitionSubtitle: string = '';
   private displayTransition: DisplayTransitionState = new DisplayTransitionState();
+  private displaySurfaceGeneration: number = 0;
+  private lastSurfaceAttached: boolean = false;
   @State private handshakeHostOs: string = 'unknown';
   @State private trackpadBackend: string = 'unknown';
   @State private customWidthDraft: string = '1920';
@@ -1723,8 +1725,14 @@ struct Index {
       const now: number = Date.now();
       const renderedNow: number = parsed.decoderRendered || 0;
       const receivedNow: number = parsed.framesReceived || 0;
+      const surfaceAttached: boolean = parsed.surface === 'attached';
+      if (surfaceAttached !== this.lastSurfaceAttached) {
+        this.lastSurfaceAttached = surfaceAttached;
+        this.displaySurfaceGeneration += 1;
+        this.displayTransition.onSurfaceGenerationChanged(this.displaySurfaceGeneration, now);
+      }
       const inForegroundWithSurface: boolean =
-        parsed.lifecycle !== 'background' && parsed.surface === 'attached';
+        parsed.lifecycle !== 'background' && surfaceAttached;
       const isLanTransport: boolean =
         this.lanSessionActive ||
         (parsed.transport !== undefined &&
@@ -1766,7 +1774,8 @@ struct Index {
           decoderRecoveries: parsed.decoderRecoveries || 0,
           waitingForKeyframe: parsed.decoderWaitingForKeyframe === true,
           reconnectPending: this.displayReconnectPending
-        }
+        },
+        this.displaySurfaceGeneration
       );
       this.syncDisplayTransitionUi();
 
@@ -1911,6 +1920,9 @@ struct Index {
     this.backgroundAudioKeeper.setSystemCancelCallback(() => {
       this.bgKeepAliveSuppressedByCancel = true;
     });
+    this.backgroundAudioKeeper.setMediaSessionStopCallback(() => {
+      this.syncBackgroundAudioKeepAlive();
+    });
     this.syncPressureCurveFromStorage();
     this.loadBundleMetadata();
     this.refreshBatteryLevel(true);
@@ -1982,6 +1994,11 @@ struct Index {
     }
     this.displayGestureToastVisible = false;
     this.clearKeyboardReconnectState();
+    if (this.lastSurfaceAttached) {
+      this.lastSurfaceAttached = false;
+      this.displaySurfaceGeneration += 1;
+      this.displayTransition.onSurfaceGenerationChanged(this.displaySurfaceGeneration, Date.now());
+    }
     this.backgroundAudioKeeper.dispose(this.resolveAbilityContext());
     if (this.mainWindow !== undefined) {
       try {
@@ -4588,6 +4605,9 @@ struct Index {
           },
           onToggleAudioPlayback: (enabled: boolean) => {
             this.audioPlaybackEnabled = enabled;
+            if (enabled) {
+              this.backgroundAudioKeeper.clearMediaSessionStopSuppression();
+            }
             native.setAudioPlaybackEnabled(enabled);
             this.syncBackgroundAudioKeepAlive();
           },
@@ -5056,6 +5076,9 @@ struct Index {
           onToggleAudioPlayback: () => {
             const next: boolean = !this.audioPlaybackEnabled;
             this.audioPlaybackEnabled = next;
+            if (next) {
+              this.backgroundAudioKeeper.clearMediaSessionStopSuppression();
+            }
             native.setAudioPlaybackEnabled(next);
             this.syncBackgroundAudioKeepAlive();
             this.showDisplayGestureToast(next ? '已开启音频输出' : '已静音音频输出', 1400);

@@ -17085,6 +17085,279 @@ void test_w2a_updater_work_dir_validation() {
   CHECK(out_dir.filename() == std::filesystem::path(L"DeskMateUpdate-12345"));
 }
 
+void test_w3a_session_ending_vs_will_sleep() {
+  using namespace deskmate::windows;
+
+  const auto sleep_policy =
+      evaluate_host_system_event_policy(HostSystemEvent::WillSleep);
+  CHECK(!sleep_policy.destroy_virtual_displays);
+  CHECK(!sleep_policy.stop_captures);
+  CHECK(sleep_policy.stop_audio_and_mic);
+  CHECK(sleep_policy.forward_will_sleep);
+  CHECK(sleep_policy.preserve_sleep_resume_state);
+
+  const auto end_policy =
+      evaluate_host_system_event_policy(HostSystemEvent::SessionEnding);
+  CHECK(end_policy.destroy_virtual_displays);
+  CHECK(end_policy.stop_captures);
+  CHECK(end_policy.stop_audio_and_mic);
+  CHECK(end_policy.forward_will_sleep);
+  CHECK(!end_policy.preserve_sleep_resume_state);
+
+#ifndef _WIN32
+  std::atomic<int> add_calls{0};
+  std::atomic<int> remove_calls{0};
+  std::atomic<int> active_displays{0};
+  VirtualDisplayManagerTestAccess::DriverHooks driver;
+  driver.add_parsec = [&]() -> std::optional<int> {
+    add_calls.fetch_add(1);
+    active_displays.fetch_add(1);
+    return 0;
+  };
+  driver.remove_parsec = [&](std::uint16_t, std::uint32_t& err) {
+    err = 0;
+    remove_calls.fetch_add(1);
+    if (active_displays.load() > 0) {
+      active_displays.fetch_sub(1);
+    }
+    return true;
+  };
+  driver.update_parsec = [&](std::uint32_t& err) {
+    err = 0;
+    return true;
+  };
+  driver.expose_monitor = [&]() {
+    MonitorInfo info;
+    info.handle = 0x5501U;
+    info.name = "\\\\.\\DISPLAY55";
+    info.friendly_name = "Parsec Virtual Display Adapter";
+    info.width = 1920;
+    info.height = 1080;
+    info.refresh_hz = 60;
+    info.is_virtual = true;
+    info.adapter_low = 0x55U;
+    info.target_id = 0x5501U;
+    return info;
+  };
+
+  HostController controller;
+  HostControllerDisplayTestAccess::Operations ops;
+  HostControllerDisplayTestAccess::setup(controller, std::move(ops), driver);
+  auto& vdd = HostControllerDisplayTestAccess::vdd(controller);
+
+  std::string log;
+  const std::uintptr_t h = vdd.create_display(1, 1920, 1080, 60, log);
+  CHECK(h != 0);
+  CHECK(vdd.has_managed_display(1));
+  CHECK(add_calls.load() == 1);
+  CHECK(remove_calls.load() == 0);
+
+  auto ch = std::make_shared<HostControllerDisplayTestAccess::Channel>();
+  ch->link_id = 1;
+  ch->key = "w3a-session-end";
+  ch->owns_virtual_display = true;
+  ch->monitor_handle = h;
+  ch->capture_work_mode = deskmate::protocol::WorkMode::ExtendedDisplay;
+  HostControllerDisplayTestAccess::add(controller, ch);
+
+  // WillSleep must preserve the virtual display for sleep-resume.
+  controller.handle_host_system_event(HostSystemEvent::WillSleep);
+  CHECK(remove_calls.load() == 0);
+  CHECK(vdd.has_managed_display(1));
+  CHECK(ch->owns_virtual_display);
+
+  // SessionEnding (WM_ENDSESSION) must destroy all virtual displays cleanly.
+  controller.handle_host_system_event(HostSystemEvent::SessionEnding);
+  CHECK(remove_calls.load() == 1);
+  CHECK(active_displays.load() == 0);
+  CHECK(!vdd.has_managed_display(1));
+  CHECK(!ch->owns_virtual_display);
+#endif
+}
+
+void test_w3a_usb_conflict_poll_and_vendor_scoping() {
+  using namespace deskmate::windows;
+
+  // Busy cleared while a device is still attached (!scanned_empty): auto-detected
+  // conflicts MUST be cleared immediately.
+  {
+    const auto d = evaluate_usb_conflict_poll({false, false, false, false, false});
+    CHECK(d.clear_conflicts);
+    CHECK(d.clear_dismissed);
+    CHECK(!d.trigger_scan);
+  }
+  // Busy cleared with empty scan: clear conflicts as well.
+  {
+    const auto d = evaluate_usb_conflict_poll({false, false, true, false, false});
+    CHECK(d.clear_conflicts);
+    CHECK(d.clear_dismissed);
+    CHECK(!d.trigger_scan);
+  }
+  // Explicit manual scan stays visible while no channel is connected and port
+  // is not busy.
+  {
+    const auto d = evaluate_usb_conflict_poll({false, false, false, true, false});
+    CHECK(!d.clear_conflicts);
+    CHECK(!d.clear_dismissed);
+    CHECK(!d.clear_manual_flag);
+    CHECK(!d.trigger_scan);
+  }
+  // When port becomes busy, polling takes over and clears manual_scan_active.
+  {
+    const auto d = evaluate_usb_conflict_poll({false, true, false, true, true});
+    CHECK(!d.clear_conflicts);
+    CHECK(d.clear_manual_flag);
+    CHECK(d.trigger_scan);
+  }
+  // Connected channel clears all conflict UI state unconditionally.
+  {
+    const auto d = evaluate_usb_conflict_poll({true, true, false, true, true});
+    CHECK(d.clear_conflicts);
+    CHECK(d.clear_dismissed);
+    CHECK(d.clear_message);
+    CHECK(d.clear_manual_flag);
+    CHECK(!d.trigger_scan);
+  }
+
+  // Vendor scoping checks.
+  UsbConflictInfo adb{"adb.exe", "ADB", "", "", UsbConflictKind::Adb, false, {1}};
+  UsbConflictInfo hdc{"hdc.exe", "HDC", "", "", UsbConflictKind::Hdc, false, {2}};
+  UsbConflictInfo hisuite{"HiSuite.exe", "HiSuite", "", "",
+                          UsbConflictKind::HuaweiAssistant, false, {3}};
+  UsbConflictInfo samsung{"SmartSwitch.exe", "Smart Switch", "", "",
+                          UsbConflictKind::VendorAssistant, false, {4}};
+  UsbConflictInfo scrcpy{"scrcpy.exe", "scrcpy", "", "",
+                         UsbConflictKind::VendorAssistant, false, {5}};
+  const std::vector<UsbConflictInfo> all{adb, hdc, hisuite, samsung, scrcpy};
+
+  // Unscoped (empty busy_vendor_ids) or AOA mode (0x18D1) keeps all entries.
+  CHECK(filter_usb_conflicts_for_busy_devices(all, {}).size() == 5);
+  CHECK(filter_usb_conflicts_for_busy_devices(all, {0x18D1}).size() == 5);
+
+  // Non-Huawei Android busy device (Xiaomi 0x2717) excludes hdc & HiSuite.
+  const auto android_scoped =
+      filter_usb_conflicts_for_busy_devices(all, {0x2717});
+  CHECK(android_scoped.size() == 3);
+  for (const auto& item : android_scoped) {
+    CHECK(item.kind != UsbConflictKind::Hdc);
+    CHECK(item.kind != UsbConflictKind::HuaweiAssistant);
+  }
+
+  // Huawei busy device (0x12D1) keeps hdc, HiSuite, adb, scrcpy; drops SmartSwitch.
+  const auto huawei_scoped =
+      filter_usb_conflicts_for_busy_devices(all, {0x12D1});
+  CHECK(huawei_scoped.size() == 4);
+  for (const auto& item : huawei_scoped) {
+    CHECK(item.process_name != "SmartSwitch.exe");
+  }
+}
+
+void test_w3a_parsec_elevation_retry_guard() {
+  using deskmate::windows::ParsecElevationRetryGuard;
+
+  ParsecElevationRetryGuard guard;
+  const std::int64_t t0 = 1000;
+
+  // Initial attempt starts; concurrent in-flight attempt is suppressed.
+  CHECK(guard.try_begin_attempt(2560, 1600, 120, 0, t0));
+  CHECK(!guard.try_begin_attempt(2560, 1600, 120, 0, t0 + 50));
+  // Unrelated resolution/slot is independent.
+  CHECK(guard.try_begin_attempt(1920, 1080, 60, 1, t0));
+  guard.record_result(1920, 1080, 60, 1, false, t0);
+
+  // Cancelled/failed attempt suppresses rapid auto-retries within cooldown.
+  guard.record_result(2560, 1600, 120, 0, false, t0 + 100);
+  CHECK(!guard.try_begin_attempt(2560, 1600, 120, 0, t0 + 500));
+  CHECK(!guard.try_begin_attempt(
+      2560, 1600, 120, 0,
+      t0 + 100 + ParsecElevationRetryGuard::kFailureCooldownMs - 1));
+
+  // Explicit retry bypasses cooldown immediately.
+  CHECK(guard.try_begin_attempt(2560, 1600, 120, 0, t0 + 500, true));
+  guard.record_result(2560, 1600, 120, 0, false, t0 + 500);
+
+  // After cooldown expires, automatic retry is permitted again (no permanent latch).
+  CHECK(guard.try_begin_attempt(
+      2560, 1600, 120, 0,
+      t0 + 500 + ParsecElevationRetryGuard::kFailureCooldownMs));
+  guard.record_result(
+      2560, 1600, 120, 0, true,
+      t0 + 500 + ParsecElevationRetryGuard::kFailureCooldownMs);
+
+  // After success, auto-retry is suppressed, while explicit retry or reset allows it.
+  CHECK(!guard.try_begin_attempt(
+      2560, 1600, 120, 0,
+      t0 + 1000 + ParsecElevationRetryGuard::kFailureCooldownMs * 2));
+  CHECK(guard.try_begin_attempt(
+      2560, 1600, 120, 0,
+      t0 + 1000 + ParsecElevationRetryGuard::kFailureCooldownMs * 2, true));
+  guard.record_result(2560, 1600, 120, 0, false, t0 + 2000);
+  guard.reset();
+  CHECK(guard.try_begin_attempt(2560, 1600, 120, 0, t0 + 2001));
+}
+
+void test_w3a_mft_reaper_bounds_retries_and_exposes_stats() {
+  using namespace deskmate::windows;
+  using namespace deskmate::windows::capture_detail;
+  using namespace std::chrono_literals;
+
+  // Stuck callback stays actively executing past max_retries=3.
+  auto stuck_life = std::make_shared<MftEventLifecycle>();
+  CHECK(stuck_life->begin([] { return true; }) ==
+        MftEventLifecycle::BeginResult::Started);
+  CHECK(stuck_life->enter_callback() ==
+        MftEventLifecycle::CallbackEntry::Claimed);
+
+  auto stuck_res = std::make_shared<MockMftShutdown>();
+  const std::weak_ptr<MockMftShutdown> stuck_weak = stuck_res;
+  std::atomic<int> stuck_shutdown_calls{0};
+
+  MftReaper reaper(15ms, 2ms, 3);
+  reaper.retire(stuck_life, [stuck_res = std::move(stuck_res),
+                             &stuck_shutdown_calls] {
+    ++stuck_shutdown_calls;
+    stuck_res->run();
+  });
+
+  // Reaper must stop endlessly re-draining after 3 attempts and become idle on queue_.
+  CHECK(reaper.wait_until_idle(1s));
+  const auto after_abandon = reaper.stats();
+  CHECK(after_abandon.pending_count == 0);
+  CHECK(after_abandon.abandoned_count == 1);
+  CHECK(after_abandon.reaped_count == 0);
+  // Safety guarantee: live callback resources must NEVER be force-freed.
+  CHECK(!stuck_weak.expired());
+  CHECK(stuck_shutdown_calls.load() == 0);
+
+  // An already-idle bundle retired afterwards must still reap promptly.
+  auto idle_life = std::make_shared<MftEventLifecycle>();
+  std::atomic<int> idle_shutdown_calls{0};
+  reaper.retire(idle_life, [&] { ++idle_shutdown_calls; });
+  CHECK(reaper.wait_until_idle(1s));
+  CHECK(idle_shutdown_calls.load() == 1);
+  const auto after_idle = reaper.stats();
+  CHECK(after_idle.pending_count == 0);
+  CHECK(after_idle.abandoned_count == 1);
+  CHECK(after_idle.reaped_count == 1);
+
+  // Once the stuck callback finally finishes and exits, subsequent wake-up
+  // reaps it cleanly.
+  CHECK(stuck_life->finish_callback(true, false, false, [] { return true; }) ==
+        MftEventLifecycle::RearmResult::Stopped);
+  stuck_life->exit_callback();
+  auto trigger_life = std::make_shared<MftEventLifecycle>();
+  std::atomic<int> trigger_shutdown_calls{0};
+  reaper.retire(trigger_life, [&] { ++trigger_shutdown_calls; });
+  CHECK(reaper.wait_until_idle(1s));
+  const auto after_recover = reaper.stats();
+  CHECK(after_recover.pending_count == 0);
+  CHECK(after_recover.abandoned_count == 0);
+  CHECK(after_recover.reaped_count == 3);
+  CHECK(stuck_weak.expired());
+  CHECK(stuck_shutdown_calls.load() == 1);
+  CHECK(trigger_shutdown_calls.load() == 1);
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
   if (argc == 2 && std::string_view(argv[1]) == "--strict-dxgi-probe") {
@@ -17233,6 +17506,10 @@ int main(int argc, char** argv) {
   test_w2a_rebind_pause_gate_policy();
   test_w2a_virtual_display_keepalive_join_concurrency();
   test_w2a_updater_work_dir_validation();
+  test_w3a_session_ending_vs_will_sleep();
+  test_w3a_usb_conflict_poll_and_vendor_scoping();
+  test_w3a_parsec_elevation_retry_guard();
+  test_w3a_mft_reaper_bounds_retries_and_exposes_stats();
 
   if (failures != 0) {
     return 1;

@@ -50,7 +50,7 @@
 | B7B-02 | Windows 发布流下载 `llvm-mingw` 无 SHA-256 校验且与远程构建机漂移 | **P1** / 高可信风险 | `.github/workflows/release-windows.yml:57-64`, `scripts/build-windows-remote.sh:28` | 已通过 GitHub Releases API 实测核验并固定 `llvm-mingw-20261215` SHA-256（远程构建机 `20261117` 升级另择维护窗） | 已关闭 |
 | B7B-03 | macOS `UpdateManager.swift` 未校验 HTTP 重定向与 `github.com` 仓库路径前缀 | **P1** / 高可信风险 | `apps/macos-host/Sources/UpdateManager.swift:721,1037-1046,1182-1192` | 已加 `RedirectGuardDelegate`、路径穿越/仓库前缀校验与 18 项安全单测（`macOS test & app-test` 通过） | 已关闭 |
 | B7B-04 | 缺少 Android 正式包 / HarmonyOS HAP / `update-manifest.json` 自动化校验流程 | **P1** / 高可信风险 | `.github/workflows/`, `release-checklist.md` | Phase 6 补齐校验流与发布指引 | 待修复 |
-| P2-汇总 | Wave 2B 已顺带修复 6 项高优 P2：`B5-05`（鸿蒙 HUD `@Builder` 冻结）、`B7A-03`（鸿蒙 HUD `userReduceMotion`）、`B6-06`（Android `VideoDecoder::flush` 竞态）、`B6-09`（`onDestroy` 提前清零 `nativeHandle`）、`B6-10`（`AndroidManifest` `usb.accessory`）、`B7B-07`（8/8 鸿蒙脚本入 CI + APK glob） | **P2** / 见归档 | 剩余 P2 见 [Phase 1 体检归档](audits/phase1-v2.5.2.md) | 进入 Phase 3（连接可靠性与异常恢复）及 Phase 4–6 分批治理 | 进行中 |
+| P2-汇总 | Wave 2B 修复 6 项高优 P2；**Wave 3A 修复 21 项连接与恢复 P2**（`B1-05/08/09/10/11`、`B2-05/09`、`B3-05/06/07`、`B4-07/08/09/10/11`、`B5-06/07/11`、`B6-07/08/11`，覆盖 `#41/#70/#72/#73` 全部代码残余）；其余性能/体验/工程 P2 见 [Phase 1 体检归档](audits/phase1-v2.5.2.md) | **P2** / 见归档 | 见 [Phase 1 体检归档](audits/phase1-v2.5.2.md) | 进入 Phase 4（性能与锁竞争治理）与 Phase 5–6（UI 体验与工程收尾） | 进行中 |
 
 ## 访谈已查证的待办线索
 
@@ -65,7 +65,7 @@
 
 ## 历史回归候选
 
-[#73](https://github.com/SupremacySakura/desk-mate/issues/73) Windows 扩展屏创建失败（残余 `B4-02/03/04/08/10`）、[#72](https://github.com/SupremacySakura/desk-mate/issues/72) 模式切换内存增长（残余 `B4-07` `MftReaper` 无上限重试）、[#71](https://github.com/SupremacySakura/desk-mate/issues/71) UsbDk 影响蓝牙（代码过滤严密，保留真机矩阵验证）、[#70](https://github.com/SupremacySakura/desk-mate/issues/70) 特殊 TEMP 目录闪退（残余 `B4-05/06/11`）、[#41](https://github.com/SupremacySakura/desk-mate/issues/41) ADB 占用误报（残余 `B4-09`）。详情见 [Phase 1 体检归档](audits/phase1-v2.5.2.md)。
+[#73](https://github.com/SupremacySakura/desk-mate/issues/73) Windows 扩展屏创建失败（`B4-02/03/04/08/10` 已在 Wave 2A/3A 修复并过 MSVC + 契约单测，待双显卡/注销真机复测）、[#72](https://github.com/SupremacySakura/desk-mate/issues/72) 模式切换内存增长（`B4-07` `MftReaper` 上限与诊断已在 Wave 3A 修复，待长稳复测）、[#71](https://github.com/SupremacySakura/desk-mate/issues/71) UsbDk 影响蓝牙（代码过滤严密，保留真机矩阵验证）、[#70](https://github.com/SupremacySakura/desk-mate/issues/70) 特殊 TEMP 目录闪退（`B4-05/06/11` 已在 Wave 2A/3A 全部修复并过 MSVC/`wdi-bind.exe` 编验）、[#41](https://github.com/SupremacySakura/desk-mate/issues/41) ADB 占用误报（`B4-09` 已在 Wave 3A 修复并补契约单测）。详情见 [Phase 1 体检归档](audits/phase1-v2.5.2.md)。
 
 后续只将它们作为针对性回归候选，先在当前版本按原始环境或等价条件检查。复现失败也要记录版本、环境和覆盖边界。
 

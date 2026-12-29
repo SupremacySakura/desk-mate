@@ -1469,6 +1469,7 @@ void HostController::resolve_usb_conflicts() {
     std::lock_guard lock(mutex_);
     usb_conflicts_resolving_ = false;
     usb_conflicts_.clear();
+    usb_conflicts_manual_scan_ = false;
     usb_conflicts_message_ = "当前未检测到冲突进程。";
     return;
   }
@@ -1490,6 +1491,8 @@ void HostController::resolve_usb_conflicts() {
       std::lock_guard lock(owner->mutex_);
       owner->usb_conflicts_resolving_ = false;
       owner->usb_conflicts_ = std::move(refreshed);
+      owner->usb_conflicts_manual_scan_ =
+          owner->usb_conflicts_manual_scan_ && !owner->usb_conflicts_.empty();
       owner->usb_conflicts_message_ = res.message;
       owner->last_conflict_scan_at_ = std::chrono::steady_clock::now();
     }
@@ -1508,6 +1511,7 @@ void HostController::scan_usb_conflicts_now() {
   std::lock_guard lock(mutex_);
   usb_conflicts_ = std::move(detected);
   usb_conflicts_dismissed_ = false;
+  usb_conflicts_manual_scan_ = true;
   last_conflict_scan_at_ = std::chrono::steady_clock::now();
   if (usb_conflicts_.empty()) {
     usb_conflicts_message_ = "未检测到 adb / hdc / 手机助手等冲突进程。";
@@ -1519,6 +1523,7 @@ void HostController::scan_usb_conflicts_now() {
 void HostController::dismiss_usb_conflicts() {
   std::lock_guard lock(mutex_);
   usb_conflicts_dismissed_ = true;
+  usb_conflicts_manual_scan_ = false;
   usb_conflicts_message_.clear();
 }
 
@@ -2522,7 +2527,9 @@ void HostController::handle_host_event(deskmate::protocol::HostEvent event) {
     }
   }
   for (auto& ch : list) {
-    (void)ch->session->handle_host_event(event);
+    if (ch->session != nullptr) {
+      (void)ch->session->handle_host_event(event);
+    }
     if (event == deskmate::protocol::HostEvent::WillSleep) {
       if (ch->injector != nullptr) {
         std::lock_guard ilock(ch->injector_mutex);
@@ -2537,6 +2544,93 @@ void HostController::handle_host_event(deskmate::protocol::HostEvent event) {
     }
     wake_channel(ch);
   }
+}
+
+void HostController::handle_host_system_event(HostSystemEvent event) {
+  if (event == HostSystemEvent::SessionEnding) {
+    handle_session_ending();
+    return;
+  }
+  handle_host_event(deskmate::protocol::HostEvent::WillSleep);
+}
+
+void HostController::handle_session_ending() {
+  const auto policy =
+      evaluate_host_system_event_policy(HostSystemEvent::SessionEnding);
+  append_log("[system] Windows 会话即将结束，停止采集/音频并销毁虚拟显示器");
+  system_sleeping_.store(true, std::memory_order_release);
+  window_snapback_.cancel_all();
+
+  std::unique_ptr<CaptureEncoder> dry_cap;
+  std::vector<std::shared_ptr<LinkChannel>> targets;
+  {
+    std::lock_guard lock(mutex_);
+    sleep_started_at_ = {};
+    dry_cap = std::move(dry_run_capture_);
+    for (auto& [id, ch] : channels_) {
+      (void)id;
+      targets.push_back(ch);
+    }
+    for (auto& ch : standby_channels_) {
+      targets.push_back(ch);
+    }
+  }
+  for (const auto& ch : targets) {
+    if (ch == nullptr) {
+      continue;
+    }
+    ch->stop_requested.store(true, std::memory_order_release);
+    ch->capture_sync.request_stop();
+    if (ch->owns_virtual_display &&
+        ch->capture_work_mode ==
+            deskmate::protocol::WorkMode::ExtendedDisplay) {
+      capture_snapback_before_destroy_unlocked(ch);
+    }
+  }
+  if (policy.stop_audio_and_mic) {
+    stop_audio_capture();
+    clear_all_mic_ownership(true);
+  }
+  if (dry_cap != nullptr) {
+    dry_cap->stop();
+  }
+  for (auto& ch : targets) {
+    if (ch == nullptr) {
+      continue;
+    }
+    ch->capture_sync.stop_and_join();
+    if (policy.stop_captures) {
+      stop_capture_for_channel(ch);
+    }
+    if (policy.forward_will_sleep && ch->session != nullptr) {
+      (void)ch->session->handle_host_event(
+          deskmate::protocol::HostEvent::WillSleep);
+    }
+    if (ch->injector != nullptr) {
+      std::lock_guard ilock(ch->injector_mutex);
+      ch->injector->reset();
+    }
+    {
+      std::lock_guard wlock(ch->wake_mutex);
+      ch->wakeup = true;
+    }
+    wake_channel(ch);
+  }
+  if (policy.destroy_virtual_displays) {
+    std::string vdd_log;
+    vdd_.destroy_all(vdd_log);
+    if (!vdd_log.empty()) {
+      append_log(vdd_log);
+    }
+    std::lock_guard lock(mutex_);
+    for (auto& ch : targets) {
+      if (ch != nullptr) {
+        ch->owns_virtual_display = false;
+      }
+    }
+  }
+  invalidate_vdd_status();
+  update_power_assertion();
 }
 
 void HostController::handle_screen_lock_changed(bool locked) {

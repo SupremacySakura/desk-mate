@@ -34,7 +34,7 @@ final class BackgroundAudioKeeper {
             return;
         }
         if (plan == null || !plan.active) {
-            if (!desiredActive && !serviceStarted) {
+            if (!desiredActive && !serviceStarted && !BackgroundAudioService.isServiceActive()) {
                 return;
             }
             desiredActive = false;
@@ -43,7 +43,7 @@ final class BackgroundAudioKeeper {
             lastTitle = "";
             lastText = "";
             lastChannelLabel = "";
-            if (serviceStarted) {
+            if (serviceStarted || BackgroundAudioService.isServiceActive()) {
                 BackgroundAudioService.stop(context);
                 serviceStarted = false;
             }
@@ -56,14 +56,29 @@ final class BackgroundAudioKeeper {
         final String nextText = plan.text != null ? plan.text : "";
         final String nextChannel = plan.channelLabel != null ? plan.channelLabel : "USB";
 
+        final boolean serviceRunningOrPending =
+            BackgroundAudioService.isServiceActive() || BackgroundAudioService.isStartPending();
+        final boolean mediaActualOrPending =
+            BackgroundAudioService.isMediaSessionActive() || BackgroundAudioService.isStartPending();
+        final boolean typeMatches =
+            BackgroundAudioService.isStartPending()
+                || BackgroundAudioService.getActiveServiceType() == nextMask;
+
         if (desiredActive
                 && serviceStarted
+                && serviceRunningOrPending
+                && (!nextMedia || mediaActualOrPending)
+                && typeMatches
                 && desiredServiceTypeMask == nextMask
                 && desiredMediaSessionWanted == nextMedia
                 && nextTitle.equals(lastTitle)
                 && nextText.equals(lastText)
                 && nextChannel.equals(lastChannelLabel)) {
             return;
+        }
+
+        if (!serviceRunningOrPending) {
+            serviceStarted = false;
         }
 
         desiredActive = true;

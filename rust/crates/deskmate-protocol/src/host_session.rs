@@ -55,6 +55,8 @@ struct PendingClockRequest {
 
 const K_MAX_QUEUED_TOUCH_BAR_MESSAGES: usize = 64;
 
+const K_MAX_RECONFIGURATION_COMMIT_RETRIES: u32 = 12;
+
 /// Host-side session driving handshake, liveness, reconfiguration, pause/resume,
 /// recovery IDR, and extension control messages.
 pub struct HostSession<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> {
@@ -107,6 +109,7 @@ pub struct HostSession<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> {
     resume_required: bool,
     pause_after_reconfiguration: bool,
     reconfiguration_ack_retry_ns: Option<u64>,
+    reconfiguration_ack_retries: u32,
     retired_config_ids: BTreeSet<u32>,
     retired_video_stream_ids: BTreeSet<u32>,
     next_input_rx_seq: u64,
@@ -181,6 +184,7 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
             resume_required: false,
             pause_after_reconfiguration: false,
             reconfiguration_ack_retry_ns: None,
+            reconfiguration_ack_retries: 0,
             retired_config_ids: BTreeSet::new(),
             retired_video_stream_ids: BTreeSet::new(),
             next_input_rx_seq: 0,
@@ -715,7 +719,7 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
             .transition(SessionState::Stopping, None, self.clock.now_ns());
         self.core.end_liveness();
         self.pause_deadline_ns = None;
-        self.reconfiguration_ack_retry_ns = None;
+        self.clear_reconfiguration_commit_retry();
         self.set_capture_intent(false);
         self.set_input_intent(false);
         self.scheduler.begin_stopping();
@@ -739,7 +743,7 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
             self.pending_profile = None;
             self.resuming = false;
         }
-        self.reconfiguration_ack_retry_ns = None;
+        self.clear_reconfiguration_commit_retry();
         self.destroy_extended_display();
         self.received_uplink_audio_frames.clear();
         self.core.clear_clipboard_state();
@@ -806,7 +810,7 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
         self.pending_config_id = Some(config_id);
         self.pending_video_stream_id = Some(video_stream_id);
         self.scheduler.clear_started_video_streams();
-        self.reconfiguration_ack_retry_ns = None;
+        self.clear_reconfiguration_commit_retry();
         self.last_attempt_profile = Some(profile);
         self.last_attempt_video_stream_id = video_stream_id;
         self.resuming = true;
@@ -891,7 +895,7 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
         self.pending_config_id = Some(config_id);
         self.pending_video_stream_id = Some(video_stream_id);
         self.scheduler.clear_started_video_streams();
-        self.reconfiguration_ack_retry_ns = None;
+        self.clear_reconfiguration_commit_retry();
         self.last_attempt_profile = Some(profile);
         self.last_attempt_video_stream_id = video_stream_id;
         self.resuming = false;
@@ -1294,7 +1298,7 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
         }
         self.core.end_liveness();
         self.pause_deadline_ns = None;
-        self.reconfiguration_ack_retry_ns = None;
+        self.clear_reconfiguration_commit_retry();
         self.set_capture_intent(false);
         self.set_input_intent(false);
         self.received_uplink_audio_frames.clear();
@@ -1921,6 +1925,7 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
         if let Some(ref mut r) = self.reconfiguration {
             r.phase = ReconfigurationPhase::AwaitingCommitted;
         }
+        self.clear_reconfiguration_commit_retry();
         let cfg_id = self.pending_config_id.unwrap();
         let stream_id = self.pending_video_stream_id.unwrap();
         self.queue_control(
@@ -2001,7 +2006,7 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
             self.pending_config_id = None;
             self.pending_video_stream_id = None;
             self.pending_profile = None;
-            self.reconfiguration_ack_retry_ns = None;
+            self.clear_reconfiguration_commit_retry();
             return;
         }
 
@@ -2019,13 +2024,35 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
             r.phase = ReconfigurationPhase::AwaitingFirstIdr;
         }
         self.sent_initial_idr = false;
-        self.core
-            .transition(SessionState::Reconfiguring, None, self.clock.now_ns());
+        // Wait up to 2x the device IDR timeout before aborting unilaterally so
+        // the device's own InitialIdrTimeout rollback arrives first in the normal case,
+        // while still bounding AwaitingFirstIdr if the peer only sends Heartbeats.
+        let base_idr_timeout_ns = if self.config.limits.initial_idr_timeout_ns != 0 {
+            self.config.limits.initial_idr_timeout_ns
+        } else {
+            self.config.limits.stage_timeout_ns
+        };
+        self.core.transition_with_timeout(
+            SessionState::Reconfiguring,
+            SessionFailure::InitialIdrTimeout,
+            base_idr_timeout_ns.saturating_mul(2),
+            self.clock.now_ns(),
+        );
+        self.clear_reconfiguration_commit_retry();
         self.schedule_reconfiguration_commit_retry();
         self.refresh_states();
     }
 
+    fn clear_reconfiguration_commit_retry(&mut self) {
+        self.reconfiguration_ack_retry_ns = None;
+        self.reconfiguration_ack_retries = 0;
+    }
+
     fn schedule_reconfiguration_commit_retry(&mut self) {
+        if self.reconfiguration_ack_retries >= K_MAX_RECONFIGURATION_COMMIT_RETRIES {
+            self.reconfiguration_ack_retry_ns = None;
+            return;
+        }
         let retry_ns = self.config.scheduler.recovery_retry_ns.max(1);
         self.reconfiguration_ack_retry_ns = Some(self.clock.now_ns().saturating_add(retry_ns));
     }
@@ -2051,12 +2078,17 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
         if self.clock.now_ns() < retry_at {
             return;
         }
+        if self.reconfiguration_ack_retries >= K_MAX_RECONFIGURATION_COMMIT_RETRIES {
+            self.reconfiguration_ack_retry_ns = None;
+            return;
+        }
+        self.reconfiguration_ack_retries += 1;
         self.queue_control(ControlOpcode::StreamCommit, 0, cfg_id, write_u32(sid), sid);
         self.schedule_reconfiguration_commit_retry();
     }
 
     fn abort_reconfiguration(&mut self, failure: SessionFailure, notify_peer: bool) {
-        self.reconfiguration_ack_retry_ns = None;
+        self.clear_reconfiguration_commit_retry();
         let Some(failed_config_id) = self.pending_config_id.take() else {
             if self.core.state() != SessionState::Failed {
                 self.fail_with(failure, false);
@@ -2301,5 +2333,227 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
             };
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::{IoResult, ManualClock};
+    use crate::protocol::{
+        decode_control_payload, decode_header, encode_capabilities, encode_control_payload,
+        encode_header, encode_stream_profile, CapabilitySet, DisplayResolution, MessageType,
+        PixelFormat, VideoEncoder, K_WIRE_HEADER_SIZE,
+    };
+    use crate::session::NoopHostBoundary;
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct ScriptedIo {
+        inbound: VecDeque<u8>,
+        outbound: Vec<u8>,
+    }
+
+    impl ScriptedIo {
+        fn push_control(&mut self, opcode: ControlOpcode, cfg_id: u32, sid: u32, body: Vec<u8>) {
+            let proto_rev = if matches!(
+                opcode,
+                ControlOpcode::ClientHello | ControlOpcode::StreamPrepare
+            ) {
+                1
+            } else {
+                0
+            };
+            let payload = encode_control_payload(&ControlMessage {
+                opcode,
+                proto_rev,
+                config_id: cfg_id,
+                body,
+            })
+            .unwrap();
+            let hdr = encode_header(&Header {
+                msg_type: MessageType::Control as u8,
+                flags: 0,
+                video_stream_id: sid,
+                seq: 0,
+                fragment_index: 0,
+                fragment_total: 1,
+                session_nonce: 0xaabb_ccdd,
+                payload_len: payload.len() as u32,
+                ..Header::default()
+            });
+            self.inbound.extend(hdr);
+            self.inbound.extend(payload);
+        }
+
+        fn drain_outbound_controls(&mut self) -> Vec<(Header, ControlMessage)> {
+            let mut out = Vec::new();
+            let mut offset = 0;
+            while offset + K_WIRE_HEADER_SIZE <= self.outbound.len() {
+                let Ok(hdr) = decode_header(&self.outbound[offset..offset + K_WIRE_HEADER_SIZE])
+                else {
+                    break;
+                };
+                let total = K_WIRE_HEADER_SIZE + hdr.payload_len as usize;
+                if offset + total > self.outbound.len() {
+                    break;
+                }
+                if hdr.msg_type == MessageType::Control as u8 {
+                    let payload = &self.outbound[offset + K_WIRE_HEADER_SIZE..offset + total];
+                    if let Ok(msg) = decode_control_payload(payload) {
+                        out.push((hdr, msg));
+                    }
+                }
+                offset += total;
+            }
+            self.outbound.drain(..offset);
+            out
+        }
+    }
+
+    impl ByteIo for ScriptedIo {
+        fn read(&mut self, destination: &mut [u8]) -> IoResult {
+            if self.inbound.is_empty() {
+                return IoResult::would_block();
+            }
+            let n = destination.len().min(self.inbound.len());
+            for dst in &mut destination[..n] {
+                *dst = self.inbound.pop_front().unwrap();
+            }
+            IoResult::ok(n)
+        }
+
+        fn write(&mut self, source: &[u8]) -> IoResult {
+            self.outbound.extend_from_slice(source);
+            IoResult::ok(source.len())
+        }
+    }
+
+    fn base_profile(width: u16, height: u16) -> StreamProfile {
+        StreamProfile {
+            encoder: VideoEncoder::H264,
+            pixel_format: PixelFormat::Nv12,
+            resolution: DisplayResolution {
+                width,
+                height,
+                refresh_hz: 60,
+            },
+        }
+    }
+
+    #[test]
+    fn awaiting_first_idr_reconfiguration_times_out_and_caps_commit_retries() {
+        let clock = Arc::new(ManualClock::default());
+        let profile1 = base_profile(1280, 720);
+        let profile2 = base_profile(1920, 1080);
+        let caps = CapabilitySet {
+            encoders: vec![VideoEncoder::H264],
+            pixel_formats: vec![PixelFormat::Nv12],
+            resolutions: vec![profile1.resolution, profile2.resolution],
+        };
+        let mut config = HostSessionConfig {
+            capabilities: caps.clone(),
+            video_stream_id: 1,
+            initial_config_id: 1,
+            ..HostSessionConfig::default()
+        };
+        config.limits.stage_timeout_ns = 1_000_000_000;
+        config.limits.initial_idr_timeout_ns = 1_000_000_000;
+        config.scheduler.recovery_retry_ns = 50_000_000;
+
+        let mut host = HostSession::new(
+            ScriptedIo::default(),
+            Arc::clone(&clock),
+            config,
+            NoopHostBoundary,
+        );
+        host.start();
+        host.io.push_control(
+            ControlOpcode::ClientHello,
+            0,
+            0,
+            encode_capabilities(&caps).unwrap(),
+        );
+        host.pump();
+        host.io.drain_outbound_controls();
+
+        // Complete initial StreamReady / StreamCommitted / first IDR flow.
+        host.io.push_control(
+            ControlOpcode::StreamReady,
+            1,
+            0,
+            encode_stream_profile(&profile1).unwrap(),
+        );
+        host.pump();
+        host.io
+            .push_control(ControlOpcode::StreamCommitted, 1, 1, write_u32(1));
+        host.pump();
+        assert_eq!(
+            host.send_video_frame(&[0xAA; 16], 1_000, true),
+            VideoSendStatus::Sent
+        );
+        host.pump();
+        assert_eq!(host.state(), SessionState::Streaming);
+        host.io.drain_outbound_controls();
+
+        // Start reconfiguration and advance into AwaitingFirstIdr (stage-1 ACK only).
+        assert_eq!(host.reconfigure(profile2, 2, 2), SessionCommandStatus::Ok);
+        host.pump();
+        host.io.push_control(
+            ControlOpcode::StreamReady,
+            2,
+            0,
+            encode_stream_profile(&profile2).unwrap(),
+        );
+        host.pump();
+        host.io
+            .push_control(ControlOpcode::StreamCommitted, 2, 2, write_u32(2));
+        host.pump();
+        assert_eq!(host.state(), SessionState::Reconfiguring);
+        assert_eq!(
+            host.reconfiguration().map(|r| r.phase),
+            Some(ReconfigurationPhase::AwaitingFirstIdr)
+        );
+        // Drain initial StreamCommit so we count only retries.
+        let _ = host.io.drain_outbound_controls();
+
+        let mut commit_retries = 0usize;
+        let mut timed_out = false;
+        for step in 1..=50 {
+            clock.advance_ns(50_000_000);
+            // Peer stays alive with heartbeats but never sends stage-2 StreamCommitted ACK.
+            host.io
+                .push_control(ControlOpcode::Heartbeat, 0, 0, Vec::new());
+            host.pump();
+            for (_, msg) in host.io.drain_outbound_controls() {
+                if msg.opcode == ControlOpcode::StreamCommit {
+                    commit_retries += 1;
+                }
+            }
+            if step == 20 {
+                // At 1x initial_idr_timeout_ns (1s), host must still be waiting for device rollback.
+                assert_eq!(host.state(), SessionState::Reconfiguring);
+            }
+            if host.state() == SessionState::Streaming {
+                timed_out = true;
+                break;
+            }
+        }
+        assert!(
+            timed_out,
+            "reconfiguration should abort back to Streaming on timeout"
+        );
+        assert!(
+            commit_retries <= K_MAX_RECONFIGURATION_COMMIT_RETRIES as usize,
+            "commit retries must be capped, got {commit_retries}"
+        );
+        assert_eq!(
+            host.reconfiguration().map(|r| (r.phase, r.failure)),
+            Some((
+                ReconfigurationPhase::Failed,
+                Some(SessionFailure::InitialIdrTimeout)
+            ))
+        );
     }
 }

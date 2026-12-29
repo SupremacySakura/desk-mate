@@ -245,6 +245,9 @@ using MonotonicClockMsFn = std::function<std::int64_t()>;
     std::string_view hardware_or_instance_id) noexcept;
 [[nodiscard]] std::string format_usb_conflict_names(
     const std::vector<UsbConflictInfo>& conflicts);
+[[nodiscard]] std::vector<UsbConflictInfo> filter_usb_conflicts_for_busy_devices(
+    const std::vector<UsbConflictInfo>& conflicts,
+    const std::vector<std::uint16_t>& busy_vendor_ids);
 
 // Windows USB conflict scanning & graceful stopping.
 [[nodiscard]] std::vector<UsbConflictInfo> scan_usb_conflicts();

@@ -64,6 +64,7 @@ MAIN_SOURCES=(
   ConnectionDiagnostics.java
   ClipboardSyncHelper.java
   UsbAutoLaunchPolicy.java
+  UsbPermissionTimeoutPolicy.java
   MicSessionGate.java
   HdrDisplayPolicy.java
   TouchBarCustomScenes.java

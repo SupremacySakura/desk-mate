@@ -48,6 +48,59 @@ struct HostOptions {
   bool headless{false};
 };
 
+// Windows host lifecycle event distinguishing transient sleep/hibernate from
+// terminal session shutdown (WM_ENDSESSION) that must tear down virtual displays.
+enum class HostSystemEvent {
+  WillSleep,
+  SessionEnding,
+};
+
+struct HostSystemEventPolicy {
+  bool destroy_virtual_displays{false};
+  bool stop_captures{false};
+  bool stop_audio_and_mic{false};
+  bool forward_will_sleep{false};
+  bool preserve_sleep_resume_state{false};
+};
+
+[[nodiscard]] constexpr HostSystemEventPolicy evaluate_host_system_event_policy(
+    HostSystemEvent event) noexcept {
+  if (event == HostSystemEvent::SessionEnding) {
+    return {true, true, true, true, false};
+  }
+  return {false, false, true, true, true};
+}
+
+struct UsbConflictPollInput {
+  bool has_channels{false};
+  bool port_busy_now{false};
+  bool scanned_empty{true};
+  bool manual_scan_active{false};
+  bool conflict_scan_due{false};
+};
+
+struct UsbConflictPollDecision {
+  bool clear_conflicts{false};
+  bool clear_dismissed{false};
+  bool clear_message{false};
+  bool clear_manual_flag{false};
+  bool trigger_scan{false};
+};
+
+[[nodiscard]] constexpr UsbConflictPollDecision evaluate_usb_conflict_poll(
+    const UsbConflictPollInput& in) noexcept {
+  if (in.has_channels) {
+    return {true, true, true, true, false};
+  }
+  if (in.port_busy_now) {
+    return {false, false, false, true, in.conflict_scan_due};
+  }
+  if (!in.manual_scan_active) {
+    return {true, true, false, false, false};
+  }
+  return {false, false, false, false, false};
+}
+
 class HostController {
  public:
   explicit HostController(HostOptions options = {},
@@ -124,6 +177,8 @@ class HostController {
   void retry();
   void notify_device_change();
   void handle_host_event(deskmate::protocol::HostEvent event);
+  void handle_host_system_event(HostSystemEvent event);
+  void handle_session_ending();
   void handle_screen_lock_changed(bool locked);
   void handle_system_resume();
   void notify_system_resume();
@@ -630,6 +685,7 @@ class HostController {
   std::vector<UsbConflictInfo> usb_conflicts_;
   bool usb_conflicts_resolving_{false};
   bool usb_conflicts_dismissed_{false};
+  bool usb_conflicts_manual_scan_{false};
   std::string usb_conflicts_message_;
   std::chrono::steady_clock::time_point last_conflict_scan_at_{};
   std::chrono::steady_clock::time_point waiting_since_{};

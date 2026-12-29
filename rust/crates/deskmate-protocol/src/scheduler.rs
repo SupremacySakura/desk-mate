@@ -1015,6 +1015,7 @@ pub struct HostSendScheduler<C: MonotonicClock> {
     observation_state: Arc<ObservationState>,
     recovery_diag: Arc<RecoveryDiagState>,
     last_recovery_id: u32,
+    last_local_mode_recovery_id: u32,
     started_video_streams: Vec<u32>,
     stopping: bool,
 }
@@ -1038,6 +1039,7 @@ impl<C: MonotonicClock> HostSendScheduler<C> {
             observation_state: Arc::new(ObservationState::new()),
             recovery_diag: Arc::new(RecoveryDiagState::new()),
             last_recovery_id: 0,
+            last_local_mode_recovery_id: 0,
             started_video_streams: Vec::new(),
             stopping: false,
         }
@@ -1173,10 +1175,11 @@ impl<C: MonotonicClock> HostSendScheduler<C> {
         if self.stopping {
             return;
         }
-        let mut next_low = (self.last_recovery_id & 0x7FFF_FFFF).wrapping_add(1);
-        if next_low == 0 || next_low == K_LOCAL_MODE_RECOVERY_BIT {
+        let mut next_low = (self.last_local_mode_recovery_id & 0x7FFF_FFFF).wrapping_add(1);
+        if next_low == 0 || (next_low & K_LOCAL_MODE_RECOVERY_BIT) != 0 {
             next_low = 1;
         }
+        self.last_local_mode_recovery_id = next_low;
         self.request_idr_with_id(
             K_LOCAL_MODE_RECOVERY_BIT | next_low,
             IdrRequestReason::LocalModeRecovery,
@@ -1524,7 +1527,14 @@ impl<C: MonotonicClock> HostSendScheduler<C> {
             return;
         }
         let now = self.clock.now_ns();
-        self.last_recovery_id = self.last_recovery_id.max(recovery_id);
+        if (recovery_id & K_LOCAL_MODE_RECOVERY_BIT) != 0 {
+            let low = recovery_id & 0x7FFF_FFFF;
+            if low != 0 {
+                self.last_local_mode_recovery_id = self.last_local_mode_recovery_id.max(low);
+            }
+        } else {
+            self.last_recovery_id = self.last_recovery_id.max(recovery_id);
+        }
         self.idr_request = Some(SchedulerIdrRequest {
             recovery_id,
             reason,
@@ -1640,12 +1650,13 @@ impl<C: MonotonicClock> HostSendScheduler<C> {
         if self.idr_request.is_some() {
             return;
         }
-        self.last_recovery_id = self.last_recovery_id.wrapping_add(1);
-        if self.last_recovery_id == 0 {
-            self.last_recovery_id = 1;
+        let mut next = (self.last_recovery_id & 0x7FFF_FFFF).wrapping_add(1);
+        if next == 0 || (next & K_LOCAL_MODE_RECOVERY_BIT) != 0 {
+            next = 1;
         }
+        self.last_recovery_id = next;
         let now = self.clock.now_ns();
-        let rid = self.last_recovery_id;
+        let rid = next;
         self.idr_request = Some(SchedulerIdrRequest {
             recovery_id: rid,
             reason,
@@ -1791,5 +1802,28 @@ mod tests {
             scheduler.priority.back().unwrap(),
             &(total - 1).to_le_bytes()
         );
+    }
+
+    #[test]
+    fn congestion_recovery_does_not_inherit_local_mode_recovery_bit() {
+        let mut scheduler =
+            HostSendScheduler::new(SteadyClock::new(), SendSchedulerConfig::default());
+
+        scheduler.request_idr_local_mode_recovery();
+        let local_req = scheduler.idr_request().expect("local mode request");
+        assert_ne!(local_req.recovery_id & K_LOCAL_MODE_RECOVERY_BIT, 0);
+        assert!(scheduler.acknowledge_external_idr(local_req.recovery_id));
+        assert!(scheduler.idr_request().is_none());
+
+        scheduler.request_recovery(IdrRequestReason::Congestion);
+        let cong_req = scheduler.idr_request().expect("congestion request");
+        assert_eq!(cong_req.recovery_id & K_LOCAL_MODE_RECOVERY_BIT, 0);
+        assert_eq!(cong_req.recovery_id, 1);
+
+        // A subsequent local-mode recovery continues monotonically inside its own namespace.
+        assert!(scheduler.acknowledge_external_idr(cong_req.recovery_id));
+        scheduler.request_idr_local_mode_recovery();
+        let local_req2 = scheduler.idr_request().expect("second local mode request");
+        assert_eq!(local_req2.recovery_id, K_LOCAL_MODE_RECOVERY_BIT | 2);
     }
 }

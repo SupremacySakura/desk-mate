@@ -92,7 +92,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
       return TRUE;
     case WM_ENDSESSION:
       if (wp) {
-        controller->handle_host_event(protocol::HostEvent::WillSleep);
+        controller->handle_host_system_event(
+            windows::HostSystemEvent::SessionEnding);
         PostQuitMessage(0);
       }
       return 0;

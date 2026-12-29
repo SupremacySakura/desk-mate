@@ -165,6 +165,11 @@ function runIndexMapping(fn, parsed, ctxOverrides) {{
     lanSessionActive: false,
     currentWorkMode: 1,
     fps: 0,
+    displaySurfaceGeneration: 0,
+    lastSurfaceAttached: false,
+    displayTransition: {{
+      onSurfaceGenerationChanged: function() {{}}
+    }},
     displayRecoveryWatchdog: {{
       evaluateRenderDead: function(sample) {{
         captured = sample;

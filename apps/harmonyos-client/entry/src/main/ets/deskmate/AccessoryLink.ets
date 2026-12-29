@@ -36,6 +36,7 @@ export class AccessoryLink {
   private handle: usbManager.USBAccessoryHandle | undefined = undefined;
   private pollTimer: number = -1;
   private usbEventSubscriber: commonEventManager.CommonEventSubscriber | undefined = undefined;
+  private subscribeGeneration: number = 0;
   private busy: boolean = false;
   private authGeneration: number = 0;
   private awaitingPermissionDialog: boolean = false;
@@ -67,6 +68,7 @@ export class AccessoryLink {
     if (this.usbEventSubscriber !== undefined) {
       return;
     }
+    const gen: number = this.subscribeGeneration;
     try {
       const subscribeInfo: commonEventManager.CommonEventSubscribeInfo = {
         events: [
@@ -75,7 +77,7 @@ export class AccessoryLink {
         ]
       };
       commonEventManager.createSubscriber(subscribeInfo).then((subscriber: commonEventManager.CommonEventSubscriber) => {
-        if (this.disposed) {
+        if (this.disposed || gen !== this.subscribeGeneration || this.usbEventSubscriber !== undefined) {
           return;
         }
         this.usbEventSubscriber = subscriber;
@@ -83,7 +85,7 @@ export class AccessoryLink {
           if (err !== undefined && err !== null && err.code !== 0) {
             return;
           }
-          if (this.disposed) {
+          if (this.disposed || gen !== this.subscribeGeneration) {
             return;
           }
           if (data.event === commonEventManager.Support.COMMON_EVENT_USB_ACCESSORY_ATTACHED) {
@@ -180,6 +182,7 @@ export class AccessoryLink {
     }
     this.disposed = false;
     this.pendingDisconnect = false;
+    this.subscribeGeneration += 1;
     this.subscribeUsbCommonEvents();
     this.pollTimer = setInterval(() => {
       this.tick();
@@ -189,6 +192,7 @@ export class AccessoryLink {
 
   stop(): void {
     this.disposed = true;
+    this.subscribeGeneration += 1;
     this.pendingReconnect = false;
     this.pendingDisconnect = false;
     this.unsubscribeUsbCommonEvents();

@@ -422,6 +422,44 @@ std::string format_usb_conflict_names(
   return out;
 }
 
+std::vector<UsbConflictInfo> filter_usb_conflicts_for_busy_devices(
+    const std::vector<UsbConflictInfo>& conflicts,
+    const std::vector<std::uint16_t>& busy_vendor_ids) {
+  if (conflicts.empty() || busy_vendor_ids.empty()) {
+    return conflicts;
+  }
+  bool has_aoa_or_unknown = false;
+  bool has_huawei = false;
+  bool has_non_huawei = false;
+  for (std::uint16_t vid : busy_vendor_ids) {
+    if (vid == 0 || vid == 0x18D1) {
+      has_aoa_or_unknown = true;
+    } else if (vid == deskmate::platform::kHdcVendorId) {
+      has_huawei = true;
+    } else {
+      has_non_huawei = true;
+    }
+  }
+  if (has_aoa_or_unknown) {
+    return conflicts;
+  }
+  std::vector<UsbConflictInfo> out;
+  out.reserve(conflicts.size());
+  for (const auto& info : conflicts) {
+    const std::string low = to_lower_ascii(info.process_name);
+    if (!has_huawei && (info.kind == UsbConflictKind::Hdc ||
+                        info.kind == UsbConflictKind::HuaweiAssistant)) {
+      continue;
+    }
+    if (!has_non_huawei && info.kind == UsbConflictKind::VendorAssistant &&
+        low != "scrcpy.exe") {
+      continue;
+    }
+    out.push_back(info);
+  }
+  return out;
+}
+
 std::vector<UsbConflictInfo> scan_usb_conflicts() {
   std::vector<UsbConflictInfo> results;
 #ifdef _WIN32

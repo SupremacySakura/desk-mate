@@ -167,6 +167,7 @@ where
         return false;
     }
     let _ = shared.clear_transient_session_state();
+    shared.stop_native_mic();
     true
 }
 
@@ -1162,7 +1163,25 @@ where
             let mic = self.mic.lock().unwrap_or_else(|e| e.into_inner());
             mic.ring.clear();
         }
+        {
+            let mut touch = self.touch.lock().unwrap_or_else(|e| e.into_inner());
+            touch.reset();
+        }
         next_epoch
+    }
+
+    fn stop_native_mic(&self) {
+        {
+            let mut mic = self.mic.lock().unwrap_or_else(|e| e.into_inner());
+            mic.running.store(false, Ordering::Release);
+            mic.callback_token.fetch_add(1, Ordering::AcqRel);
+            mic.capturer.close_mic();
+            mic.ring.clear();
+            mic.set_rms(0.0);
+        }
+        let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        snap.mic_active = false;
+        snap.mic_rms_level = 0.0;
     }
 
     fn push_inbound_clipboard(&self, text: &str) {
@@ -2499,19 +2518,7 @@ where
     }
 
     pub fn stop_native_mic(&self) {
-        let mut mic = self.shared.mic.lock().unwrap_or_else(|e| e.into_inner());
-        mic.running.store(false, Ordering::Release);
-        mic.callback_token.fetch_add(1, Ordering::AcqRel);
-        mic.capturer.close_mic();
-        mic.ring.clear();
-        mic.set_rms(0.0);
-        let mut snap = self
-            .shared
-            .snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        snap.mic_active = false;
-        snap.mic_rms_level = 0.0;
+        self.shared.stop_native_mic();
     }
 
     pub fn set_native_mic_local_muted(&self, muted: bool) {
@@ -3750,6 +3757,7 @@ fn usb_worker_main<V, A, M>(
                 break 'session;
             }
             let _ = shared.clear_transient_session_state();
+            shared.stop_native_mic();
             {
                 let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 snap.state = "disconnected".to_owned();
@@ -4067,6 +4075,38 @@ fn lan_worker_main<V, A, M>(
         let mut session = match connector.connect(&cur_options, &cancel, media) {
             Ok(s) => s,
             Err(err) => {
+                let stop_req = cancel.load(Ordering::Acquire)
+                    || shared.lan_stop_requested.load(Ordering::Acquire)
+                    || shared.stop_requested.load(Ordering::Acquire)
+                    || !is_lan_current(&shared, worker_gen);
+                if auto_reconnect_attempts > 0
+                    && !stop_req
+                    && auto_reconnect_attempts < LAN_AUTO_RECONNECT_MAX_ATTEMPTS
+                {
+                    auto_reconnect_attempts += 1;
+                    let now_ns = shared.clock.now_ns_val();
+                    shared
+                        .diag
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .note_reconnect_attempt("lan_auto_recover", now_ns);
+                    {
+                        let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                        snap.state = "reconnecting".to_owned();
+                        snap.lan_error = err;
+                    }
+                    let proceed = wait_lan_reconnect_backoff(
+                        &shared,
+                        worker_gen,
+                        &cancel,
+                        LAN_AUTO_RECONNECT_BACKOFF_MS,
+                        &mut auto_reconnect_attempts,
+                    );
+                    if !proceed {
+                        break 'connect;
+                    }
+                    continue 'connect;
+                }
                 fatal_error = Some(err);
                 break 'connect;
             }
@@ -5655,5 +5695,173 @@ mod tests {
             .expect("worker exit ack should wake pending seq 3 detach waiter");
         shared.running.store(false, Ordering::Release);
         t3.join().unwrap();
+    }
+
+    struct FlakyReconnectSession {
+        streaming: bool,
+        pumped: bool,
+        stats: LanLinkStats,
+        stop_signal: Option<Arc<AtomicBool>>,
+    }
+
+    impl LanTransportSession for FlakyReconnectSession {
+        fn pump(&mut self) -> bool {
+            if self.pumped {
+                return false;
+            }
+            self.pumped = true;
+            if let Some(ref flag) = self.stop_signal {
+                flag.store(true, Ordering::Release);
+            }
+            false
+        }
+        fn interrupt(&self) {}
+        fn stats(&self) -> LanLinkStats {
+            self.stats.clone()
+        }
+        fn is_streaming(&self) -> bool {
+            self.streaming
+        }
+        fn tcp_port(&self) -> u16 {
+            if self.stats.ip.is_empty() {
+                0
+            } else {
+                17555
+            }
+        }
+        fn terminal_failure(&self) -> Option<SessionFailure> {
+            Some(SessionFailure::IoError)
+        }
+    }
+
+    struct FlakyReconnectConnector {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        recovered: Arc<AtomicBool>,
+    }
+
+    impl LanTransportConnector for FlakyReconnectConnector {
+        fn connect(
+            &self,
+            _options: &LanConnectOptions,
+            _cancel: &AtomicBool,
+            _media: LanRuntimeMedia,
+        ) -> Result<Box<dyn LanTransportSession>, String> {
+            let idx = self.calls.fetch_add(1, Ordering::AcqRel);
+            let stats = LanLinkStats {
+                ip: "127.0.0.1".to_owned(),
+                fingerprint: "AA:BB:CC:DD".to_owned(),
+                ..LanLinkStats::default()
+            };
+            match idx {
+                0 => Ok(Box::new(FlakyReconnectSession {
+                    streaming: true,
+                    pumped: false,
+                    stats,
+                    stop_signal: None,
+                })),
+                1 => Err("transient connect refused".to_owned()),
+                _ => Ok(Box::new(FlakyReconnectSession {
+                    streaming: true,
+                    pumped: false,
+                    stats,
+                    stop_signal: Some(Arc::clone(&self.recovered)),
+                })),
+            }
+        }
+    }
+
+    #[test]
+    fn lan_auto_reconnect_retries_when_connect_fails_within_budget() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let recovered = Arc::new(AtomicBool::new(false));
+        let connector = Arc::new(FlakyReconnectConnector {
+            calls: Arc::clone(&calls),
+            recovered: Arc::clone(&recovered),
+        });
+        let rt =
+            MobileSessionRuntime::new(TestDecoder::default(), TestAudio, CapturingMic::default());
+        let shared = Arc::clone(&rt.shared);
+        shared.active_lan_gen.store(1, Ordering::Release);
+        shared.lan_running.store(true, Ordering::Release);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let opts = LanConnectOptions {
+            host_ip: "127.0.0.1".to_owned(),
+            tcp_port: 17555,
+            expected_fingerprint: "AA:BB:CC:DD".to_owned(),
+            ..LanConnectOptions::default()
+        };
+
+        let worker_shared = Arc::clone(&shared);
+        let worker_cancel = Arc::clone(&cancel);
+        let handle = thread::spawn(move || {
+            lan_worker_main(
+                worker_shared,
+                1,
+                connector,
+                opts,
+                DeviceSessionConfig::default(),
+                worker_cancel,
+                1,
+            );
+        });
+
+        // Wait for recovery on 2nd reconnect attempt (call index 2), then stop worker.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !recovered.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            recovered.load(Ordering::Acquire),
+            "expected LAN worker to recover after transient connect() failure"
+        );
+        assert!(calls.load(Ordering::Acquire) >= 3);
+        cancel.store(true, Ordering::Release);
+        shared.wake.signal();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn unexpected_worker_exit_resets_touch_pen_down_and_stops_native_mic() {
+        let rt =
+            MobileSessionRuntime::new(TestDecoder::default(), TestAudio, CapturingMic::default());
+        let shared = Arc::clone(&rt.shared);
+
+        // Enable touch, set pen tip down (which suppresses touch frames), and start mic.
+        {
+            let mut touch = shared.touch.lock().unwrap();
+            let _ = touch.set_touch_enabled(true, 1_000);
+            touch.set_viewport(1920, 1200);
+            touch.note_pen_activity(PenPhase::Down, 1_000_000);
+            let suppressed = touch.process_touch_single(0, 1, 0.5, 0.5, 2_000_000);
+            assert!(
+                suppressed.is_empty(),
+                "touch must be suppressed while pen tip is down"
+            );
+        }
+        assert!(rt.start_native_mic(48_000, 1, false, false));
+        assert!(rt.is_native_mic_running());
+
+        // Simulate current-generation unexpected worker exit (gen 2).
+        shared.active_usb_gen.store(2, Ordering::Release);
+        assert!(clear_transient_if_current(
+            &shared,
+            &shared.active_usb_gen,
+            2
+        ));
+
+        // Native mic must be stopped and snapshot updated.
+        assert!(!rt.is_native_mic_running());
+        assert!(!shared.snapshot.lock().unwrap().mic_active);
+        assert!(shared.mic.lock().unwrap().ring.is_empty());
+
+        // Touch state must be reset so the next session delivers touch frames immediately.
+        let events = {
+            let mut touch = shared.touch.lock().unwrap();
+            touch.process_touch_single(0, 1, 0.5, 0.5, 3_000_000)
+        };
+        assert!(
+            !events.is_empty(),
+            "next session touch frame must not be suppressed"
+        );
     }
 }

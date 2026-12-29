@@ -11,6 +11,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.io.IOException;
@@ -75,6 +76,7 @@ final class AccessoryLink {
     private boolean started;
     private boolean receiverRegistered;
     private boolean permissionPending;
+    private long permissionRequestedAtMs;
     private boolean retryRequired;
     private boolean manualHold;
     private boolean autoStartSuspended;
@@ -99,6 +101,17 @@ final class AccessoryLink {
                 final boolean changed = refreshAttachedState();
                 if (changed) {
                     listener.onAttachedChanged();
+                }
+            } else if (descriptor == null && permissionPending
+                && UsbPermissionTimeoutPolicy.isExpired(
+                    permissionRequestedAtMs,
+                    SystemClock.elapsedRealtime(),
+                    UsbPermissionTimeoutPolicy.DEFAULT_TIMEOUT_MS)) {
+                Log.w(TAG, "USB permission request timed out during poll; retrying");
+                permissionPending = false;
+                permissionRequestedAtMs = 0L;
+                if (!retryRequired && !manualHold && !autoStartSuspended) {
+                    openAccessory();
                 }
             } else if (descriptor == null && !permissionPending && !retryRequired && !manualHold &&
                 currentSnapshot.state != State.ERROR &&
@@ -132,6 +145,7 @@ final class AccessoryLink {
                 final String action = intent.getAction();
                 if (ACTION_USB_PERMISSION.equals(action)) {
                     permissionPending = false;
+                    permissionRequestedAtMs = 0L;
                     if (manualHold || autoStartSuspended) {
                         if (refreshAttachedState()) {
                             listener.onAttachedChanged();
@@ -167,6 +181,14 @@ final class AccessoryLink {
                     final boolean attachedChanged = refreshAttachedState();
                     if (attachedChanged) {
                         listener.onAttachedChanged();
+                    }
+                    final UsbAccessory attached = readAttachedAccessory(intent);
+                    final boolean hasPermission = manager != null && attached != null
+                        && manager.hasPermission(attached);
+                    if (UsbPermissionTimeoutPolicy.shouldResetOnAttach(
+                            hasPermission, autoStartSuspended)) {
+                        permissionPending = false;
+                        permissionRequestedAtMs = 0L;
                     }
                     if (!autoStartSuspended) {
                         retryRequired = false;
@@ -204,6 +226,7 @@ final class AccessoryLink {
             || accessoryAttached
             || currentSnapshot.state != State.SEARCHING;
         permissionPending = false;
+        permissionRequestedAtMs = 0L;
         if (!autoStartSuspended) {
             retryRequired = false;
             manualHold = false;
@@ -223,6 +246,17 @@ final class AccessoryLink {
         if (attachedChanged) {
             listener.onAttachedChanged();
         }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static UsbAccessory readAttachedAccessory(Intent intent) {
+        if (intent == null) {
+            return null;
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            return intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY, UsbAccessory.class);
+        }
+        return intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY);
     }
 
     private static boolean isUsbStateExplicitlyDisconnected(Intent usbState) {
@@ -357,6 +391,7 @@ final class AccessoryLink {
 
     void retry() {
         permissionPending = false;
+        permissionRequestedAtMs = 0L;
         retryRequired = false;
         manualHold = false;
         autoStartSuspended = false;
@@ -368,6 +403,7 @@ final class AccessoryLink {
 
     void disconnectSession() {
         permissionPending = false;
+        permissionRequestedAtMs = 0L;
         retryRequired = true;
         manualHold = true;
         handler.removeCallbacks(openAccessoryTask);
@@ -377,6 +413,7 @@ final class AccessoryLink {
 
     void reconnect() {
         permissionPending = false;
+        permissionRequestedAtMs = 0L;
         retryRequired = false;
         manualHold = false;
         autoStartSuspended = false;
@@ -433,16 +470,34 @@ final class AccessoryLink {
         hostDescription = accessory.getDescription() != null ? accessory.getDescription().trim() : "";
         if (!manager.hasPermission(accessory)) {
             if (permissionPending) {
-                return;
+                final long nowMs = SystemClock.elapsedRealtime();
+                if (!UsbPermissionTimeoutPolicy.isExpired(
+                        permissionRequestedAtMs,
+                        nowMs,
+                        UsbPermissionTimeoutPolicy.DEFAULT_TIMEOUT_MS)) {
+                    return;
+                }
+                Log.w(TAG, "USB permission request timed out; re-requesting");
+                permissionPending = false;
+                permissionRequestedAtMs = 0L;
             }
             permissionPending = true;
+            permissionRequestedAtMs = SystemClock.elapsedRealtime();
             emit(State.AUTHORIZING, "awaiting USB accessory permission", -1);
             final Intent permIntent = new Intent(ACTION_USB_PERMISSION);
             permIntent.setPackage(context.getPackageName());
             final PendingIntent permission = PendingIntent.getBroadcast(
                 context, 0, permIntent,
                 PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-            manager.requestPermission(accessory, permission);
+            try {
+                manager.requestPermission(accessory, permission);
+            } catch (RuntimeException error) {
+                permissionPending = false;
+                permissionRequestedAtMs = 0L;
+                retryRequired = true;
+                Log.w(TAG, "requestPermission failed", error);
+                emit(State.ERROR, "requestPermission failed: " + error.getMessage(), -1);
+            }
             return;
         }
         try {
@@ -453,6 +508,14 @@ final class AccessoryLink {
         } catch (SecurityException error) {
             retryRequired = true;
             emit(State.ERROR, "openAccessory permission failed: " + error.getMessage(), -1);
+            return;
+        } catch (RuntimeException error) {
+            Log.w(TAG, "openAccessory failed", error);
+            close();
+            retryRequired = true;
+            hostSerial = "";
+            hostDescription = "";
+            emit(State.ERROR, "openAccessory failed: " + error.getMessage(), -1);
             return;
         }
         if (descriptor == null || descriptor.getFd() <= 0) {
@@ -481,6 +544,8 @@ final class AccessoryLink {
 
     void stop() {
         started = false;
+        permissionPending = false;
+        permissionRequestedAtMs = 0L;
         handler.removeCallbacks(pollScan);
         handler.removeCallbacksAndMessages(null);
         close();

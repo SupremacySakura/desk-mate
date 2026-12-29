@@ -1164,13 +1164,43 @@ private func testIdleBitrateClamp() {
         expect(encoder.setIdleBitrateActive(false), "restoring active bitrate on motion must succeed")
         expect(avgWrites == [VideoEncoderCore.idleBitRateBps, 50_000_000] && qWrites.count == 2 && qWrites[1] > qWrites[0],
                "expected restore to 50 Mbps with higher active Quality, got avg=\(avgWrites) q=\(qWrites)")
-        // Explicit ABR update while clamped must clear clamp and write active target.
+        // Explicit ABR update while clamped must clear clamp and write active target
+        // with Quality recovered to min(maxQ, estimatedQ) instead of staying clamped at 0.08.
+        let expectedWakeQuality = min(
+            VideoEncoderCore.maxQuality(for: .standard),
+            VideoEncoderCore.initialQuality(
+                forTargetBitRateBps: 50_000_000,
+                width: 320,
+                height: 180,
+                frameRate: 60.0,
+                preset: .standard
+            )
+        )
         expect(encoder.setIdleBitrateActive(true), "re-clamping must succeed")
         expect(encoder.updateDynamicBitrate(kbps: 50_000), "same-value ABR update while clamped must succeed")
         expect(avgWrites.last == 50_000_000, "ABR update while clamped must write 50 Mbps")
+        expect(qWrites.last != nil && qWrites.last! > 0.08 && abs(qWrites.last! - expectedWakeQuality) < 0.0001,
+               "ABR update while clamped must restore Quality to min(maxQ, estimatedQ)=\(expectedWakeQuality), got \(String(describing: qWrites.last))")
         let countBeforeRedundantRestore = avgWrites.count
         expect(encoder.setIdleBitrateActive(false), "restore after ABR update must be a no-op")
         expect(avgWrites.count == countBeforeRedundantRestore, "clamp should already be cleared by ABR update")
+        // Non-idle bitrate reduction must still cap Quality at min(maxQ, min(prevQuality, estimatedQ)).
+        let lowTargetQuality = min(
+            VideoEncoderCore.maxQuality(for: .standard),
+            min(
+                expectedWakeQuality,
+                VideoEncoderCore.initialQuality(
+                    forTargetBitRateBps: 2_000_000,
+                    width: 320,
+                    height: 180,
+                    frameRate: 60.0,
+                    preset: .standard
+                )
+            )
+        )
+        expect(encoder.updateDynamicBitrate(kbps: 2_000), "non-idle ABR drop must succeed")
+        expect(qWrites.last != nil && abs(qWrites.last! - lowTargetQuality) < 0.0001,
+               "non-idle ABR drop must clamp Quality to \(lowTargetQuality), got \(String(describing: qWrites.last))")
         print("PASS VideoEncoderCore idle bitrate clamp and restore")
     } catch {
         expect(false, "idle bitrate clamp test failed: \(error)")
@@ -1818,6 +1848,16 @@ private func testCaptureLifecycleGenerationTransitions() {
     )
     expect(generation == 2 && stopped2.active === p3 && stopped2.inFlight === p5 && active == nil && inFlight == nil,
            "cancelAndBumpGeneration must return both active and inFlight pipelines")
+
+    // Verify P010/NV12 transition pixel format compatibility helper (B3-05).
+    expect(CapturePipeline.isPixelFormatCompatible(pixelFormatType: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, expected: .nv12),
+           "NV12 video-range must be compatible with .nv12")
+    expect(!CapturePipeline.isPixelFormatCompatible(pixelFormatType: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, expected: .nv12),
+           "P010 video-range must be rejected when expecting .nv12")
+    expect(CapturePipeline.isPixelFormatCompatible(pixelFormatType: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, expected: .p010),
+           "P010 video-range must be compatible with .p010")
+    expect(!CapturePipeline.isPixelFormatCompatible(pixelFormatType: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, expected: .p010),
+           "NV12 video-range must be rejected when expecting .p010")
 
     print("PASS CaptureLifecyclePolicy generation and in-flight cancellation checks")
 }

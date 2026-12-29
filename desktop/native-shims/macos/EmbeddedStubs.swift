@@ -171,10 +171,23 @@ extension AppController {
         }
 
         let activeChannels = allChannels.filter {
-            $0.capture != nil || $0.captureStarting || $0.captureStopTask != nil
+            $0.capture != nil || $0.inFlightCapture != nil || $0.captureStarting || $0.captureStopTask != nil
         }
         if !activeChannels.isEmpty {
             _ = withBridge { dm_bridge_stop($0) }
+            // Immediately bump captureGeneration and signal requestStop() on both active
+            // and in-flight pipelines before awaiting teardown, matching applicationShouldTerminate.
+            var detachedPipelines: [(channel: DeviceChannel, capture: CapturePipeline?, inFlight: CapturePipeline?)] = []
+            for channel in activeChannels {
+                let (capture, inFlight) = CaptureLifecyclePolicy.cancelAndBumpGeneration(
+                    generation: &channel.captureGeneration,
+                    active: &channel.capture,
+                    inFlight: &channel.inFlightCapture
+                )
+                capture?.requestStop()
+                inFlight?.requestStop()
+                detachedPipelines.append((channel, capture, inFlight))
+            }
             final class CompletionState: @unchecked Sendable {
                 private let lock = NSLock()
                 private var finished = false
@@ -200,23 +213,38 @@ extension AppController {
             let completion = CompletionState(useSemaphore: !Thread.isMainThread)
             Task { @MainActor in
                 await withTaskGroup(of: Void.self) { group in
-                    for channel in activeChannels {
+                    for entry in detachedPipelines {
+                        let channel = entry.channel
+                        let capture = entry.capture
+                        let inFlight = entry.inFlight
                         group.addTask { @MainActor in
                             await channel.waitForCaptureStartToFinish()
                             await channel.captureStopTask?.value
                             channel.captureStopTask = nil
-                            if let capture = channel.capture {
-                                channel.capture = nil
+                            if let capture {
                                 await capture.stop()
+                            }
+                            if let inFlight, inFlight !== capture {
+                                await inFlight.stop()
+                            }
+                            if let lateCapture = channel.capture {
+                                channel.capture = nil
+                                lateCapture.requestStop()
+                                await lateCapture.stop()
+                            }
+                            if let lateInFlight = channel.inFlightCapture {
+                                channel.inFlightCapture = nil
+                                lateInFlight.requestStop()
+                                await lateInFlight.stop()
                             }
                         }
                     }
                 }
                 completion.markDone()
             }
-            let deadline = Date(timeIntervalSinceNow: 1.5)
+            let deadline = Date(timeIntervalSinceNow: 3.0)
             if let semaphore = completion.semaphore {
-                _ = semaphore.wait(timeout: .now() + 1.5)
+                _ = semaphore.wait(timeout: .now() + 3.0)
             } else {
                 // Pump the main run loop so @MainActor capture teardown continuations
                 // complete without deadlocking when stopEmbedded() runs on MainActor.
@@ -228,14 +256,27 @@ extension AppController {
                 }
             }
             for channel in activeChannels {
-                if let capture = channel.capture {
-                    channel.capture = nil
+                let (capture, inFlight) = CaptureLifecyclePolicy.cancelAndBumpGeneration(
+                    generation: &channel.captureGeneration,
+                    active: &channel.capture,
+                    inFlight: &channel.inFlightCapture
+                )
+                if let capture {
+                    capture.requestStop()
                     Task.detached { await capture.stop() }
+                }
+                if let inFlight, inFlight !== capture {
+                    inFlight.requestStop()
+                    Task.detached { await inFlight.stop() }
                 }
             }
         }
 
         for channel in allChannels {
+            if windowSnapbackEnabled && channel.workMode == 1 && !channel.deviceID.isEmpty,
+               let session = channel.displaySession, session.info.createdByUs {
+                windowSnapback.captureFinalSnapshotSync(deviceId: channel.deviceID, displayID: session.info.displayID)
+            }
             channel.displaySession?.destroy()
             channel.displaySession = nil
         }

@@ -146,17 +146,98 @@ static int is_whitelisted_aoa_device(const struct wdi_device_info* dev) {
   return 1;
 }
 
-static int wide_to_utf8(const wchar_t* wide, char* out, size_t out_cap) {
-  if (wide == NULL || out == NULL || out_cap == 0) {
-    return 0;
+static char* wide_to_utf8_alloc(const wchar_t* wide) {
+  if (wide == NULL) {
+    return NULL;
   }
-  int needed =
-      WideCharToMultiByte(CP_UTF8, 0, wide, -1, out, (int)out_cap, NULL, NULL);
+  int needed = WideCharToMultiByte(CP_UTF8, 0, wide, -1, NULL, 0, NULL, NULL);
   if (needed <= 0) {
-    out[0] = '\0';
-    return 0;
+    return NULL;
   }
-  return 1;
+  char* out = (char*)calloc((size_t)needed, sizeof(char));
+  if (out == NULL) {
+    return NULL;
+  }
+  if (WideCharToMultiByte(CP_UTF8, 0, wide, -1, out, needed, NULL, NULL) <= 0) {
+    free(out);
+    return NULL;
+  }
+  return out;
+}
+
+static wchar_t* alloc_temp_dir_w(void) {
+  DWORD needed = GetTempPathW(0, NULL);
+  if (needed == 0 || needed > 32768U) {
+    return NULL;
+  }
+  size_t cap = (size_t)needed + 1U;
+  wchar_t* buf = (wchar_t*)calloc(cap, sizeof(wchar_t));
+  if (buf == NULL) {
+    return NULL;
+  }
+  DWORD written = GetTempPathW((DWORD)cap, buf);
+  if (written >= cap) {
+    /* TEMP/TMP grew between query and fetch; retry once with exact size. */
+    if (written > 32768U) {
+      free(buf);
+      return NULL;
+    }
+    cap = (size_t)written + 1U;
+    wchar_t* grown = (wchar_t*)realloc(buf, cap * sizeof(wchar_t));
+    if (grown == NULL) {
+      free(buf);
+      return NULL;
+    }
+    buf = grown;
+    memset(buf, 0, cap * sizeof(wchar_t));
+    written = GetTempPathW((DWORD)cap, buf);
+  }
+  if (written == 0 || written >= cap) {
+    free(buf);
+    return NULL;
+  }
+  return buf;
+}
+
+static wchar_t* join_path_w_alloc(const wchar_t* dir, const wchar_t* leaf) {
+  if (dir == NULL || leaf == NULL) {
+    return NULL;
+  }
+  size_t dir_len = wcslen(dir);
+  int need_sep =
+      (dir_len > 0 && dir[dir_len - 1] != L'\\' && dir[dir_len - 1] != L'/')
+          ? 1
+          : 0;
+  size_t cap = dir_len + (size_t)need_sep + wcslen(leaf) + 1U;
+  wchar_t* out = (wchar_t*)calloc(cap, sizeof(wchar_t));
+  if (out == NULL) {
+    return NULL;
+  }
+  int n = _snwprintf(out, cap, need_sep ? L"%ls\\%ls" : L"%ls%ls", dir, leaf);
+  if (n <= 0 || (size_t)n >= cap) {
+    free(out);
+    return NULL;
+  }
+  return out;
+}
+
+static wchar_t* alloc_temp_subdir_w(const wchar_t* root, const wchar_t* prefix,
+                                    unsigned long pid) {
+  if (root == NULL || prefix == NULL) {
+    return NULL;
+  }
+  size_t leaf_cap = wcslen(prefix) + 24U;
+  wchar_t* leaf = (wchar_t*)calloc(leaf_cap, sizeof(wchar_t));
+  if (leaf == NULL) {
+    return NULL;
+  }
+  int n = _snwprintf(leaf, leaf_cap, L"%ls%lu", prefix, pid);
+  wchar_t* full = NULL;
+  if (n > 0 && (size_t)n < leaf_cap) {
+    full = join_path_w_alloc(root, leaf);
+  }
+  free(leaf);
+  return full;
 }
 
 static int write_text_file_w(const wchar_t* path, const char* text) {
@@ -181,24 +262,21 @@ static void remove_dir_recursive_w(const wchar_t* dir) {
   if (dir == NULL || dir[0] == L'\0') {
     return;
   }
-  wchar_t pattern[MAX_PATH * 2];
-  int plen = _snwprintf(pattern, sizeof(pattern) / sizeof(pattern[0]),
-                        L"%ls\\*", dir);
-  if (plen <= 0 || (size_t)plen >= sizeof(pattern) / sizeof(pattern[0])) {
+  wchar_t* pattern = join_path_w_alloc(dir, L"*");
+  if (pattern == NULL) {
     return;
   }
   WIN32_FIND_DATAW ffd;
   HANDLE hfind = FindFirstFileW(pattern, &ffd);
+  free(pattern);
   if (hfind != INVALID_HANDLE_VALUE) {
     do {
       if (wcscmp(ffd.cFileName, L".") == 0 ||
           wcscmp(ffd.cFileName, L"..") == 0) {
         continue;
       }
-      wchar_t child[MAX_PATH * 2];
-      int clen = _snwprintf(child, sizeof(child) / sizeof(child[0]),
-                            L"%ls\\%ls", dir, ffd.cFileName);
-      if (clen <= 0 || (size_t)clen >= sizeof(child) / sizeof(child[0])) {
+      wchar_t* child = join_path_w_alloc(dir, ffd.cFileName);
+      if (child == NULL) {
         continue;
       }
       if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
@@ -207,6 +285,7 @@ static void remove_dir_recursive_w(const wchar_t* dir) {
         SetFileAttributesW(child, FILE_ATTRIBUTE_NORMAL);
         DeleteFileW(child);
       }
+      free(child);
     } while (FindNextFileW(hfind, &ffd));
     FindClose(hfind);
   }
@@ -285,33 +364,59 @@ int main(void) {
     return 1;
   }
 
-  wchar_t temp_root_w[MAX_PATH] = {0};
-  DWORD temp_len = GetTempPathW(MAX_PATH, temp_root_w);
-  if (temp_len == 0 || temp_len >= MAX_PATH) {
-    wcscpy(temp_root_w, L".\\");
-  }
-  unsigned long pid = (unsigned long)GetCurrentProcessId();
-  wchar_t extract_dir_w[MAX_PATH * 2] = {0};
-  wchar_t tpl_dir_w[MAX_PATH * 2] = {0};
-  _snwprintf(extract_dir_w, sizeof(extract_dir_w) / sizeof(extract_dir_w[0]),
-             L"%lsdeskmate_wdi_%lu", temp_root_w, pid);
-  _snwprintf(tpl_dir_w, sizeof(tpl_dir_w) / sizeof(tpl_dir_w[0]),
-             L"%lsdeskmate_wdi_tpl_%lu", temp_root_w, pid);
-  CreateDirectoryW(extract_dir_w, NULL);
-  CreateDirectoryW(tpl_dir_w, NULL);
-
-  char extract_dir_utf8[MAX_PATH * 4] = {0};
   int exit_code = 1;
-  if (!wide_to_utf8(extract_dir_w, extract_dir_utf8,
-                    sizeof(extract_dir_utf8))) {
+  wchar_t* temp_root_w = alloc_temp_dir_w();
+  wchar_t* extract_dir_w = NULL;
+  wchar_t* tpl_dir_w = NULL;
+  char* extract_dir_utf8 = NULL;
+  int extract_dir_created = 0;
+  int tpl_dir_created = 0;
+
+  if (temp_root_w == NULL) {
+    const char* msg =
+        "无法获取有效的系统临时目录（GetTempPathW 失败），请检查 TEMP/TMP 环境变量后重试。";
+    write_result_file_w(result_file, msg);
+    fprintf(stderr, "%s\n", msg);
+    goto cleanup;
+  }
+
+  unsigned long pid = (unsigned long)GetCurrentProcessId();
+  extract_dir_w = alloc_temp_subdir_w(temp_root_w, L"deskmate_wdi_", pid);
+  tpl_dir_w = alloc_temp_subdir_w(temp_root_w, L"deskmate_wdi_tpl_", pid);
+  if (extract_dir_w == NULL || tpl_dir_w == NULL) {
+    const char* msg = "无法分配临时目录路径缓冲区。";
+    write_result_file_w(result_file, msg);
+    fprintf(stderr, "%s\n", msg);
+    goto cleanup;
+  }
+
+  if (!CreateDirectoryW(extract_dir_w, NULL)) {
+    if (GetLastError() != ERROR_ALREADY_EXISTS) {
+      const char* msg = "无法创建驱动解压临时目录，请检查临时目录写入权限。";
+      write_result_file_w(result_file, msg);
+      fprintf(stderr, "%s\n", msg);
+      goto cleanup;
+    }
+  } else {
+    extract_dir_created = 1;
+  }
+  if (!CreateDirectoryW(tpl_dir_w, NULL)) {
+    if (GetLastError() != ERROR_ALREADY_EXISTS) {
+      const char* msg = "无法创建 INF 模板临时目录，请检查临时目录写入权限。";
+      write_result_file_w(result_file, msg);
+      fprintf(stderr, "%s\n", msg);
+      goto cleanup;
+    }
+  } else {
+    tpl_dir_created = 1;
+  }
+
+  extract_dir_utf8 = wide_to_utf8_alloc(extract_dir_w);
+  if (extract_dir_utf8 == NULL) {
     const char* msg = "无法转换临时目录路径为 UTF-8。";
     write_result_file_w(result_file, msg);
     fprintf(stderr, "%s\n", msg);
-    wdi_destroy_list(list);
-    remove_dir_recursive_w(tpl_dir_w);
-    remove_dir_recursive_w(extract_dir_w);
-    LocalFree(argv_w);
-    return 1;
+    goto cleanup;
   }
 
   int matched_count = 0;
@@ -339,14 +444,14 @@ int main(void) {
                L"deskmate_aoa_%04x_%04x_mi%02x.inf", (unsigned)dev->vid,
                (unsigned)dev->pid, dev->is_composite ? (unsigned)dev->mi : 0U);
 
-    wchar_t tpl_path_w[MAX_PATH * 2];
-    _snwprintf(tpl_path_w, sizeof(tpl_path_w) / sizeof(tpl_path_w[0]),
-               L"%ls\\%ls", tpl_dir_w, inf_name_w);
-    char tpl_path_utf8[MAX_PATH * 4] = {0};
-    if (!wide_to_utf8(tpl_path_w, tpl_path_utf8, sizeof(tpl_path_utf8)) ||
+    wchar_t* tpl_path_w = join_path_w_alloc(tpl_dir_w, inf_name_w);
+    char* tpl_path_utf8 = wide_to_utf8_alloc(tpl_path_w);
+    if (tpl_path_w == NULL || tpl_path_utf8 == NULL ||
         !write_text_file_w(tpl_path_w, kWin10WinUsbInfTemplate)) {
       snprintf(last_err, sizeof(last_err), "无法写入临时 WinUSB INF 模板：%s",
-               tpl_path_utf8);
+               tpl_path_utf8 != NULL ? tpl_path_utf8 : "(null)");
+      free(tpl_path_utf8);
+      free(tpl_path_w);
       continue;
     }
 
@@ -359,6 +464,8 @@ int main(void) {
     pd_opts.vendor_name = "DeskMate (WinUSB)";
 
     rc = wdi_prepare_driver(dev, extract_dir_utf8, tpl_path_utf8, &pd_opts);
+    free(tpl_path_utf8);
+    free(tpl_path_w);
     if (rc != WDI_SUCCESS) {
       snprintf(last_err, sizeof(last_err),
                "准备 WinUSB 驱动包失败 (%04X:%04X): %s", (unsigned)dev->vid,
@@ -381,8 +488,6 @@ int main(void) {
     }
     ++bound_count;
   }
-
-  wdi_destroy_list(list);
 
   if (matched_count == 0) {
     const char* msg =
@@ -413,8 +518,20 @@ int main(void) {
     exit_code = 1;
   }
 
-  remove_dir_recursive_w(tpl_dir_w);
-  remove_dir_recursive_w(extract_dir_w);
+cleanup:
+  if (list != NULL) {
+    wdi_destroy_list(list);
+  }
+  if (tpl_dir_created) {
+    remove_dir_recursive_w(tpl_dir_w);
+  }
+  if (extract_dir_created) {
+    remove_dir_recursive_w(extract_dir_w);
+  }
+  free(extract_dir_utf8);
+  free(tpl_dir_w);
+  free(extract_dir_w);
+  free(temp_root_w);
   LocalFree(argv_w);
   return exit_code;
 }

@@ -1571,6 +1571,8 @@ pub struct LanHostServer {
     listener: Option<TcpListener>,
     pending: Vec<PendingConnection>,
     accepted: Vec<AcceptedLanPeer>,
+    trust_persist_failures: u64,
+    last_trust_persist_error: String,
 }
 
 impl Default for LanHostServer {
@@ -1587,6 +1589,35 @@ impl LanHostServer {
             listener: None,
             pending: Vec::new(),
             accepted: Vec::new(),
+            trust_persist_failures: 0,
+            last_trust_persist_error: String::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn trust_persist_failures(&self) -> u64 {
+        self.trust_persist_failures
+    }
+
+    #[must_use]
+    pub fn last_trust_persist_error(&self) -> &str {
+        &self.last_trust_persist_error
+    }
+
+    fn persist_trusted_peer_into(
+        trust_persist_failures: &mut u64,
+        last_trust_persist_error: &mut String,
+        identity_store: &mut LanIdentityStore,
+        peer: &LanPeerIdentity,
+    ) {
+        if let Err(err) = identity_store.trust_device(peer, 0) {
+            let msg = format!(
+                "failed to persist trusted device {}: {err}",
+                peer.fingerprint
+            );
+            eprintln!("[deskmate-lan-host] {msg}");
+            *trust_persist_failures = trust_persist_failures.saturating_add(1);
+            *last_trust_persist_error = msg;
         }
     }
 
@@ -1846,7 +1877,12 @@ impl LanHostServer {
                         pairing_manager.consume_qr_token(conn.qr_generation);
                         conn.holds_qr_token = false;
                     }
-                    let _ = identity_store.trust_device(&keys.peer, 0);
+                    Self::persist_trusted_peer_into(
+                        &mut self.trust_persist_failures,
+                        &mut self.last_trust_persist_error,
+                        identity_store,
+                        &keys.peer,
+                    );
                     let Some(tcp_io) = conn.tcp_io.take() else {
                         conn.done = true;
                         continue;
@@ -1950,6 +1986,8 @@ pub struct LanHostStatus {
     pub pending_handshakes: usize,
     pub trusted_count: usize,
     pub usb_ips: Vec<String>,
+    pub trust_persist_failures: u64,
+    pub last_trust_persist_error: String,
 }
 
 /// High-level pure-Rust LAN host service coordinating identity persistence,
@@ -2261,6 +2299,51 @@ impl LanHostService {
             pending_handshakes: self.server.pending_handshake_count(),
             trusted_count: self.identity_store.trusted_count(),
             usb_ips: self.usb_ips.clone(),
+            trust_persist_failures: self.server.trust_persist_failures(),
+            last_trust_persist_error: self.server.last_trust_persist_error().to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trust_device_persistence_failure_is_recorded_without_dropping_peer() {
+        let dir = std::env::temp_dir().join(format!(
+            "deskmate_lan_host_trust_err_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Load from a real file, then replace it with a directory so trust_device() save() fails.
+        let store_path = dir.join("identity.json");
+        let mut store = LanIdentityStore::new();
+        store.load_or_create(&store_path.to_string_lossy()).unwrap();
+        std::fs::remove_file(&store_path).unwrap();
+        std::fs::create_dir_all(&store_path).unwrap();
+        let peer = LanPeerIdentity {
+            fingerprint: "AA:BB:CC:DD".to_string(),
+            device_name: "Tablet".to_string(),
+            ed25519_public: [7u8; 32],
+            platform: ClientPlatform::Android,
+        };
+        let mut server = LanHostServer::new();
+        LanHostServer::persist_trusted_peer_into(
+            &mut server.trust_persist_failures,
+            &mut server.last_trust_persist_error,
+            &mut store,
+            &peer,
+        );
+
+        assert_eq!(server.trust_persist_failures(), 1);
+        assert!(
+            server.last_trust_persist_error().contains("AA:BB:CC:DD"),
+            "unexpected error message: {}",
+            server.last_trust_persist_error()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

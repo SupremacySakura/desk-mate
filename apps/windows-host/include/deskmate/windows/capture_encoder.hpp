@@ -108,6 +108,15 @@ enum class RebindPauseDecision {
              : RebindPauseDecision::AbortAndTeardown;
 }
 
+// Observable queue-depth and abandonment counters for retired async MFTs.
+struct MftReaperDiagnostics {
+  std::size_t pending_count{0};
+  std::size_t abandoned_count{0};
+  std::uint64_t reaped_count{0};
+};
+
+[[nodiscard]] MftReaperDiagnostics mft_reaper_diagnostics();
+
 // Monotonic escalation state machine for DXGI hybrid-GPU (Optimus) failures:
 //   dxgi1 --(3 fatal AcquireNextFrame with cap=0)--> dxgi0 (recreate device)
 //   dxgi0 --(3 fatal AcquireNextFrame with cap=0)--> wgc

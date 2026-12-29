@@ -647,6 +647,8 @@ pub struct LanClientStats {
     pub udp_audio_received: u64,
     pub udp_audio_recovered: u64,
     pub udp_bind_send_errors: u64,
+    pub trust_persist_failures: u64,
+    pub last_trust_persist_error: String,
     pub last_error: LanClientError,
     pub last_error_detail: String,
 }
@@ -692,6 +694,8 @@ impl Default for LanClientStats {
             udp_audio_received: 0,
             udp_audio_recovered: 0,
             udp_bind_send_errors: 0,
+            trust_persist_failures: 0,
+            last_trust_persist_error: String::new(),
             last_error: LanClientError::None,
             last_error_detail: String::new(),
         }
@@ -771,6 +775,8 @@ pub struct LanClientSession {
     tcp_tx_counter: Option<Arc<AtomicU64>>,
     media: Arc<Mutex<MediaState>>,
     stats: Arc<Mutex<LanClientStats>>,
+    trust_persist_failures: u64,
+    last_trust_persist_error: String,
 
     udp_rx_running: Arc<AtomicBool>,
     udp_rx_stop: Arc<AtomicBool>,
@@ -854,6 +860,8 @@ impl LanClientSession {
                 udp_renegotiate_successes: 0,
             })),
             stats: Arc::new(Mutex::new(LanClientStats::default())),
+            trust_persist_failures: 0,
+            last_trust_persist_error: String::new(),
             udp_rx_running: Arc::new(AtomicBool::new(false)),
             udp_rx_stop: Arc::new(AtomicBool::new(false)),
             udp_audio_active_flag: Arc::new(AtomicBool::new(false)),
@@ -868,6 +876,25 @@ impl LanClientSession {
         let mut s = self.stats.lock().unwrap();
         s.last_error = err;
         s.last_error_detail = detail.into();
+    }
+
+    fn persist_trusted_peer(
+        &mut self,
+        identity_store: &mut LanIdentityStore,
+        peer: &LanPeerIdentity,
+    ) {
+        if let Err(err) = identity_store.trust_device(peer, 0) {
+            let msg = format!(
+                "failed to persist trusted device {}: {err}",
+                peer.fingerprint
+            );
+            eprintln!("[deskmate-lan-client] {msg}");
+            self.trust_persist_failures = self.trust_persist_failures.saturating_add(1);
+            self.last_trust_persist_error = msg.clone();
+            let mut s = self.stats.lock().unwrap();
+            s.trust_persist_failures = self.trust_persist_failures;
+            s.last_trust_persist_error = msg;
+        }
     }
 
     /// Thread-safe non-destructive interrupt waking blocked socket I/O.
@@ -1128,7 +1155,7 @@ impl LanClientSession {
             return LanClientError::FingerprintMismatch;
         }
 
-        let _ = identity_store.trust_device(&keys.peer, 0);
+        self.persist_trusted_peer(identity_store, &keys.peer);
 
         // Client TX = k_tcp_c2h, Client RX = k_tcp_h2c.
         let encrypted_io =
@@ -1232,6 +1259,8 @@ impl LanClientSession {
                 local_udp_port,
                 host_name: keys.peer.device_name.clone(),
                 host_fingerprint: keys.peer.fingerprint.clone(),
+                trust_persist_failures: self.trust_persist_failures,
+                last_trust_persist_error: self.last_trust_persist_error.clone(),
                 ..Default::default()
             };
         }
@@ -2483,5 +2512,39 @@ mod tests {
             queue.back().unwrap().frame_seq,
             K_MAX_ASYNC_READY_FRAMES as u32 + 4
         );
+    }
+
+    #[test]
+    fn trust_device_persistence_failure_is_surfaced_in_stats() {
+        let dir = std::env::temp_dir().join(format!(
+            "deskmate_lan_client_trust_err_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Load from a real file, then replace it with a directory so trust_device() save() fails.
+        let store_path = dir.join("identity.json");
+        let mut store = LanIdentityStore::new();
+        store.load_or_create(&store_path.to_string_lossy()).unwrap();
+        std::fs::remove_file(&store_path).unwrap();
+        std::fs::create_dir_all(&store_path).unwrap();
+        let peer = LanPeerIdentity {
+            fingerprint: "11:22:33:44".to_string(),
+            device_name: "HostPC".to_string(),
+            ed25519_public: [9u8; 32],
+            platform: ClientPlatform::MacOS,
+        };
+        let mut session = LanClientSession::new();
+        session.persist_trusted_peer(&mut store, &peer);
+
+        let stats = session.stats();
+        assert_eq!(stats.trust_persist_failures, 1);
+        assert!(
+            stats.last_trust_persist_error.contains("11:22:33:44"),
+            "unexpected error message: {}",
+            stats.last_trust_persist_error
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
