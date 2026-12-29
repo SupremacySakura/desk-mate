@@ -304,48 +304,76 @@ export struct ModeGridView {
     .onClick(onTap)
   }
 
+  private modeSpecIndex(entryId: ModeLaunchEntryId): number {
+    return this.indexOfSpec(this.visibleSpecs(), entryId);
+  }
+
+  private modeSpecCount(): number {
+    return this.visibleSpecs().length;
+  }
+
+  private isCompactReorderStyle(): boolean {
+    return this.listMode || this.isCompactLayout();
+  }
+
+  private modeItemRenderKey(prefix: string, spec: ModeCoverSpec): string {
+    const specs: Array<ModeCoverSpec> = this.visibleSpecs();
+    return `${prefix}:${spec.id}:${this.indexOfSpec(specs, spec.id)}:${specs.length}:${this.reorderEditing ? 1 : 0}:${this.listMode ? 1 : 0}:${this.isCompactLayout() ? 1 : 0}:${this.isModeRunning(spec.id) ? 1 : 0}:${this.isModeAvailable(spec.id) ? 1 : 0}:${this.modeUnavailableTag(spec.id)}:${this.modeSubtitle(spec)}:${this.lastHostModeId}:${this.themeKey()}`;
+  }
+
+  private modeRowRenderKey(row: Array<ModeCoverSpec>, rowIndex: number): string {
+    const specs: Array<ModeCoverSpec> = this.visibleSpecs();
+    const rowSig: string = row.map((s: ModeCoverSpec) =>
+      `${s.id}:${this.isModeRunning(s.id) ? 1 : 0}:${this.isModeAvailable(s.id) ? 1 : 0}:${this.modeUnavailableTag(s.id)}`
+    ).join('|');
+    return `mode-grid-row-2-${rowIndex}:${specs.length}:${this.reorderEditing ? 1 : 0}:${this.isCompactLayout() ? 1 : 0}:${rowSig}:${this.lastHostModeId}:${this.themeKey()}`;
+  }
+
   @Builder
-  private reorderControlsRow(index: number, total: number, compactStyle: boolean) {
+  private reorderControlsRow(entryId: ModeLaunchEntryId) {
     Row({ space: 4 }) {
       Button({ type: ButtonType.Circle }) {
         StudioGlyph({
           name: 'chevron-up',
-          glyphSize: compactStyle ? 13 : 14,
-          color: index > 0 ? this.theme().text : this.theme().text3,
+          glyphSize: this.isCompactReorderStyle() ? 13 : 14,
+          color: this.modeSpecIndex(entryId) > 0 ? this.theme().text : this.theme().text3,
           strokeWidth: 2
         })
       }
-      .width(compactStyle ? 26 : 28)
-      .height(compactStyle ? 26 : 28)
+      .width(this.isCompactReorderStyle() ? 26 : 28)
+      .height(this.isCompactReorderStyle() ? 26 : 28)
       .backgroundColor(this.theme().surface)
       .border({ width: 0.8, color: this.theme().border })
-      .enabled(index > 0)
-      .opacity(index > 0 ? 1 : 0.4)
+      .enabled(this.modeSpecIndex(entryId) > 0)
+      .opacity(this.modeSpecIndex(entryId) > 0 ? 1 : 0.4)
       .accessibilityText('前移')
       .onClick(() => {
-        if (index > 0) {
-          this.onMoveModeOrder(index, index - 1);
+        const idx: number = this.modeSpecIndex(entryId);
+        if (idx > 0) {
+          this.onMoveModeOrder(idx, idx - 1);
         }
       })
 
       Button({ type: ButtonType.Circle }) {
         StudioGlyph({
           name: 'chevron-down',
-          glyphSize: compactStyle ? 13 : 14,
-          color: index < total - 1 ? this.theme().text : this.theme().text3,
+          glyphSize: this.isCompactReorderStyle() ? 13 : 14,
+          color: this.modeSpecIndex(entryId) < this.modeSpecCount() - 1 ? this.theme().text : this.theme().text3,
           strokeWidth: 2
         })
       }
-      .width(compactStyle ? 26 : 28)
-      .height(compactStyle ? 26 : 28)
+      .width(this.isCompactReorderStyle() ? 26 : 28)
+      .height(this.isCompactReorderStyle() ? 26 : 28)
       .backgroundColor(this.theme().surface)
       .border({ width: 0.8, color: this.theme().border })
-      .enabled(index < total - 1)
-      .opacity(index < total - 1 ? 1 : 0.4)
+      .enabled(this.modeSpecIndex(entryId) < this.modeSpecCount() - 1)
+      .opacity(this.modeSpecIndex(entryId) < this.modeSpecCount() - 1 ? 1 : 0.4)
       .accessibilityText('后移')
       .onClick(() => {
-        if (index < total - 1) {
-          this.onMoveModeOrder(index, index + 1);
+        const idx: number = this.modeSpecIndex(entryId);
+        const count: number = this.modeSpecCount();
+        if (idx >= 0 && idx < count - 1) {
+          this.onMoveModeOrder(idx, idx + 1);
         }
       })
     }
@@ -354,7 +382,7 @@ export struct ModeGridView {
   }
 
   @Builder
-  private modeGridCard(spec: ModeCoverSpec, index: number, total: number) {
+  private modeGridCard(spec: ModeCoverSpec) {
     Column() {
       Stack({ alignContent: Alignment.Center }) {
         Stack({ alignContent: Alignment.Center }) {
@@ -470,7 +498,7 @@ export struct ModeGridView {
         .alignItems(HorizontalAlign.Start)
 
         if (this.reorderEditing) {
-          this.reorderControlsRow(index, total, this.isCompactLayout())
+          this.reorderControlsRow(spec.id)
         }
       }
       .width('100%')
@@ -496,7 +524,7 @@ export struct ModeGridView {
   }
 
   @Builder
-  private modeListCard(spec: ModeCoverSpec, index: number, total: number) {
+  private modeListCard(spec: ModeCoverSpec) {
     Row({ space: 13 }) {
       Stack({ alignContent: Alignment.Center }) {
         StudioGlyph({
@@ -573,7 +601,7 @@ export struct ModeGridView {
       .alignItems(HorizontalAlign.Start)
 
       if (this.reorderEditing) {
-        this.reorderControlsRow(index, total, true)
+        this.reorderControlsRow(spec.id)
       } else {
         StudioGlyph({
           name: 'chevron-right',
@@ -705,32 +733,26 @@ export struct ModeGridView {
         Column({ space: 12 }) {
           if (this.listMode) {
             Column({ space: 10 }) {
-              ForEach(this.visibleSpecs(), (spec: ModeCoverSpec, idx: number) => {
-                this.modeListCard(spec, idx, this.visibleSpecs().length)
-              }, (spec: ModeCoverSpec, idx: number) =>
-                `list:${spec.id}:${idx}:${this.reorderEditing ? 1 : 0}:${this.isModeRunning(spec.id) ? 1 : 0}:${this.isModeAvailable(spec.id) ? 1 : 0}:${this.lastHostModeId}:${this.themeKey()}`)
+              ForEach(this.visibleSpecs(), (spec: ModeCoverSpec) => {
+                this.modeListCard(spec)
+              }, (spec: ModeCoverSpec) => this.modeItemRenderKey('list', spec))
             }
             .width('100%')
           } else {
             Column({ space: this.isCompactLayout() ? 12 : 16 }) {
               ForEach(
                 this.gridRows(this.visibleSpecs()),
-                (row: Array<ModeCoverSpec>, rowIndex: number) => {
+                (row: Array<ModeCoverSpec>, _rowIndex: number) => {
                   Row({ space: this.isCompactLayout() ? 12 : 16 }) {
                     ForEach(
                       row,
                       (spec: ModeCoverSpec) => {
                         Column() {
-                          this.modeGridCard(
-                            spec,
-                            this.indexOfSpec(this.visibleSpecs(), spec.id),
-                            this.visibleSpecs().length
-                          )
+                          this.modeGridCard(spec)
                         }
                         .layoutWeight(1)
                       },
-                      (spec: ModeCoverSpec) =>
-                        `grid:${spec.id}:${this.indexOfSpec(this.visibleSpecs(), spec.id)}:${this.reorderEditing ? 1 : 0}:${this.isModeRunning(spec.id) ? 1 : 0}:${this.isModeAvailable(spec.id) ? 1 : 0}:${this.lastHostModeId}:${this.isCompactLayout() ? 1 : 0}:${this.themeKey()}`
+                      (spec: ModeCoverSpec) => this.modeItemRenderKey('grid', spec)
                     )
                     if (row.length < 2) {
                       Column().layoutWeight(1)
@@ -739,8 +761,7 @@ export struct ModeGridView {
                   .width('100%')
                   .alignItems(VerticalAlign.Top)
                 },
-                (row: Array<ModeCoverSpec>, rowIndex: number) =>
-                  `mode-grid-row-2-${rowIndex}:${this.reorderEditing ? 1 : 0}:${this.isCompactLayout() ? 1 : 0}:${row.map((s: ModeCoverSpec) => `${s.id}:${this.isModeRunning(s.id) ? 1 : 0}:${this.isModeAvailable(s.id) ? 1 : 0}`).join('|')}:${this.lastHostModeId}:${this.themeKey()}`
+                (row: Array<ModeCoverSpec>, rowIndex: number) => this.modeRowRenderKey(row, rowIndex)
               )
             }
             .width('100%')

@@ -595,7 +595,84 @@ def verify_static_hygiene() -> None:
     if re.search(r"\bthis\.reduceMotion\b(?!\s*\|\|)", hud_no_comments):
         raise AssertionError("DisplayHudOverlay.ets must use this.effectiveReduceMotion() everywhere instead of raw this.reduceMotion")
 
-    print("PASS [hygiene] Zero platform imports, zero any/unknown, zero emojis, 4 HarmonyOS modes (no input_share), HUD reactivity & userReduceMotion verified")
+    # B7A-04: Zero raw Unicode '●' status dot icons across all HarmonyOS ArkTS source files.
+    bullet_hits: list[str] = []
+    for ets_file in sorted(ETS_ROOT.rglob("*.ets")):
+        for line_no, line in enumerate(ets_file.read_text(encoding="utf-8").splitlines(), 1):
+            if "●" in line:
+                bullet_hits.append(f"{ets_file.relative_to(ETS_ROOT)}:{line_no}: {line.strip()}")
+    if bullet_hits:
+        raise AssertionError(f"Raw Unicode '●' status dots remain in ArkTS sources: {bullet_hits}")
+
+    diag_view_src = (ETS_ROOT / "components" / "DiagnosticsView.ets").read_text(encoding="utf-8")
+    if "this.healthDotColor()" not in diag_view_src or ".borderRadius(999)" not in diag_view_src:
+        raise AssertionError("DiagnosticsView.ets must render a native circular indicator dot via healthDotColor()")
+    settings_view_src = SETTINGS_VIEW_ETS.read_text(encoding="utf-8")
+    if "this.diagHeadlineDotColor()" not in settings_view_src or ".borderRadius(999)" not in settings_view_src:
+        raise AssertionError("SettingsView.ets must render a native circular indicator dot via diagHeadlineDotColor()")
+
+    # B5-10: Secondary ArkUI V1 @Builder value-capture & stale ForEach key regressions.
+    home_no_comments = re.sub(r"//[^\n]*", "", HOME_VIEW_ETS.read_text(encoding="utf-8"))
+    tablet_no_comments = re.sub(r"//[^\n]*", "", (ETS_ROOT / "components" / "DrawingTabletView.ets").read_text(encoding="utf-8"))
+    mode_grid_no_comments = re.sub(r"//[^\n]*", "", mode_grid_src)
+
+    merged_chip_sig = re.search(r"private\s+mergedModeChip\s*\(([^)]*)\)", home_no_comments)
+    if not merged_chip_sig:
+        raise AssertionError("HomeView.ets mergedModeChip() not found")
+    for frozen_param in ("index", "total", "rememberedMode"):
+        if re.search(rf"\b{frozen_param}\b", merged_chip_sig.group(1)):
+            raise AssertionError(
+                f"HomeView.ets mergedModeChip() must not capture dynamic '{frozen_param}' by value"
+            )
+    picker_sig = re.search(r"private\s+optionPickerOverlay\s*\(([^)]*)\)", home_no_comments)
+    if not picker_sig or picker_sig.group(1).strip() != "":
+        raise AssertionError("HomeView.ets optionPickerOverlay() must take no parameters and read this.pickerCard directly")
+    hero_key_fn = re.search(r"private\s+heroCardRenderKey\s*\([^)]*\)\s*:\s*string\s*\{.*?\n  \}", home_no_comments, re.DOTALL)
+    if not hero_key_fn:
+        raise AssertionError("HomeView.ets heroCardRenderKey() not found")
+    for required_key_state in (
+        "this.disconnected",
+        "this.userDisconnected",
+        "this.lanSessionActive",
+        "this.hostSupportsMirrorDisplay",
+        "this.hostSupportsStylusPen",
+        "this.isPhone",
+        "this.lastModeForCard(card)",
+        "this.resolvedModeOrder().join(',')",
+    ):
+        if required_key_state not in hero_key_fn.group(0):
+            raise AssertionError(f"HomeView.ets heroCardRenderKey() missing reactive state {required_key_state}")
+    if "this.modeChipRenderKey(card, entryId)" not in home_no_comments or "this.modeRowRenderKey(card, row, rowIndex)" not in home_no_comments:
+        raise AssertionError("HomeView.ets must use reactive modeChipRenderKey() and modeRowRenderKey() in ForEach")
+
+    plus_icon_sig = re.search(r"private\s+plusIcon\s*\(([^)]*)\)", tablet_no_comments)
+    if not plus_icon_sig or plus_icon_sig.group(1).strip() != "":
+        raise AssertionError("DrawingTabletView.ets plusIcon() must take no dynamic color parameter")
+    if "this.expressKeyRenderKey(slot, index)" not in tablet_no_comments:
+        raise AssertionError("DrawingTabletView.ets must use expressKeyRenderKey(slot, index) in ForEach")
+    key_fn = re.search(r"private\s+expressKeyRenderKey\s*\([^)]*\)\s*:\s*string\s*\{.*?\n  \}", tablet_no_comments, re.DOTALL)
+    if not key_fn or "slot.winOverride.hidUsage" not in key_fn.group(0) or "this.isMacHost()" not in key_fn.group(0):
+        raise AssertionError("DrawingTabletView.ets expressKeyRenderKey() must include winOverride fields and isMacHost()")
+
+    for builder_name, forbidden_params in (
+        ("reorderControlsRow", ("index", "total", "compactStyle")),
+        ("modeGridCard", ("index", "total")),
+        ("modeListCard", ("index", "total")),
+    ):
+        bsig = re.search(rf"private\s+{builder_name}\s*\(([^)]*)\)", mode_grid_no_comments)
+        if not bsig:
+            raise AssertionError(f"ModeGridView.ets {builder_name}() not found")
+        for fp in forbidden_params:
+            if re.search(rf"\b{fp}\b", bsig.group(1)):
+                raise AssertionError(
+                    f"ModeGridView.ets {builder_name}() must not capture dynamic '{fp}' by value"
+                )
+    if "this.modeItemRenderKey('list', spec)" not in mode_grid_no_comments or "this.modeItemRenderKey('grid', spec)" not in mode_grid_no_comments:
+        raise AssertionError("ModeGridView.ets must use modeItemRenderKey() for list and grid ForEach keys")
+    if "this.modeRowRenderKey(row, rowIndex)" not in mode_grid_no_comments:
+        raise AssertionError("ModeGridView.ets must use modeRowRenderKey() for grid row ForEach keys")
+
+    print("PASS [hygiene] Zero platform imports, zero any/unknown, zero emojis/bullets, 4 HarmonyOS modes (no input_share), HUD & B5-10 reactivity, and userReduceMotion verified")
 
 
 def main() -> int:

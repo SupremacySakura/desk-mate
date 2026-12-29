@@ -159,7 +159,7 @@ final class SettingsSection {
 
         // 9. 诊断
         ThemeTokens.StabilityLevel stabilityLevel = ThemeTokens.StabilityLevel.WAITING;
-        String stabilityHeadline = "● 等待连接";
+        String stabilityHeadline = "等待连接";
         String stabilityDetail = "尚未连接电脑";
         boolean copiedDiagnostics;
 
@@ -176,6 +176,7 @@ final class SettingsSection {
     static final String TAG_TABLET_NAV_SCROLL = "settings_tablet_nav_scroll";
     static final String TAG_TABLET_RIGHT_SCROLL = "settings_tablet_right_scroll";
     static final String TAG_PHONE_ACCORDION_SCROLL = "settings_phone_accordion_scroll";
+    private static final String TAG_DIAG_DOT = "settings_diag_dot";
     private static final String TAG_DIAG_HEADLINE = "settings_diag_headline";
     private static final String TAG_DIAG_SUB = "settings_diag_sub";
     private static final String TAG_DIAG_COPY_BTN = "settings_diag_copy_btn";
@@ -211,15 +212,14 @@ final class SettingsSection {
         if (settingsRoot == null || p == null || level == null) {
             return;
         }
+        final View dotView = settingsRoot.findViewWithTag(TAG_DIAG_DOT);
+        StudioDrawables.updateCircleDotColor(
+            dotView, StudioDrawables.stabilityDotColor(p, level));
         final View titleView = settingsRoot.findViewWithTag(TAG_DIAG_HEADLINE);
         if (titleView instanceof TextView) {
             final TextView tv = (TextView) titleView;
             UiModels.setTextIfChanged(tv, headline);
-            final int color = (level == ThemeTokens.StabilityLevel.EXCELLENT
-                || level == ThemeTokens.StabilityLevel.GOOD)
-                ? p.onlineText
-                : (level == ThemeTokens.StabilityLevel.FLUCTUATING ? p.warning : p.inkSecondary);
-            tv.setTextColor(color);
+            tv.setTextColor(StudioDrawables.stabilityTextColor(p, level));
         }
         final View subView = settingsRoot.findViewWithTag(TAG_DIAG_SUB);
         if (subView instanceof TextView) {
@@ -302,7 +302,7 @@ final class SettingsSection {
         box.addView(icon, iLp);
 
         final EditText edit = new EditText(activity);
-        edit.setHint("搜索设置（如 分辨率、AOA、HDR、黑屏、没声音）");
+        edit.setHint("搜索设置（如 分辨率、有线、HDR、黑屏、没声音）");
         edit.setHintTextColor(p.inkMuted);
         edit.setTextColor(p.ink);
         edit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
@@ -1229,7 +1229,7 @@ final class SettingsSection {
 
     private static void addLanFecRow(Activity activity, StudioDrawables.Palette p,
                                      LinearLayout card, State s, Callbacks cb, boolean compact) {
-        SettingsRows.addPillSegmentRow(activity, p, card, "局域网 UDP + FEC 抗抖动", "仅私网传输 · 零公网外联",
+        SettingsRows.addPillSegmentRow(activity, p, card, "局域网抗抖动优化", "仅私网传输 · 零公网外联",
             new String[] {
                 String.valueOf(LanClientPolicy.FEC_AUTO),
                 String.valueOf(LanClientPolicy.FEC_HIGH),
@@ -1506,17 +1506,29 @@ final class SettingsSection {
         final LinearLayout tCol = new LinearLayout(activity);
         tCol.setOrientation(LinearLayout.VERTICAL);
 
+        final LinearLayout headlineRow = new LinearLayout(activity);
+        headlineRow.setOrientation(LinearLayout.HORIZONTAL);
+        headlineRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        final View dotView = new View(activity);
+        dotView.setTag(TAG_DIAG_DOT);
+        dotView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        dotView.setBackground(StudioDrawables.circleDot(
+            StudioDrawables.stabilityDotColor(p, s.stabilityLevel)));
+        final int dotPx = UiModels.dp(activity, 7.5f);
+        final LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dotPx, dotPx);
+        dotLp.rightMargin = UiModels.dp(activity, 7f);
+        headlineRow.addView(dotView, dotLp);
+
         final TextView headlineTv = new TextView(activity);
         headlineTv.setTag(TAG_DIAG_HEADLINE);
         headlineTv.setText(s.stabilityHeadline);
         headlineTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         headlineTv.setTypeface(Typeface.DEFAULT_BOLD);
-        final int headlineColor = (s.stabilityLevel == ThemeTokens.StabilityLevel.EXCELLENT
-            || s.stabilityLevel == ThemeTokens.StabilityLevel.GOOD)
-            ? p.onlineText
-            : (s.stabilityLevel == ThemeTokens.StabilityLevel.FLUCTUATING ? p.warning : p.inkSecondary);
-        headlineTv.setTextColor(headlineColor);
-        tCol.addView(headlineTv, UiModels.bottomMarginLp(activity, 2f));
+        headlineTv.setTextColor(StudioDrawables.stabilityTextColor(p, s.stabilityLevel));
+        headlineRow.addView(headlineTv, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        tCol.addView(headlineRow, UiModels.bottomMarginLp(activity, 2f));
 
         final TextView subTv = new TextView(activity);
         subTv.setTag(TAG_DIAG_SUB);
@@ -1561,14 +1573,29 @@ final class SettingsSection {
         viewRow.addView(viewLbl, new LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        final TextView viewBtn = new TextView(activity);
-        viewBtn.setText("查看 ›");
-        viewBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        viewBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        viewBtn.setTextColor(p.accentDeep);
+        final LinearLayout viewBtn = new LinearLayout(activity);
+        viewBtn.setOrientation(LinearLayout.HORIZONTAL);
         viewBtn.setGravity(Gravity.CENTER);
-        viewBtn.setPadding(UiModels.dp(activity, 12f), 0, UiModels.dp(activity, 12f), 0);
+        viewBtn.setClickable(true);
+        viewBtn.setFocusable(true);
+        viewBtn.setPadding(UiModels.dp(activity, 12f), 0, UiModels.dp(activity, 9f), 0);
         viewBtn.setBackground(StudioDrawables.pill(activity, p.accentSoft, Color.TRANSPARENT, 0f));
+
+        final TextView viewBtnText = new TextView(activity);
+        viewBtnText.setText("查看");
+        viewBtnText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        viewBtnText.setTypeface(Typeface.DEFAULT_BOLD);
+        viewBtnText.setTextColor(p.accentDeep);
+        viewBtn.addView(viewBtnText);
+
+        final ImageView viewBtnChevron = UiIcons.glyphImage(
+            activity, VectorGlyphDrawable.Glyph.CHEVRON_RIGHT, p.accentDeep, 13f);
+        viewBtnChevron.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        final LinearLayout.LayoutParams chevLp = new LinearLayout.LayoutParams(
+            UiModels.dp(activity, 13f), UiModels.dp(activity, 13f));
+        chevLp.leftMargin = UiModels.dp(activity, 2f);
+        viewBtn.addView(viewBtnChevron, chevLp);
+
         UiModels.attachPressScale(viewBtn);
         viewBtn.setOnClickListener(v -> cb.onOpenDiagnosticsPage());
         viewRow.addView(viewBtn, new LinearLayout.LayoutParams(

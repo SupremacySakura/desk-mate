@@ -5,7 +5,7 @@
 
 use deskmate_app::{
     config::load_config_v2_with_outcome, default_config_v2_path, perf_panel_size, AppState,
-    ConfigV2, ConfigWriter, HostStateSnapshot, SettingsSection,
+    ConfigV2, ConfigWriter, HostStateSnapshot, SettingsSection, CMD_DIAGNOSTICS_REFRESH,
 };
 #[cfg(feature = "native-shim")]
 use deskmate_platform::NativeHostBackend;
@@ -14,8 +14,8 @@ use deskmate_platform::{
     HostBackendEvent, MockHostBackend, PlatformBackend, TrayCommand, TrayMenuHandle,
 };
 use deskmate_ui::{
-    bind_text_input_keys, compute_tile_rects, FloatingPerfPanel, MainWindowCallbacks,
-    PerfPanelCallbacks, StudioMainWindow,
+    bind_main_window_keys, bind_perf_panel_keys, bind_text_input_keys, compute_tile_rects,
+    FloatingPerfPanel, MainWindowCallbacks, PerfPanelCallbacks, StudioMainWindow,
 };
 use deskmate_ui_kit::QuietGlyphAssets;
 use gpui::{
@@ -180,6 +180,8 @@ fn main() {
     desktop_application(assets, smoke_test)
         .run(move |cx: &mut App| {
             bind_text_input_keys(cx);
+            bind_main_window_keys(cx);
+            bind_perf_panel_keys(cx);
 
             let sys_dark = matches!(
                 cx.window_appearance(),
@@ -634,6 +636,19 @@ fn open_or_focus_main_window(cx: &mut App) {
                     on_hide_to_tray: Rc::new(|_, cx| hide_main_to_tray(cx)),
                     on_exec_command: Rc::new(move |cmd, args| {
                         if let Err(err) = b_cmd.exec_command(cmd, args) {
+                            // `diagnostics.refresh` is best-effort (unsupported on some shims);
+                            // avoid spamming a failure toast when navigating into SystemDiagnostics.
+                            if cmd == CMD_DIAGNOSTICS_REFRESH {
+                                let err_text = err.to_string();
+                                let unsupported = err_text.contains(&format!(
+                                    "failed: {}",
+                                    deskmate_platform::ffi::DM_HOST_ERR_NOT_SUPPORTED
+                                ));
+                                if !unsupported {
+                                    eprintln!("{err}");
+                                }
+                                return;
+                            }
                             eprintln!("{err}");
                             let message = match cmd {
                                 "touch.set_mode" => "设置触控模式失败",

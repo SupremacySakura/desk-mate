@@ -330,7 +330,7 @@ export function evaluateConnectionHealth(input: ConnectionHealthInput): Connecti
   if (!input.connected) {
     return {
       stabilityPct: -1,
-      title: '● 等待连接',
+      title: '等待连接',
       subtitle: '请使用 USB 数据线直连，或在首页通过局域网配对电脑',
       isUnstable: false,
       hasSevereJitter: false,
@@ -382,7 +382,7 @@ export function evaluateConnectionHealth(input: ConnectionHealthInput): Connecti
   if (input.waitingForKeyframe || input.recovering) {
     return {
       stabilityPct: stabilityPct,
-      title: '● 存在波动',
+      title: '存在波动',
       subtitle: input.waitingForKeyframe
         ? `${ch} · 正在等待关键帧恢复画面`
         : `${ch} · 正在恢复画面连接`,
@@ -396,7 +396,7 @@ export function evaluateConnectionHealth(input: ConnectionHealthInput): Connecti
   if (severeJitter) {
     return {
       stabilityPct: stabilityPct,
-      title: '● 存在波动',
+      title: '存在波动',
       subtitle: `${ch} · 帧间隔波动较大（峰值 ${worstGapMs.toFixed(1)} ms）`,
       isUnstable: true,
       hasSevereJitter: true,
@@ -409,7 +409,7 @@ export function evaluateConnectionHealth(input: ConnectionHealthInput): Connecti
       (input.rttMs < 0 || input.rttMs <= 15) && stabilityPct >= 98) {
     return {
       stabilityPct: stabilityPct,
-      title: '● 连接非常稳定',
+      title: '连接非常稳定',
       subtitle: input.fps > 0 ? `${ch} · ${input.fps} FPS 流畅运行` : `${ch} · 正在同步画面参数`,
       isUnstable: false,
       hasSevereJitter: false,
@@ -421,7 +421,7 @@ export function evaluateConnectionHealth(input: ConnectionHealthInput): Connecti
   if (input.frameReady && (input.rttMs < 0 || input.rttMs <= 35) && stabilityPct >= 91) {
     return {
       stabilityPct: stabilityPct,
-      title: '● 连接良好',
+      title: '连接良好',
       subtitle: moderateJitter
         ? `${ch} · ${input.fps > 0 ? `${input.fps} FPS · ` : ''}帧间隔偶有波动（峰值 ${worstGapMs.toFixed(1)} ms）`
         : (input.fps > 0 ? `${ch} · ${input.fps} FPS 稳定运行` : `${ch} · 正在同步画面参数`),
@@ -434,7 +434,7 @@ export function evaluateConnectionHealth(input: ConnectionHealthInput): Connecti
 
   return {
     stabilityPct: stabilityPct,
-    title: '● 存在波动',
+    title: '存在波动',
     subtitle: input.frameReady && input.fps > 0
       ? `${ch} · ${input.fps} FPS · 链路存在波动`
       : `${ch} · 正在同步画面参数`,

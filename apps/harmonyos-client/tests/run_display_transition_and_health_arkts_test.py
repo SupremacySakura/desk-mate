@@ -862,7 +862,7 @@ function makeHealth(overrides) {
     waitingForKeyframe: false,
     recovering: false,
   });
-  check(hJitter.title === '● 存在波动', "health_jitter_90hz", "expected 存在波动, got " + hJitter.title);
+  check(hJitter.title === '存在波动', "health_jitter_90hz", "expected 存在波动, got " + hJitter.title);
   check(hJitter.subtitle.indexOf('流畅运行') < 0, "health_jitter_90hz", "must not say 流畅运行: " + hJitter.subtitle);
   check(hJitter.stabilityPct < 90, "health_jitter_90hz", "stabilityPct should reflect jitter, got " + hJitter.stabilityPct);
   check(hJitter.isUnstable === true, "health_jitter_90hz", "isUnstable expected true");
@@ -883,7 +883,7 @@ function makeHealth(overrides) {
     waitingForKeyframe: false,
     recovering: false,
   });
-  check(hRepeatStall.title === '● 存在波动', "health_repeat_stall", "expected 存在波动, got " + hRepeatStall.title);
+  check(hRepeatStall.title === '存在波动', "health_repeat_stall", "expected 存在波动, got " + hRepeatStall.title);
   check(hRepeatStall.subtitle.indexOf('流畅运行') < 0, "health_repeat_stall", "must not say 流畅运行: " + hRepeatStall.subtitle);
   check(hRepeatStall.hasSevereJitter === true, "health_repeat_stall", "hasSevereJitter expected true");
 
@@ -909,7 +909,7 @@ function makeHealth(overrides) {
       waitingForKeyframe: false,
       recovering: false,
     });
-    check(hs.title === '● 连接非常稳定', label, "expected 连接非常稳定, got " + hs.title);
+    check(hs.title === '连接非常稳定', label, "expected 连接非常稳定, got " + hs.title);
     check(hs.subtitle.indexOf('帧间隔波动较大') < 0, label, "must not falsely warn jitter: " + hs.subtitle);
     check(hs.stabilityPct === 100, label, "expected 100%, got " + hs.stabilityPct);
   }
@@ -930,7 +930,7 @@ function makeHealth(overrides) {
     waitingForKeyframe: false,
     recovering: false,
   });
-  check(hWake.title === '● 连接非常稳定', "health_idle_wake", "expected 连接非常稳定, got " + hWake.title);
+  check(hWake.title === '连接非常稳定', "health_idle_wake", "expected 连接非常稳定, got " + hWake.title);
   check(hWake.subtitle.indexOf('帧间隔波动较大') < 0, "health_idle_wake", "must not falsely warn jitter: " + hWake.subtitle);
   check(hWake.stabilityPct === 100, "health_idle_wake", "expected 100%, got " + hWake.stabilityPct);
 
@@ -950,7 +950,7 @@ function makeHealth(overrides) {
     waitingForKeyframe: false,
     recovering: false,
   });
-  check(hWakeLoss.title === '● 存在波动', "health_wake_with_loss", "expected 存在波动, got " + hWakeLoss.title);
+  check(hWakeLoss.title === '存在波动', "health_wake_with_loss", "expected 存在波动, got " + hWakeLoss.title);
 
   // Recovering / waitingForKeyframe state
   const hRecover = evaluateConnectionHealth({
@@ -966,7 +966,7 @@ function makeHealth(overrides) {
     waitingForKeyframe: true,
     recovering: true,
   });
-  check(hRecover.title === '● 存在波动', "health_recovering", "expected 存在波动, got " + hRecover.title);
+  check(hRecover.title === '存在波动', "health_recovering", "expected 存在波动, got " + hRecover.title);
   check(hRecover.subtitle.indexOf('流畅运行') < 0, "health_recovering", "must not say 流畅运行: " + hRecover.subtitle);
 
   // Smooth 90 Hz LAN
@@ -983,7 +983,7 @@ function makeHealth(overrides) {
     waitingForKeyframe: false,
     recovering: false,
   });
-  check(hLanOk.title === '● 连接非常稳定', "health_lan_ok", "expected 连接非常稳定, got " + hLanOk.title);
+  check(hLanOk.title === '连接非常稳定', "health_lan_ok", "expected 连接非常稳定, got " + hLanOk.title);
   check(hLanOk.subtitle.indexOf('流畅运行') >= 0, "health_lan_ok", "expected 流畅运行, got " + hLanOk.subtitle);
   check(hLanOk.stabilityPct === 100, "health_lan_ok", "expected 100%, got " + hLanOk.stabilityPct);
 
@@ -1001,7 +1001,7 @@ function makeHealth(overrides) {
     waitingForKeyframe: false,
     recovering: false,
   });
-  check(hUsbOk.title === '● 连接非常稳定', "health_usb_ok", "expected 连接非常稳定, got " + hUsbOk.title);
+  check(hUsbOk.title === '连接非常稳定', "health_usb_ok", "expected 连接非常稳定, got " + hUsbOk.title);
   check(hUsbOk.subtitle === 'USB-C · 60 FPS 流畅运行', "health_usb_ok", "unexpected subtitle: " + hUsbOk.subtitle);
 }
 """

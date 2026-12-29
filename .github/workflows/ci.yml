@@ -18,18 +18,13 @@ permissions:
 
 jobs:
   core-and-contracts:
-    name: Core & contracts (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-15]
-    runs-on: ${{ matrix.os }}
+    name: Core & contracts (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install clang and libusb headers (Ubuntu)
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y clang libusb-1.0-0-dev
@@ -140,6 +135,15 @@ jobs:
         run: |
           cargo check --locked --manifest-path rust/Cargo.toml --workspace --target aarch64-apple-darwin
           cargo check --locked --manifest-path rust/Cargo.toml --workspace --target x86_64-apple-darwin
+
+      - name: Run desktop-core clippy
+        run: cargo clippy --locked --manifest-path desktop-core/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests and C ABI/facade C++ tests
+        run: make test
+
+      - name: Run desktop-core tests
+        run: cargo test --locked --manifest-path desktop-core/Cargo.toml
 
       - name: Install libusb
         run: |

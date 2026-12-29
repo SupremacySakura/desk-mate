@@ -17,6 +17,47 @@
 - [ ] 受影响的中英文 README、平台 README、架构或协议文档已同步。
 - [ ] 正式发布动作已取得用户明确授权。
 
+## 发版前校验命令
+
+将待发布产物与 `.sha256` sidecar 汇总到 `dist/release/` 后执行（`<64-hex-pubkey>` 为客户端内置公钥 `UPDATE_PUBLIC_KEY_HEX`）：
+
+```bash
+# 1. 校验清单工具自测与 Homebrew Cask 渲染器自测
+python3 scripts/release-manifest.py self-test
+python3 scripts/render-homebrew-cask.py --self-test
+
+# 2. 校验更新清单 Schema、SemVer、UTC 时间戳、URL 白名单及 Ed25519 签名
+python3 scripts/release-manifest.py verify \
+  --manifest dist/release/update-manifest.json \
+  --pubkey <64-hex-pubkey>
+
+# 3. 校验发布目录内所有 .sha256 sidecar（无孤儿、无篡改）、清单与本地产物 sha256/size 一致性，
+#    并强制检查 Android APK 与 HarmonyOS HAP 是否齐全
+python3 scripts/release-manifest.py check-bundle \
+  --dir dist/release \
+  --manifest dist/release/update-manifest.json \
+  --pubkey <64-hex-pubkey> \
+  --require-android \
+  --require-harmonyos
+```
+
+各端补充校验：
+
+- **Android APK**：确认 16 KB 页对齐、签名与包元数据一致：
+  ```bash
+  "$BUILD_TOOLS/zipalign" -c -P 16 4 dist/android/DeskMate-v<ver>-android.apk
+  "$BUILD_TOOLS/apksigner" verify --verbose dist/android/DeskMate-v<ver>-android.apk
+  "$BUILD_TOOLS/aapt2" dump badging dist/android/DeskMate-v<ver>-android.apk | head -5
+  ```
+- **HarmonyOS signed HAP**：确认归档包为正式签名产物（`dist/harmonyos/DeskMate-v<ver>-harmonyos-signed.hap` 且配套 `.sha256`），并使用 DevEco `hap-sign-tool` 核验签名证书与包信息（或记录本地/商店签名结果）：
+  ```bash
+  hap-sign-tool verify-app -inFile dist/harmonyos/DeskMate-v<ver>-harmonyos-signed.hap
+  shasum -a 256 -c dist/harmonyos/DeskMate-v<ver>-harmonyos-signed.hap.sha256
+  ```
+- **macOS Host**：`make -C apps/macos-host check-app ARCH=<arm64|x86_64>` 校验自包含 `.app`、签名与依赖路径。
+- **Windows Host**：在 Windows 构建机或 CI 执行 `apps/windows-host/verify-gpui.ps1` 并核对 `.exe`/`.zip`/安装器 `.sha256`。
+- **跨平台一致性核对**：确认 Git Tag `v<ver>` 与 `apps/macos-host/Info.plist`（`CFBundleShortVersionString`）、Windows/Android/HarmonyOS 版本号一致，且 `update-manifest.json` 内各平台下载 URL、文件字节大小与 SHA-256 与 GitHub Release 实际附件完全一致。
+
 现有 `v*` 标签会独立触发 macOS 和 Windows 发布工作流，未等待主 CI 完成。实际发版时必须先确认本清单中的前置证据，不能用标签触发代替质量门禁。Runner 容量不足时可补做受信任环境的同等检查并记录。
 
 ## 紧急修复

@@ -3743,7 +3743,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             final ThemeTokens.StabilityLevel level = ThemeTokens.gradeStability(
                 diag.connected, diag.streaming, "lan".equals(activeTransport),
                 diag.fps, diag.rttMs, diag.lanLossPct, diag.framesDropped, diag.lanUnrecoverable);
-            final String headline = "● " + level.title;
+            final String headline = level.title;
             final String detail;
             if (!diag.connected) {
                 detail = "尚未连接电脑";
@@ -3797,7 +3797,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 : (isLan
                     ? (isLanConnecting
                         ? "正在连接…"
-                        : (activeIsUsbIp ? "USB 共享网络已连接 · 协商中" : "局域网已连接 · 协商中"))
+                        : (activeIsUsbIp ? "USB 共享网络已连接 · 准备中" : "局域网已连接 · 准备中"))
                     : (usbSessionDisconnected
                         ? (usbSessionFailed ? "连接异常 · 点击重连" : "会话已断开 · 点击重连")
                         : "USB 已连接 · 准备中"));
@@ -4067,7 +4067,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         s.stabilityLevel = ThemeTokens.gradeStability(
             diag.connected, diag.streaming, "lan".equals(activeTransport),
             diag.fps, diag.rttMs, diag.lanLossPct, diag.framesDropped, diag.lanUnrecoverable);
-        s.stabilityHeadline = "● " + s.stabilityLevel.title;
+        s.stabilityHeadline = s.stabilityLevel.title;
         if (!diag.connected) {
             s.stabilityDetail = "尚未连接电脑";
         } else {
@@ -4097,7 +4097,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             d.connected = false;
             d.streaming = false;
             d.needsRetry = "usb".equals(diagnosticsInspectTarget.channel);
-            d.retryLabel = "usb".equals(diagnosticsInspectTarget.channel) ? "重新握手 USB 连接" : "重试连接";
+            d.retryLabel = "usb".equals(diagnosticsInspectTarget.channel) ? "重新连接 USB" : "重试连接";
             d.hostName = diagnosticsInspectTarget.name;
             d.resolution = "--";
             d.codec = "--";
@@ -4129,7 +4129,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         d.connected = d.usbConnected || d.lanActive;
         d.streaming = d.connected && engine != null && "streaming".equals(engine.session);
         d.needsRetry = !d.lanActive && (isDisconnected() || link.state == AccessoryLink.State.ERROR);
-        d.retryLabel = link.state == AccessoryLink.State.ERROR ? "重试连接" : "重新握手 USB 连接";
+        d.retryLabel = link.state == AccessoryLink.State.ERROR ? "重试连接" : "重新连接 USB";
         d.hostName = d.connected ? activeHostIdentity().name : "未连接电脑";
         d.resolution = !activeResolution.isEmpty() ? activeResolution : "--";
         d.codec = !activeCodec.isEmpty()
@@ -4646,7 +4646,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 lanFecMode = LanClientPolicy.normalizeFecMode(level);
                 prefs.edit().putInt(KEY_LAN_FEC_MODE, lanFecMode).apply();
                 if (lanSessionActive) {
-                    showToast("局域网 FEC 级别将在下次连接时生效");
+                    showToast("局域网抗抖动设置将在下次连接时生效");
                 }
                 lastStructureKey = "";
                 renderAll();

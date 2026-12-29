@@ -6,6 +6,7 @@ use crate::traits::{
 use crossbeam_channel::{bounded, Receiver, Sender};
 use deskmate_app::PerfSample;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// Pure-Rust mock implementation of `PlatformBackend` (ABI v2).
 pub struct MockHostBackend {
@@ -15,6 +16,7 @@ pub struct MockHostBackend {
     tick: AtomicU64,
     revision: AtomicU64,
     service_running: AtomicBool,
+    recorded_commands: Mutex<Vec<(String, String)>>,
 }
 
 impl Default for MockHostBackend {
@@ -75,7 +77,24 @@ impl MockHostBackend {
             tick: AtomicU64::new(0),
             revision: AtomicU64::new(1),
             service_running: AtomicBool::new(true),
+            recorded_commands: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Returns a snapshot of all `(command_id, args_json)` pairs passed to `exec_command`.
+    pub fn recorded_commands(&self) -> Vec<(String, String)> {
+        self.recorded_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Clears all recorded commands from previous operations.
+    pub fn clear_recorded_commands(&self) {
+        self.recorded_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 
@@ -145,6 +164,10 @@ impl PlatformBackend for MockHostBackend {
     }
 
     fn exec_command(&self, command_id: &str, args_json: &str) -> Result<(), PlatformError> {
+        self.recorded_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((command_id.to_string(), args_json.to_string()));
         if command_id == "service.set_running" {
             let enabled = !args_json.contains("false");
             self.service_running.store(enabled, Ordering::Relaxed);
@@ -194,5 +217,43 @@ mod tests {
             .unwrap();
         let ev = backend.event_receiver().try_recv().unwrap();
         assert!(matches!(ev, HostBackendEvent::StateDirty { .. }));
+        assert_eq!(
+            backend.recorded_commands(),
+            vec![(
+                "service.set_running".to_string(),
+                r#"{"enabled":false}"#.to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn mock_backend_records_diagnostics_refresh_once_per_transition() {
+        use deskmate_app::{
+            DiagnosticsRefreshTracker, NavMode, SettingsSection, CMD_DIAGNOSTICS_REFRESH,
+        };
+
+        let backend = MockHostBackend::new();
+        let mut tracker = DiagnosticsRefreshTracker::new();
+        let mut step = |nav, sec| {
+            if tracker.observe(nav, sec) {
+                backend.exec_command(CMD_DIAGNOSTICS_REFRESH, "{}").unwrap();
+            }
+        };
+
+        step(NavMode::Devices, SettingsSection::General);
+        step(NavMode::Settings, SettingsSection::General);
+        step(NavMode::Settings, SettingsSection::SystemDiagnostics);
+        step(NavMode::Settings, SettingsSection::SystemDiagnostics);
+        step(NavMode::Settings, SettingsSection::Input);
+        step(NavMode::Settings, SettingsSection::SystemDiagnostics);
+
+        let recorded = backend.recorded_commands();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded
+            .iter()
+            .all(|(cmd, args)| cmd == "diagnostics.refresh" && args == "{}"));
+
+        backend.clear_recorded_commands();
+        assert!(backend.recorded_commands().is_empty());
     }
 }

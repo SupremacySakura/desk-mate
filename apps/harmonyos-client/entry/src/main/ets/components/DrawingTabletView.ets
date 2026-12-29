@@ -824,6 +824,17 @@ export struct DrawingTabletView {
     return formatExpressKeySidebarSubLabel(slot, this.isMacHost(), this.softwareEraser, held);
   }
 
+  private expressKeyRenderKey(slot: ExpressKeySlot, index: number): string {
+    const winSig: string = slot.winOverride !== undefined
+      ? `${slot.winOverride.usePrimaryMod ? 1 : 0}_${slot.winOverride.modMask}_${slot.winOverride.hidUsage}`
+      : 'none';
+    return `${this.activeProfile().id}_${index}_${slot.id}_${slot.label}_${slot.actionType}_${slot.usePrimaryMod ? 1 : 0}_${slot.modMask}_${slot.hidUsage}_${slot.repeatOnHold ? 1 : 0}_${winSig}_${this.isMacHost() ? 1 : 0}_${this.appearanceMode}_${this.systemDark ? 1 : 0}_${this.accentPreset}_${this.customAccentHex}`;
+  }
+
+  private canAddMoreProfiles(): boolean {
+    return this.expressKeysConfig.profiles.length < MAX_EXPRESS_KEY_PROFILES;
+  }
+
   private shouldScrollSidebarKeys(): boolean {
     const count: number = this.activeProfile().keys.length;
     if (count <= 0) {
@@ -977,7 +988,7 @@ export struct DrawingTabletView {
             (slot: ExpressKeySlot, index: number) => {
               this.expressKeyButton(slot, index)
             },
-            (slot: ExpressKeySlot, index: number) => `${this.activeProfile().id}_${index}_${slot.id}_${slot.label}_${slot.actionType}_${slot.usePrimaryMod ? 1 : 0}_${slot.modMask}_${slot.hidUsage}_${slot.repeatOnHold ? 1 : 0}_${slot.winOverride !== undefined ? 1 : 0}_${this.appearanceMode}_${this.systemDark ? 1 : 0}_${this.accentPreset}_${this.customAccentHex}`
+            (slot: ExpressKeySlot, index: number) => this.expressKeyRenderKey(slot, index)
           )
         }
         .width('100%')
@@ -1047,18 +1058,18 @@ export struct DrawingTabletView {
   }
 
   @Builder
-  private plusIcon(color: ResourceColor) {
+  private plusIcon() {
     Stack({ alignContent: Alignment.Center }) {
       Row()
         .width(10)
         .height(1.5)
         .borderRadius(1)
-        .backgroundColor(color)
+        .backgroundColor(this.canAddMoreProfiles() ? this.theme().onPrimary : this.theme().text3)
       Column()
         .width(1.5)
         .height(10)
         .borderRadius(1)
-        .backgroundColor(color)
+        .backgroundColor(this.canAddMoreProfiles() ? this.theme().onPrimary : this.theme().text3)
     }
     .width(13)
     .height(13)
@@ -1136,7 +1147,7 @@ export struct DrawingTabletView {
         // Quick "+ 新增场景" entry
         Button({ type: ButtonType.Normal }) {
           Row({ space: 7 }) {
-            this.plusIcon(this.expressKeysConfig.profiles.length < MAX_EXPRESS_KEY_PROFILES ? this.theme().onPrimary : this.theme().text3)
+            this.plusIcon()
             Text(
               this.expressKeysConfig.profiles.length < MAX_EXPRESS_KEY_PROFILES
                 ? '新增场景…'

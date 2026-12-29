@@ -42,7 +42,7 @@ final class DiagnosticsSection {
         String transportTag = "none";
         boolean clientSupportsHevc444;
         boolean needsRetry;
-        String retryLabel = "重新握手 USB 连接";
+        String retryLabel = "重新连接 USB";
         String hostName = "未连接电脑";
         String resolution = "--";
         String codec = "--";
@@ -58,6 +58,7 @@ final class DiagnosticsSection {
         final List<String[]> detailRows = new ArrayList<>();
     }
 
+    private View heroDotView;
     private TextView heroDotTitle;
     private TextView heroSubtitle;
     private final TextView[] cardValues = new TextView[4];
@@ -103,10 +104,24 @@ final class DiagnosticsSection {
         final LinearLayout heroCol = new LinearLayout(activity);
         heroCol.setOrientation(LinearLayout.VERTICAL);
 
+        final LinearLayout heroTitleRow = new LinearLayout(activity);
+        heroTitleRow.setOrientation(LinearLayout.HORIZONTAL);
+        heroTitleRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        heroDotView = new View(activity);
+        heroDotView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        heroDotView.setBackground(StudioDrawables.circleDot(palette.offline));
+        final int dotPx = UiModels.dp(activity, 8f);
+        final LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dotPx, dotPx);
+        dotLp.rightMargin = UiModels.dp(activity, 7f);
+        heroTitleRow.addView(heroDotView, dotLp);
+
         heroDotTitle = new TextView(activity);
         heroDotTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f);
         heroDotTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        heroCol.addView(heroDotTitle, UiModels.bottomMarginLp(activity, 4f));
+        heroTitleRow.addView(heroDotTitle, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        heroCol.addView(heroTitleRow, UiModels.bottomMarginLp(activity, 4f));
 
         heroSubtitle = new TextView(activity);
         heroSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
@@ -179,7 +194,7 @@ final class DiagnosticsSection {
 
         // 3. Conditional reconnect action
         final TextView retry = new TextView(activity);
-        retry.setText("重新握手 USB 连接");
+        retry.setText("重新连接 USB");
         retry.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         retry.setTypeface(Typeface.DEFAULT_BOLD);
         retry.setTextColor(palette.accentDeep);
@@ -299,16 +314,13 @@ final class DiagnosticsSection {
             data.framesDropped,
             data.lanUnrecoverable);
 
-        final int headlineColor;
-        if (!effectiveConnected) {
-            headlineColor = palette.inkSecondary;
-        } else if (level == ThemeTokens.StabilityLevel.FLUCTUATING) {
-            headlineColor = palette.warning;
-        } else {
-            headlineColor = palette.onlineText;
-        }
-        UiModels.setTextIfChanged(heroDotTitle, "● " + level.title);
-        heroDotTitle.setTextColor(headlineColor);
+        final ThemeTokens.StabilityLevel visualLevel = effectiveConnected
+            ? level
+            : ThemeTokens.StabilityLevel.WAITING;
+        StudioDrawables.updateCircleDotColor(
+            heroDotView, StudioDrawables.stabilityDotColor(palette, visualLevel));
+        UiModels.setTextIfChanged(heroDotTitle, level.title);
+        heroDotTitle.setTextColor(StudioDrawables.stabilityTextColor(palette, visualLevel));
 
         final String subtitleText;
         if (!effectiveConnected) {

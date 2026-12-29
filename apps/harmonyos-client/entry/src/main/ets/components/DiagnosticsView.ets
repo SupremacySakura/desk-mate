@@ -186,17 +186,36 @@ export struct DiagnosticsView {
   private healthTitle(): string {
     if (this.isInspectingOtherDevice()) {
       if (!this.inspectedCard.paired || this.inspectedCard.state === 'unpaired') {
-        return '● 在线 · 待配对';
+        return '在线 · 待配对';
       }
       if (this.inspectedCard.state === 'online') {
-        return '● 在线 · 未连接';
+        return '在线 · 未连接';
       }
       if (this.inspectedCard.statusText.includes('已断开')) {
-        return '● 未连接 · 已断开';
+        return '未连接 · 已断开';
       }
-      return '● 未连接 · 离线';
+      return '未连接 · 离线';
     }
     return this.connectionHealth().title;
+  }
+
+  private healthDotColor(): string {
+    if (this.isInspectingOtherDevice()) {
+      if (!this.inspectedCard.paired || this.inspectedCard.state === 'unpaired') {
+        return this.theme().unpaired;
+      }
+      if (this.inspectedCard.state === 'online') {
+        return this.theme().online;
+      }
+      return this.theme().offline;
+    }
+    if (!this.isConnectedActive()) {
+      return this.theme().offline;
+    }
+    if (this.connectionHealth().isUnstable) {
+      return this.theme().unpaired;
+    }
+    return this.theme().online;
   }
 
   private healthColor(): string {
@@ -321,10 +340,19 @@ export struct DiagnosticsView {
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
               }
-              Text(this.healthTitle())
-                .fontSize(16.5)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(this.healthColor())
+              Row({ space: 7 }) {
+                Column()
+                  .width(7.5)
+                  .height(7.5)
+                  .borderRadius(999)
+                  .backgroundColor(this.healthDotColor())
+                  .flexShrink(0)
+                Text(this.healthTitle())
+                  .fontSize(16.5)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(this.healthColor())
+              }
+              .alignItems(VerticalAlign.Center)
               Text(this.healthSubtitle())
                 .fontSize(12)
                 .fontColor(this.theme().text2)
@@ -422,7 +450,7 @@ export struct DiagnosticsView {
                 .onClick(() => this.onConnectInspectedLan(this.inspectedCard))
             }
           } else if (!this.isConnectedActive() && !this.isLanChannel()) {
-            Button('重新握手 USB 连接', { type: ButtonType.Normal })
+            Button('重新连接 USB', { type: ButtonType.Normal })
               .width('100%')
               .height(42)
               .fontSize(13)
@@ -437,7 +465,7 @@ export struct DiagnosticsView {
           Column({ space: 0 }) {
             Button({ type: ButtonType.Normal }) {
               Row() {
-                Text(this.technicalExpanded ? '收起底层专业日志' : '展开底层专业日志')
+                Text(this.technicalExpanded ? '收起技术详情' : '展开技术详情')
                   .fontSize(13)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(this.theme().text2)

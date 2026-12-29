@@ -1030,34 +1030,13 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                 let swapScript = workDir.appendingPathComponent("swap-and-relaunch.sh")
                 let pid = ProcessInfo.processInfo.processIdentifier
                 let backupAppPath = parentDir.appendingPathComponent(".DeskMate.app.bak-\(pid)").path
-                let scriptBody = """
-                #!/bin/sh
-                OLD_PID="\(pid)"
-                TARGET="\(Self.shEscape(currentAppURL.path))"
-                NEW_APP="\(Self.shEscape(extractedApp.path))"
-                BACKUP="\(Self.shEscape(backupAppPath))"
-                WORKDIR="\(Self.shEscape(workDir.path))"
-
-                i=0
-                while kill -0 "$OLD_PID" 2>/dev/null && [ "$i" -lt 150 ]; do
-                  sleep 0.1
-                  i=$((i + 1))
-                done
-
-                rm -rf "$BACKUP"
-                if [ -e "$TARGET" ]; then
-                  mv "$TARGET" "$BACKUP" || exit 1
-                fi
-                if ! mv "$NEW_APP" "$TARGET"; then
-                  if [ -e "$BACKUP" ] && [ ! -e "$TARGET" ]; then
-                    mv "$BACKUP" "$TARGET"
-                  fi
-                  exit 1
-                fi
-                rm -rf "$BACKUP"
-                rm -rf "$WORKDIR"
-                /usr/bin/open -n "$TARGET"
-                """
+                let scriptBody = Self.buildSwapAndRelaunchScript(
+                    oldPID: pid,
+                    targetPath: currentAppURL.path,
+                    newAppPath: extractedApp.path,
+                    backupPath: backupAppPath,
+                    workDirPath: workDir.path
+                )
                 try scriptBody.write(to: swapScript, atomically: true, encoding: .utf8)
                 try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: swapScript.path)
 
@@ -1419,6 +1398,55 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         case 65...70: return ch - 55
         default: return nil
         }
+    }
+
+    internal static func buildSwapAndRelaunchScript(
+        oldPID: Int32,
+        targetPath: String,
+        newAppPath: String,
+        backupPath: String,
+        workDirPath: String,
+        maxWaitIterations: Int = 150,
+        sleepIntervalSeconds: String = "0.1",
+        relaunchExecutable: String = "/usr/bin/open"
+    ) -> String {
+        let maxWait = max(0, maxWaitIterations)
+        return """
+        #!/bin/sh
+        OLD_PID="\(oldPID)"
+        TARGET="\(shEscape(targetPath))"
+        NEW_APP="\(shEscape(newAppPath))"
+        BACKUP="\(shEscape(backupPath))"
+        WORKDIR="\(shEscape(workDirPath))"
+        MAX_WAIT="\(maxWait)"
+        SLEEP_INTERVAL="\(shEscape(sleepIntervalSeconds))"
+        RELAUNCH_BIN="\(shEscape(relaunchExecutable))"
+
+        i=0
+        while kill -0 "$OLD_PID" 2>/dev/null && [ "$i" -lt "$MAX_WAIT" ]; do
+          sleep "$SLEEP_INTERVAL"
+          i=$((i + 1))
+        done
+
+        if kill -0 "$OLD_PID" 2>/dev/null; then
+          echo "DeskMate update aborted: process $OLD_PID is still running after waiting; leaving $TARGET untouched." >&2
+          exit 1
+        fi
+
+        rm -rf "$BACKUP"
+        if [ -e "$TARGET" ]; then
+          mv "$TARGET" "$BACKUP" || exit 1
+        fi
+        if ! mv "$NEW_APP" "$TARGET"; then
+          if [ -e "$BACKUP" ] && [ ! -e "$TARGET" ]; then
+            mv "$BACKUP" "$TARGET"
+          fi
+          exit 1
+        fi
+        rm -rf "$BACKUP"
+        rm -rf "$WORKDIR"
+        "$RELAUNCH_BIN" -n "$TARGET"
+        """
     }
 
     private static func shEscape(_ text: String) -> String {

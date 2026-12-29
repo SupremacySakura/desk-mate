@@ -4,13 +4,24 @@ use deskmate_app::{
 };
 use deskmate_ui_kit::{expand_collapse_icon, glyph, mono_font_family, pin_icon, Palette, Radii};
 use gpui::{
-    canvas, div, ease_out_quint, fill, point, prelude::*, px, quad, size, Animation,
-    AnimationExt, App, BorderStyle, Bounds, Context, Entity, Font, FontWeight, MouseButton,
-    MouseDownEvent, PathBuilder, SharedString, TextAlign, TextRun, Window, WindowControlArea,
+    actions, canvas, div, ease_out_quint, fill, point, prelude::*, px, quad, size, Animation,
+    AnimationExt, App, BorderStyle, Bounds, Context, Entity, FocusHandle, Focusable, Font,
+    FontWeight, KeyBinding, MouseButton, MouseDownEvent, PathBuilder, SharedString, TextAlign,
+    TextRun, Window, WindowControlArea,
 };
 use std::rc::Rc;
 use std::time::Duration;
 use crate::row_kit::{flex_row, mono_plain_style, mono_txt_style, txt_plain_style, txt_style};
+
+actions!(floating_perf_panel, [DismissPerfPanel]);
+
+pub fn bind_perf_panel_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(
+        "escape",
+        DismissPerfPanel,
+        Some("FloatingPerfPanel"),
+    )]);
+}
 
 pub type PanelActionCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -31,7 +42,14 @@ pub struct PerfPanelCallbacks {
 pub struct FloatingPerfPanel {
     state: Entity<AppState>,
     callbacks: PerfPanelCallbacks,
+    focus_handle: FocusHandle,
     _tick_task: gpui::Task<()>,
+}
+
+impl Focusable for FloatingPerfPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 impl FloatingPerfPanel {
@@ -41,6 +59,7 @@ impl FloatingPerfPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus_handle = cx.focus_handle().tab_stop(false);
         let state_tick = state.clone();
         // Match original macOS `Timer(timeInterval: 1.0)` (60 samples = 60s rolling history).
         let tick_task = cx.spawn_in(window, async move |_this, cx| loop {
@@ -66,8 +85,19 @@ impl FloatingPerfPanel {
         Self {
             state,
             callbacks,
+            focus_handle,
             _tick_task: tick_task,
         }
+    }
+
+    fn on_dismiss(
+        &mut self,
+        _: &DismissPerfPanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Zero animation on keyboard-initiated close.
+        (self.callbacks.on_close)(window, cx);
     }
 }
 
@@ -229,6 +259,9 @@ impl Render for FloatingPerfPanel {
 
             let mini_el = div()
                 .id("perf-mini-root")
+                .key_context("FloatingPerfPanel")
+                .track_focus(&self.focus_handle)
+                .on_action(cx.listener(Self::on_dismiss))
                 .size_full()
                 .px(px(10.0))
                 .rounded(px(14.0))
@@ -264,19 +297,19 @@ impl Render for FloatingPerfPanel {
                 )
                 .child(perf_icon_btn(
                     "perf-mini-expand",
-                    18.0,
-                    5.0,
+                    (18.0, 5.0),
                     None,
                     Some(hover_bg),
+                    p.accent,
                     move |w, cx| on_toggle_mini(w, cx),
                     expand_collapse_icon(true, 10.5, p.text2),
                 ))
                 .child(perf_icon_btn(
                     "perf-mini-close",
-                    18.0,
-                    5.0,
+                    (18.0, 5.0),
                     None,
                     Some(hover_bg),
+                    p.accent,
                     move |w, cx| on_close(w, cx),
                     glyph("close", px(10.0), p.text2),
                 ));
@@ -364,6 +397,9 @@ impl Render for FloatingPerfPanel {
         let spark_h = 70.0_f32;
         let expanded_el = div()
             .id("perf-expanded-root")
+            .key_context("FloatingPerfPanel")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_dismiss))
             .size_full()
             .rounded(px(16.0))
             .bg(p.pop)
@@ -443,10 +479,10 @@ impl Render for FloatingPerfPanel {
                     // Tilted pin toggle
                     .child(perf_icon_btn(
                         "perf-btn-pin",
-                        22.0,
-                        6.0,
+                        (22.0, 6.0),
                         pinned.then_some(p.accent_soft),
                         None,
+                        p.accent,
                         move |w, cx| on_toggle_pin(w, cx),
                         pin_icon(
                             12.0,
@@ -457,20 +493,20 @@ impl Render for FloatingPerfPanel {
                     // Mini toggle
                     .child(perf_icon_btn(
                         "perf-btn-mini",
-                        22.0,
-                        6.0,
+                        (22.0, 6.0),
                         None,
                         Some(hover_bg),
+                        p.accent,
                         move |w, cx| on_toggle_mini(w, cx),
                         expand_collapse_icon(false, 10.5, p.text2),
                     ))
                     // Close
                     .child(perf_icon_btn(
                         "perf-btn-close",
-                        22.0,
-                        6.0,
+                        (22.0, 6.0),
                         None,
                         Some(hover_bg),
+                        p.accent,
                         move |w, cx| on_close(w, cx),
                         glyph("close", px(10.0), p.text2),
                     )),
@@ -751,17 +787,23 @@ impl Render for FloatingPerfPanel {
 /// Compact left-aligned metric tile matching Quiet Squircle palette.
 fn perf_icon_btn(
     id: &'static str,
-    size_px: f32,
-    radius: f32,
+    (size_px, radius): (f32, f32),
     bg: Option<gpui::Hsla>,
     hover_bg: Option<gpui::Hsla>,
+    focus_border: gpui::Hsla,
     on_press: impl Fn(&mut Window, &mut App) + 'static,
     icon: impl IntoElement,
 ) -> impl IntoElement {
+    let on_press = Rc::new(on_press);
+    let on_press_key = Rc::clone(&on_press);
     div()
         .id(id)
+        .tab_index(0)
         .size(px(size_px))
         .rounded(px(radius))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .focus_visible(move |s| s.border_color(focus_border))
         .when_some(bg, |d, c| d.bg(c))
         .flex()
         .items_center()
@@ -771,6 +813,12 @@ fn perf_icon_btn(
         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
             cx.stop_propagation();
             on_press(w, cx);
+        })
+        .on_key_down(move |ev, w, cx| {
+            if ev.keystroke.key == "enter" || ev.keystroke.key == "space" {
+                cx.stop_propagation();
+                on_press_key(w, cx);
+            }
         })
         .child(icon)
 }

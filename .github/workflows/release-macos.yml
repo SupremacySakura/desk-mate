@@ -179,10 +179,30 @@ jobs:
             exit 0
           fi
 
+          if [ -z "${TAP_REPO}" ] || ! printf '%s' "${TAP_REPO}" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+            echo "::error::Invalid HOMEBREW_TAP_REPO value: ${TAP_REPO}"
+            exit 1
+          fi
+
+          ASKPASS_SCRIPT="$(mktemp "$RUNNER_TEMP/git-askpass.XXXXXX")"
+          trap 'rm -f "$ASKPASS_SCRIPT"' EXIT
+          cat > "$ASKPASS_SCRIPT" <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' "x-access-token" ;;
+            *Password*) printf '%s\n' "$HOMEBREW_TAP_TOKEN" ;;
+            *) printf '\n' ;;
+          esac
+          EOF
+          chmod 700 "$ASKPASS_SCRIPT"
+          export GIT_ASKPASS="$ASKPASS_SCRIPT"
+          export GIT_TERMINAL_PROMPT=0
+
           TAP_DIR="$RUNNER_TEMP/homebrew-tap"
-          if ! git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${TAP_REPO}.git" "$TAP_DIR"; then
-            echo "::warning::Failed to clone ${TAP_REPO} (repository may not exist yet or token lacks access); skipping tap push without failing release."
-            exit 0
+          rm -rf "$TAP_DIR"
+          if ! git clone "https://github.com/${TAP_REPO}.git" "$TAP_DIR"; then
+            echo "::error::Failed to clone ${TAP_REPO} (verify repository exists and HOMEBREW_TAP_TOKEN has contents:read access)."
+            exit 1
           fi
 
           mkdir -p "$TAP_DIR/Casks"
@@ -193,11 +213,15 @@ jobs:
             exit 0
           fi
 
+          TAP_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Casks/deskmate.rb
           git commit -m "chore(cask): bump deskmate to v${RELEASE_VERSION}"
-          if ! git push origin HEAD; then
-            echo "::warning::Failed to push Cask update to ${TAP_REPO} (check HOMEBREW_TAP_TOKEN permissions or concurrent push conflict); skipping tap push without failing release."
-            exit 0
+          if ! git push origin "HEAD:${TAP_BRANCH}"; then
+            echo "::warning::Initial push to ${TAP_REPO} (${TAP_BRANCH}) failed; attempting git pull --rebase and one retry."
+            if ! git pull --rebase origin "$TAP_BRANCH" || ! git push origin "HEAD:${TAP_BRANCH}"; then
+              echo "::error::Failed to push Cask update to ${TAP_REPO} (${TAP_BRANCH}) — check HOMEBREW_TAP_TOKEN contents:write permission, branch protection, or rebase conflict."
+              exit 1
+            fi
           fi

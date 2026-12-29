@@ -154,7 +154,7 @@ final class ConnectionDiagnostics {
         if (input == null || !input.connected) {
             return new HealthResult(
                 -1,
-                "● 等待连接",
+                "等待连接",
                 "请使用 USB 数据线直连，或在首页通过局域网配对电脑",
                 false, false, false, 0.0);
         }
@@ -199,7 +199,7 @@ final class ConnectionDiagnostics {
         if (input.waitingForKeyframe || input.recovering) {
             return new HealthResult(
                 stabilityPct,
-                "● 存在波动",
+                "存在波动",
                 input.waitingForKeyframe
                     ? (ch + " · 正在等待关键帧恢复画面")
                     : (ch + " · 正在恢复画面连接"),
@@ -209,7 +209,7 @@ final class ConnectionDiagnostics {
         if (severeJitter) {
             return new HealthResult(
                 stabilityPct,
-                "● 存在波动",
+                "存在波动",
                 String.format(Locale.US, "%s · 帧间隔波动较大（峰值 %.1f ms）", ch, worstGapMs),
                 true, true, false, worstGapMs);
         }
@@ -219,7 +219,7 @@ final class ConnectionDiagnostics {
                 && stabilityPct >= 98) {
             return new HealthResult(
                 stabilityPct,
-                "● 连接非常稳定",
+                "连接非常稳定",
                 input.fps > 0
                     ? (ch + " · " + input.fps + " FPS 流畅运行")
                     : (ch + " · 正在同步画面参数"),
@@ -243,14 +243,14 @@ final class ConnectionDiagnostics {
             }
             return new HealthResult(
                 stabilityPct,
-                "● 连接良好",
+                "连接良好",
                 subtitle,
                 false, false, moderateJitter, worstGapMs);
         }
 
         return new HealthResult(
             stabilityPct,
-            "● 存在波动",
+            "存在波动",
             input.frameReady && input.fps > 0
                 ? (ch + " · " + input.fps + " FPS · 链路存在波动")
                 : (ch + " · 正在同步画面参数"),
@@ -524,6 +524,19 @@ final class ConnectionDiagnostics {
         return Double.isFinite(value) ? value : 0.0;
     }
 
+    static String stripLeadingStatusDot(String title) {
+        if (title == null) {
+            return "";
+        }
+        if (title.startsWith("\u25CF ")) {
+            return title.substring(2).trim();
+        }
+        if (title.startsWith("\u25CF")) {
+            return title.substring(1).trim();
+        }
+        return title;
+    }
+
     private static HealthResult parseHealthResultJson(String resp) {
         try {
             final Map<?, ?> data = BridgeJson.parseBridgeData(resp, false, Map.class);
@@ -544,7 +557,7 @@ final class ConnectionDiagnostics {
             final Object worstObj = data.get("worstGapMs");
             final double worstGapMs = worstObj instanceof Number n ? n.doubleValue() : 0.0;
             return new HealthResult(
-                stabilityNum.intValue(), title, subtitle,
+                stabilityNum.intValue(), stripLeadingStatusDot(title), subtitle,
                 isUnstable, hasSevere, hasModerate, worstGapMs);
         } catch (RuntimeException ignored) {
             return null;

@@ -1,25 +1,45 @@
 use crate::add_device_pane::render_add_device_canvas;
 use crate::context_menu::{estimate_context_menu_height, render_device_context_menu};
 use crate::settings_pane::render_settings_pane;
-use crate::sidebar::render_sidebar;
+use crate::sidebar::{commit_device_rename, render_sidebar};
 use crate::text_input::StudioTextInput;
 use crate::topology_canvas::{render_topology_stage, DragSession, TopologyCallbacks, GHOST_DISPLAY_ID};
 use crate::row_kit::{mono_txt_style, txt_plain_style, txt_style};
 use deskmate_app::{
-    AppState, DisplayPosition, FocusReleaseReason, NavMode, SettingsSection, TopologyState,
+    search_settings_items, AppState, DiagnosticsRefreshTracker, DisplayPosition,
+    FocusReleaseReason, NavMode, OverlayDismissed, SettingsSection, TopologyState,
+    CMD_DIAGNOSTICS_REFRESH,
 };
 use deskmate_ui_kit::{
     flat_action_button, glyph, oink_brand_logo, primary_button,
     secondary_button, sidebar_toggle_icon, Palette, Radii, Tone,
 };
 use gpui::{
-    div, ease_out_quint, point, prelude::*, px, rgb, svg, white, Animation, AnimationExt, App,
-    Bounds, Context, Entity, FontWeight, MouseButton, Pixels, Point, ScrollHandle, SharedString,
-    Window, WindowControlArea,
+    actions, div, ease_out_quint, point, prelude::*, px, rgb, svg, white, Animation,
+    AnimationExt, App, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
+    MouseButton, Pixels, Point, ScrollHandle, SharedString, Window, WindowControlArea,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+actions!(
+    studio_main_window,
+    [DismissOverlay, FocusNext, FocusPrev, FocusSearch]
+);
+
+/// Registers keyboard navigation and overlay dismissal shortcuts for `StudioMainWindow`.
+pub fn bind_main_window_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("escape", DismissOverlay, Some("StudioMainWindow")),
+        KeyBinding::new("tab", FocusNext, Some("StudioMainWindow")),
+        KeyBinding::new("shift-tab", FocusPrev, Some("StudioMainWindow")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-f", FocusSearch, Some("StudioMainWindow")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-f", FocusSearch, Some("StudioMainWindow")),
+    ]);
+}
 
 pub type WindowActionCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type BackendCommandCallback = Rc<dyn Fn(&str, &str)>;
@@ -38,6 +58,8 @@ pub struct MainWindowCallbacks {
 /// - Full Oink `well` stage right pane (`.devices` topology, `.add` QR card, `.settings` 10-section detail)
 pub struct StudioMainWindow {
     state: Entity<AppState>,
+    focus_handle: FocusHandle,
+    context_menu_focus_handle: FocusHandle,
     search_input: Entity<StudioTextInput>,
     hex_input: Entity<StudioTextInput>,
     rename_input: Entity<StudioTextInput>,
@@ -50,6 +72,15 @@ pub struct StudioMainWindow {
     scroll_spy_scheduled: bool,
     toast_timer_message: Option<String>,
     toast_timer_generation: u64,
+    diagnostics_refresh: DiagnosticsRefreshTracker,
+    last_renaming_id: Option<String>,
+    last_context_menu_open: bool,
+}
+
+impl Focusable for StudioMainWindow {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 impl StudioMainWindow {
@@ -59,6 +90,8 @@ impl StudioMainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus_handle = cx.focus_handle().tab_stop(false);
+        let context_menu_focus_handle = cx.focus_handle().tab_stop(false);
         let (palette, initial_hex) = {
             let s = state.read(cx);
             (
@@ -83,6 +116,60 @@ impl StudioMainWindow {
             let mut input = StudioTextInput::new("", "输入设备名称", cx).with_compact(true);
             input.set_palette(palette);
             input
+        });
+
+        // Anchor keyboard focus on the root view so Escape/Tab/Cmd+F work before any click.
+        focus_handle.focus(window, cx);
+
+        // Wire Enter-to-submit on search, rename, and custom hex inputs (IME-safe).
+        let view_for_search_submit = cx.entity().clone();
+        search_input.update(cx, |input, _| {
+            input.set_on_submit(move |raw, _w, cx| {
+                let query = raw.trim();
+                if query.is_empty() {
+                    return;
+                }
+                if let Some(first) = search_settings_items(query).first() {
+                    let section = first.section;
+                    let item_id = first.id;
+                    view_for_search_submit.update(cx, |this, cx| {
+                        this.jump_to_settings_item(section, Some(item_id), cx);
+                    });
+                }
+            });
+        });
+
+        let st_for_hex_submit = state.clone();
+        hex_input.update(cx, |input, _| {
+            input.set_on_submit(move |raw, _w, cx| {
+                st_for_hex_submit.update(cx, |s, cx| {
+                    if !s.set_custom_accent_hex(raw) {
+                        s.toast_message = Some("请输入有效的 #RRGGBB 色值".to_string());
+                    }
+                    cx.notify();
+                });
+            });
+        });
+
+        let st_for_rename_submit = state.clone();
+        let cmd_for_rename_submit = Rc::clone(&callbacks.on_exec_command);
+        let rename_input_submit = rename_input.clone();
+        let root_focus_after_rename = focus_handle.clone();
+        rename_input.update(cx, |input, _| {
+            input.set_on_submit(move |raw, window, cx| {
+                let target_id = st_for_rename_submit.read(cx).renaming_device_id.clone();
+                if let Some(dev_id) = target_id {
+                    commit_device_rename(
+                        &st_for_rename_submit,
+                        &dev_id,
+                        raw,
+                        &cmd_for_rename_submit,
+                        cx,
+                    );
+                    rename_input_submit.update(cx, |i, cx| i.set_content("", cx));
+                    root_focus_after_rename.focus(window, cx);
+                }
+            });
         });
 
         // Follow system light/dark appearance automatically.
@@ -120,9 +207,12 @@ impl StudioMainWindow {
                 i.set_palette(p);
                 if rename_target.is_some() && i.content().is_empty() && !rename_draft.is_empty() {
                     i.set_content(rename_draft, cx);
+                } else if rename_target.is_none() && !i.content().is_empty() {
+                    i.set_content("", cx);
                 }
                 cx.notify();
             });
+            this.maybe_trigger_diagnostics_refresh(cx);
             this.sync_toast_dismissal(cx);
             cx.notify();
         })
@@ -148,8 +238,18 @@ impl StudioMainWindow {
         })
         .detach();
 
+        let mut diagnostics_refresh = DiagnosticsRefreshTracker::new();
+        {
+            let s = state.read(cx);
+            if diagnostics_refresh.observe(s.nav_mode, s.settings_section) {
+                (callbacks.on_exec_command)(CMD_DIAGNOSTICS_REFRESH, "{}");
+            }
+        }
+
         Self {
             state,
+            focus_handle,
+            context_menu_focus_handle,
             search_input,
             hex_input,
             rename_input,
@@ -162,7 +262,86 @@ impl StudioMainWindow {
             scroll_spy_scheduled: false,
             toast_timer_message: None,
             toast_timer_generation: 0,
+            diagnostics_refresh,
+            last_renaming_id: None,
+            last_context_menu_open: false,
         }
+    }
+
+    /// Emits `"diagnostics.refresh"` once per transition into Settings -> SystemDiagnostics.
+    fn maybe_trigger_diagnostics_refresh(&mut self, cx: &App) {
+        let (nav_mode, section) = {
+            let s = self.state.read(cx);
+            (s.nav_mode, s.settings_section)
+        };
+        if self.diagnostics_refresh.observe(nav_mode, section) {
+            (self.callbacks.on_exec_command)(CMD_DIAGNOSTICS_REFRESH, "{}");
+        }
+    }
+
+    /// Handles `Escape` with zero animation, clearing only the highest-priority open overlay
+    /// and restoring keyboard focus to the root view when an interactive overlay closes.
+    pub fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> OverlayDismissed {
+        let outcome = self.state.update(cx, |s, cx| {
+            let dismissed = s.handle_escape();
+            if dismissed != OverlayDismissed::None {
+                cx.notify();
+            }
+            dismissed
+        });
+
+        match outcome {
+            OverlayDismissed::InlineRename => {
+                self.rename_input.update(cx, |i, cx| i.set_content("", cx));
+            }
+            OverlayDismissed::SettingsSearch => {
+                self.search_input.update(cx, |i, cx| i.set_content("", cx));
+            }
+            OverlayDismissed::UipiPrompt => {
+                if let Some(cmd) = outcome.host_command() {
+                    (self.callbacks.on_exec_command)(cmd, "{}");
+                }
+            }
+            OverlayDismissed::None if self.hex_input.focus_handle(cx).is_focused(window) => {
+                self.focus_handle.focus(window, cx);
+            }
+            _ => {}
+        }
+
+        if outcome.should_restore_focus() {
+            self.focus_handle.focus(window, cx);
+        }
+        outcome
+    }
+
+    fn on_dismiss_overlay(
+        &mut self,
+        _: &DismissOverlay,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.handle_escape(window, cx);
+    }
+
+    fn on_focus_next(&mut self, _: &FocusNext, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus_next(cx);
+    }
+
+    fn on_focus_prev(&mut self, _: &FocusPrev, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus_prev(cx);
+    }
+
+    fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        let in_settings = self.state.read(cx).nav_mode == NavMode::Settings;
+        if !in_settings {
+            self.state.update(cx, |s, cx| {
+                s.open_settings_from_origin(None, None);
+                cx.notify();
+            });
+            self.maybe_trigger_diagnostics_refresh(cx);
+        }
+        let handle = self.search_input.focus_handle(cx);
+        handle.focus(window, cx);
     }
 
     fn sync_toast_dismissal(&mut self, cx: &mut Context<Self>) {
@@ -230,6 +409,7 @@ impl StudioMainWindow {
         // Prevent ScrollSpy from snapping sidebar highlight back during programmatic jump.
         self.scroll_spy_suppress_until = Some(Instant::now() + Duration::from_millis(350));
         self.settings_scroll_handle.scroll_to_top_of_item(target_idx);
+        self.maybe_trigger_diagnostics_refresh(cx);
         cx.notify();
     }
 
@@ -315,6 +495,28 @@ impl Render for StudioMainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.state.read(cx).clone();
         let p = Palette::resolve(s.is_dark(), s.accent_preset, s.active_accent_hex());
+
+        // Move keyboard focus once on overlay open/close transitions (zero animation).
+        let ctx_menu_open = s.context_menu_device_id.is_some();
+        if ctx_menu_open && !self.last_context_menu_open {
+            let handle = self.context_menu_focus_handle.clone();
+            window.defer(cx, move |w, cx| handle.focus(w, cx));
+        } else if !ctx_menu_open && self.last_context_menu_open && s.renaming_device_id.is_none() {
+            let handle = self.focus_handle.clone();
+            window.defer(cx, move |w, cx| handle.focus(w, cx));
+        }
+        self.last_context_menu_open = ctx_menu_open;
+
+        if s.renaming_device_id != self.last_renaming_id {
+            if s.renaming_device_id.is_some() {
+                let handle = self.rename_input.focus_handle(cx);
+                window.defer(cx, move |w, cx| handle.focus(w, cx));
+            } else if self.rename_input.focus_handle(cx).is_focused(window) {
+                let handle = self.focus_handle.clone();
+                window.defer(cx, move |w, cx| handle.focus(w, cx));
+            }
+            self.last_renaming_id = s.renaming_device_id.clone();
+        }
         let sidebar_collapsed = s.sidebar_collapsed && s.nav_mode == NavMode::Devices;
         let sidebar_w = if sidebar_collapsed { 62.0 } else { 226.0 };
         let vp_size = window.viewport_size();
@@ -396,6 +598,12 @@ impl Render for StudioMainWindow {
 
         div()
             .id("oink-main-window")
+            .key_context("StudioMainWindow")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_dismiss_overlay))
+            .on_action(cx.listener(Self::on_focus_next))
+            .on_action(cx.listener(Self::on_focus_prev))
+            .on_action(cx.listener(Self::on_focus_search))
             .size_full()
             .bg(p.surface)
             .text_color(p.text)
@@ -469,6 +677,7 @@ impl Render for StudioMainWindow {
                 root.child(
                     div()
                         .id("oink-ctx-menu-wrap")
+                        .track_focus(&self.context_menu_focus_handle)
                         .absolute()
                         .left(px(menu_x))
                         .top(px(menu_y))
@@ -490,8 +699,10 @@ impl Render for StudioMainWindow {
                 |root| {
                     let elevate = Rc::clone(&self.callbacks.on_exec_command);
                     let dismiss = Rc::clone(&self.callbacks.on_exec_command);
+                    let st_uipi_dismiss = self.state.clone();
                     root.child(
                         div()
+                            .id("oink-uipi-prompt")
                             .absolute()
                             .right(px(16.0))
                             .top(px(52.0))
@@ -521,9 +732,15 @@ impl Render for StudioMainWindow {
                                             "稍后",
                                             s.reduced_motion,
                                         )
-                                        .on_click(
-                                            move |_, _, _| dismiss("uipi.dismiss_prompt", "{}"),
-                                        ),
+                                        .tab_index(0)
+                                        .focus_visible(|s| s.border_color(p.accent))
+                                        .on_click(move |_, _, cx| {
+                                            st_uipi_dismiss.update(cx, |s, cx| {
+                                                s.windows_drivers.uipi_prompt_visible = false;
+                                                cx.notify();
+                                            });
+                                            dismiss("uipi.dismiss_prompt", "{}");
+                                        }),
                                     )
                                     .child(
                                         secondary_button(
@@ -532,6 +749,8 @@ impl Render for StudioMainWindow {
                                             "以管理员身份重启",
                                             s.reduced_motion,
                                         )
+                                        .tab_index(0)
+                                        .focus_visible(|s| s.border_color(p.accent))
                                         .on_click(
                                             move |_, _, _| elevate("uipi.elevated_restart", "{}"),
                                         ),
@@ -648,11 +867,17 @@ impl StudioMainWindow {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(
+                    .child({
+                        let st_collapse_key = st_collapse.clone();
+                        let focus_border = p.accent;
                         div()
                             .id("topbar-collapse")
+                            .tab_index(0)
                             .size(px(28.0))
                             .rounded(px(8.0))
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .focus_visible(move |s| s.border_color(focus_border))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -666,8 +891,18 @@ impl StudioMainWindow {
                                     cx.notify();
                                 });
                             })
-                            .child(sidebar_toggle_icon(14.0, p.text2)),
-                    )
+                            .on_key_down(move |ev, _w, cx| {
+                                if ev.keystroke.key == "enter" || ev.keystroke.key == "space" {
+                                    cx.stop_propagation();
+                                    st_collapse_key.update(cx, |st, cx| {
+                                        st.sidebar_collapsed = !st.sidebar_collapsed;
+                                        st.sync_config_fields();
+                                        cx.notify();
+                                    });
+                                }
+                            })
+                            .child(sidebar_toggle_icon(14.0, p.text2))
+                    })
                     .child(
                         div()
                             .h_full()
@@ -690,12 +925,18 @@ impl StudioMainWindow {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(
+                    .child({
+                        let st_back_key = st_back.clone();
+                        let focus_border = p.accent;
                         div()
                             .id("topbar-back")
+                            .tab_index(0)
                             .px(px(9.0))
                             .py(px(5.0))
                             .rounded(px(8.0))
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .focus_visible(move |s| s.border_color(focus_border))
                             .flex()
                             .items_center()
                             .gap(px(5.0))
@@ -712,12 +953,25 @@ impl StudioMainWindow {
                                     cx.notify();
                                 });
                             })
+                            .on_key_down(move |ev, _w, cx| {
+                                if ev.keystroke.key == "enter" || ev.keystroke.key == "space" {
+                                    cx.stop_propagation();
+                                    st_back_key.update(cx, |st, cx| {
+                                        if st.nav_mode == NavMode::Settings {
+                                            let _ = st.return_from_settings();
+                                        } else {
+                                            st.nav_mode = NavMode::Devices;
+                                        }
+                                        cx.notify();
+                                    });
+                                }
+                            })
                             .child(glyph("back", px(12.5), p.text))
                             .child(
                                 txt_style(12.5, FontWeight::MEDIUM, p.text)
                                     .child("返回"),
-                            ),
-                    )
+                            )
+                    })
                     .child(
                         div()
                             .h_full()
@@ -747,15 +1001,19 @@ impl StudioMainWindow {
             )
             // Optional global update pill (`v2.2.0`)
             .when_some(s.actionable_update_version(), |bar, ver| {
+                let view_upd_key = view_upd.clone();
+                let focus_border = p.accent;
                 bar.child(
                     div()
                         .id("topbar-update-badge")
+                        .tab_index(0)
                         .px(px(9.5))
                         .py(px(5.5))
                         .rounded(Radii::PILL)
                         .bg(p.accent_soft)
                         .border_1()
                         .border_color(p.accent_border)
+                        .focus_visible(move |s| s.border_color(focus_border))
                         .flex()
                         .items_center()
                         .gap(px(4.5))
@@ -770,6 +1028,18 @@ impl StudioMainWindow {
                                 );
                             });
                         })
+                        .on_key_down(move |ev, _w, cx| {
+                            if ev.keystroke.key == "enter" || ev.keystroke.key == "space" {
+                                cx.stop_propagation();
+                                view_upd_key.update(cx, |this, cx| {
+                                    this.jump_to_settings_item(
+                                        SettingsSection::General,
+                                        Some("general.updates"),
+                                        cx,
+                                    );
+                                });
+                            }
+                        })
                         .child(glyph("update", px(11.0), p.accent_deep))
                         .child(
                             mono_txt_style(11.0, FontWeight::SEMIBOLD, p.accent_deep)
@@ -778,15 +1048,19 @@ impl StudioMainWindow {
                 )
             })
             // 性能窗 capsule button
-            .child(
+            .child({
+                let on_toggle_perf_key = on_toggle_perf.clone();
+                let focus_border = p.accent;
                 div()
                     .id("topbar-perf-toggle")
+                    .tab_index(0)
                     .px(px(11.0))
                     .py(px(5.5))
                     .rounded(Radii::PILL)
                     .bg(if perf_active { p.accent_soft } else { p.well })
                     .border_1()
                     .border_color(if perf_active { p.accent_border } else { p.line })
+                    .focus_visible(move |s| s.border_color(focus_border))
                     .flex()
                     .items_center()
                     .gap(px(5.5))
@@ -802,6 +1076,12 @@ impl StudioMainWindow {
                         cx.stop_propagation();
                         on_toggle_perf(w, cx);
                     })
+                    .on_key_down(move |ev, w, cx| {
+                        if ev.keystroke.key == "enter" || ev.keystroke.key == "space" {
+                            cx.stop_propagation();
+                            on_toggle_perf_key(w, cx);
+                        }
+                    })
                     .child(glyph(
                         "diagnostics",
                         px(11.5),
@@ -810,8 +1090,8 @@ impl StudioMainWindow {
                     .child(
                         txt_style(11.5, FontWeight::SEMIBOLD, if perf_active { p.accent_deep } else { p.text2 })
                             .child("性能窗"),
-                    ),
-            );
+                    )
+            });
 
         top_bar.when(is_windows, |bar| {
             let icon_color = p.text2;

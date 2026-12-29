@@ -2,4 +2,22 @@
 <resources>
     <color name="ic_launcher_background">#1B1E28</color>
     <color name="ic_launcher_foreground">#FFFFFF</color>
+
+    <!-- Quiet Squircle shared theme tokens (aligned with ThemeTokens.java) -->
+    <color name="dm_canvas">#F4F4F6</color>
+    <color name="dm_surface">#FFFFFF</color>
+    <color name="dm_well">#ECECEF</color>
+    <color name="dm_canvas_dark">#151413</color>
+    <color name="dm_surface_dark">#242321</color>
+    <color name="dm_well_dark">#1B1A18</color>
+
+    <color name="dm_accent_primary">#2E7BFF</color>
+    <color name="dm_accent_primary_dark">#3D82FF</color>
+
+    <color name="dm_status_online">#2FBF71</color>
+    <color name="dm_status_online_dark">#5FD99A</color>
+    <color name="dm_status_warning">#F5A524</color>
+    <color name="dm_status_warning_dark">#FFC35C</color>
+    <color name="dm_status_offline">#9698A2</color>
+    <color name="dm_status_offline_dark">#7A7875</color>
 </resources>

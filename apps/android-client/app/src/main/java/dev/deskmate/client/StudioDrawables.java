@@ -6,6 +6,7 @@ import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.view.View;
 
 /**
  * Oink quiet-neutral + customizable accent palette tokens and pure Android
@@ -208,6 +209,40 @@ final class StudioDrawables {
         gd.setShape(GradientDrawable.OVAL);
         gd.setColor(fillColor);
         return gd;
+    }
+
+    static void updateCircleDotColor(View view, int fillColor) {
+        if (view == null) {
+            return;
+        }
+        final Drawable bg = view.getBackground();
+        if (bg instanceof GradientDrawable) {
+            ((GradientDrawable) bg).setColor(fillColor);
+        } else {
+            view.setBackground(circleDot(fillColor));
+        }
+    }
+
+    static int stabilityDotColor(Palette p, ThemeTokens.StabilityLevel level) {
+        if (level == ThemeTokens.StabilityLevel.EXCELLENT
+                || level == ThemeTokens.StabilityLevel.GOOD) {
+            return p.online;
+        }
+        if (level == ThemeTokens.StabilityLevel.FLUCTUATING) {
+            return p.warning;
+        }
+        return p.offline;
+    }
+
+    static int stabilityTextColor(Palette p, ThemeTokens.StabilityLevel level) {
+        if (level == ThemeTokens.StabilityLevel.EXCELLENT
+                || level == ThemeTokens.StabilityLevel.GOOD) {
+            return p.onlineText;
+        }
+        if (level == ThemeTokens.StabilityLevel.FLUCTUATING) {
+            return p.warning;
+        }
+        return p.inkSecondary;
     }
 
     static GradientDrawable circleButton(Context context, int fillColor, int strokeColor,

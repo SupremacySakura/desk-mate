@@ -384,6 +384,20 @@ export struct SettingsView {
     }).title;
   }
 
+  private diagHeadlineDotColor(): string {
+    if (!this.isConnected) {
+      return this.theme().offline;
+    }
+    return this.diagHeadline().includes('波动') ? this.theme().unpaired : this.theme().online;
+  }
+
+  private diagHeadlineTextColor(): string {
+    if (!this.isConnected) {
+      return this.theme().text2;
+    }
+    return this.diagHeadline().includes('波动') ? this.theme().unpaired : this.theme().onlineText;
+  }
+
   private diagSummaryLine(): string {
     if (!this.isConnected) {
       return '尚未连接电脑';
@@ -494,7 +508,7 @@ export struct SettingsView {
   private reconnectBanner() {
     if (this.pendingReconnect) {
       Row({ space: 10 }) {
-        Text('部分设置需重连会话后生效')
+        Text('部分设置需重新连接后生效')
           .fontSize(12)
           .fontColor(this.theme().primaryDeep)
           .layoutWeight(1)
@@ -852,7 +866,7 @@ export struct SettingsView {
       this.rowDivider()
 
       SettingsPillRow({
-        title: '局域网 UDP + FEC 抗抖动',
+        title: '局域网抗抖动保护',
         subtitle: '仅私网传输 · 零公网外联',
         options: LAN_FEC_PILL_OPTIONS,
         selectedValue: `${this.lanFecMode}`,
@@ -1190,12 +1204,19 @@ export struct SettingsView {
     Column({ space: 0 }) {
       Row({ space: 10 }) {
         Column({ space: 2 }) {
-          Text(this.diagHeadline())
-            .fontSize(13.5)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(!this.isConnected
-              ? this.theme().text2
-              : (this.diagHeadline().includes('波动') ? this.theme().unpaired : this.theme().onlineText))
+          Row({ space: 6 }) {
+            Column()
+              .width(7)
+              .height(7)
+              .borderRadius(999)
+              .backgroundColor(this.diagHeadlineDotColor())
+              .flexShrink(0)
+            Text(this.diagHeadline())
+              .fontSize(13.5)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.diagHeadlineTextColor())
+          }
+          .alignItems(VerticalAlign.Center)
           Text(this.diagSummaryLine())
             .fontSize(11)
             .fontColor(this.theme().text3)
@@ -1653,11 +1674,11 @@ export struct SettingsView {
       this.sectionSubHeader('有线与无线链路')
       Row({ space: 10 }) {
         Column({ space: 2 }) {
-          Text('USB 直连（AOA）与高速有线（RNDIS）')
+          Text('USB 有线直连与高速共享网络')
             .fontSize(13)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.theme().text)
-          Text('插入数据线自动握手；也可在首页使用扫码或 6 位配对码连接局域网电脑')
+          Text('插入数据线自动连接；也可在首页使用扫码或 6 位配对码连接局域网电脑')
             .fontSize(11)
             .lineHeight(16)
             .fontColor(this.theme().text3)
@@ -1723,7 +1744,7 @@ export struct SettingsView {
             .fontSize(13.5)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.theme().text)
-          Text('相机权限仅在扫码配对时按需请求；麦克风权限仅在主动启用语音/虚拟麦克风时按需请求。鸿蒙端当前不支持键鼠共享（受 USB 硬件端点限制）。')
+          Text('相机权限仅在扫码配对时按需请求；麦克风权限仅在主动启用语音/虚拟麦克风时按需请求。鸿蒙端当前暂不支持键鼠共享。')
             .fontSize(11.5)
             .lineHeight(17)
             .fontColor(this.theme().text3)

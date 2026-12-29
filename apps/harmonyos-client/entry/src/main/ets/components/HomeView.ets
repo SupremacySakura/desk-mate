@@ -387,7 +387,17 @@ export struct HomeView {
   }
 
   private heroCardRenderKey(card: ComputerCardModel): string {
-    return `hero:${card.id}:${card.channelTag}:${card.name}:${card.os}:${card.addressText}:${card.statusText}:${card.state}:${card.paired ? 1 : 0}:${card.isActiveSession ? 1 : 0}:${this.frameReady ? 1 : 0}:${this.linkState}:${this.compact ? 1 : 0}:${this.modeReorderEditing ? 1 : 0}:${this.modeOrderCustomized ? 1 : 0}:${this.currentWorkMode}:${this.themeKey()}`;
+    return `hero:${card.id}:${card.channelTag}:${card.name}:${card.os}:${card.addressText}:${card.statusText}:${card.state}:${card.paired ? 1 : 0}:${card.isActiveSession ? 1 : 0}:${this.frameReady ? 1 : 0}:${this.linkState}:${this.disconnected ? 1 : 0}:${this.userDisconnected ? 1 : 0}:${this.lanSessionActive ? 1 : 0}:${this.hostSupportsMirrorDisplay ? 1 : 0}:${this.hostSupportsStylusPen ? 1 : 0}:${this.isPhone ? 1 : 0}:${this.compact ? 1 : 0}:${this.modeReorderEditing ? 1 : 0}:${this.modeOrderCustomized ? 1 : 0}:${this.currentWorkMode}:${this.lastModeForCard(card)}:${this.resolvedModeOrder().join(',')}:${this.themeKey()}`;
+  }
+
+  private modeChipRenderKey(card: ComputerCardModel, entryId: ModeLaunchEntryId): string {
+    const order: Array<ModeLaunchEntryId> = this.resolvedModeOrder();
+    return `hero-mode:${card.id}:${card.isActiveSession ? 1 : 0}:${entryId}:${this.indexOfModeEntry(order, entryId)}:${order.length}:${this.modeReorderEditing ? 1 : 0}:${this.currentWorkMode}:${this.frameReady ? 1 : 0}:${this.linkState}:${this.disconnected ? 1 : 0}:${this.hostSupportsMirrorDisplay ? 1 : 0}:${this.hostSupportsStylusPen ? 1 : 0}:${this.isPhone ? 1 : 0}:${this.lastModeForCard(card)}:${this.themeKey()}`;
+  }
+
+  private modeRowRenderKey(card: ComputerCardModel, row: Array<ModeLaunchEntryId>, rowIndex: number): string {
+    const order: Array<ModeLaunchEntryId> = this.resolvedModeOrder();
+    return `hero-row:${card.id}:${card.isActiveSession ? 1 : 0}:${rowIndex}:${this.compact ? 2 : 3}:${order.length}:${row.join('|')}:${this.modeReorderEditing ? 1 : 0}:${this.currentWorkMode}:${this.frameReady ? 1 : 0}:${this.linkState}:${this.disconnected ? 1 : 0}:${this.hostSupportsMirrorDisplay ? 1 : 0}:${this.hostSupportsStylusPen ? 1 : 0}:${this.isPhone ? 1 : 0}:${this.lastModeForCard(card)}:${this.themeKey()}`;
   }
 
   private companionCardRenderKey(card: ComputerCardModel): string {
@@ -488,21 +498,21 @@ export struct HomeView {
         ? this.usbAccessoryHostName.trim()
         : '桌伴电脑主机';
       const usbStatus: string = activeOnline
-        ? 'USB AOA 已接入 · 点击切换有线直连'
+        ? 'USB 有线已接入 · 点击切换有线直连'
         : (this.linkState === 'authorizing'
             ? '正在等待 USB 授权…'
             : (this.linkState === 'error'
                 ? 'USB 连接异常 · 点击重试'
                 : (this.disconnected && !this.lanSessionActive
-                    ? 'USB AOA 已断开 · 点击重连'
-                    : 'USB AOA 已接入 · 点击有线直连')));
+                    ? 'USB 有线已断开 · 点击重连'
+                    : 'USB 有线已接入 · 点击有线直连')));
       cards.push({
         id: 'available-usb',
         hostIdentityId: this.usbAccessoryHostId.length > 0 ? this.usbAccessoryHostId : 'usb-host-primary',
         name: usbName,
         os: this.usbAccessoryHostOs,
         channelTag: 'USB',
-        addressText: 'USB AOA 有线直连',
+        addressText: 'USB 有线直连',
         statusText: usbStatus,
         state: 'online',
         paired: true,
@@ -696,7 +706,7 @@ export struct HomeView {
       this.addIpDraft.trim() === targetIp;
     this.addProbing = true;
     this.addProbeSuccess = false;
-    this.addProbeStatus = `正在向 ${targetIp} 发送单播探测 (UDP 19822)…`;
+    this.addProbeStatus = `正在检测 ${targetIp} 上的桌伴主机…`;
     try {
       const hosts: Array<DiscoveredLanHost> = await this.onProbeLanHost(targetIp);
       if (!isCurrent()) {
@@ -1100,13 +1110,18 @@ export struct HomeView {
     return -1;
   }
 
+  private modeChipIndex(entryId: ModeLaunchEntryId): number {
+    return this.indexOfModeEntry(this.resolvedModeOrder(), entryId);
+  }
+
+  private modeChipCount(): number {
+    return this.resolvedModeOrder().length;
+  }
+
   @Builder
   private mergedModeChip(
     card: ComputerCardModel,
-    entryId: ModeLaunchEntryId,
-    index: number,
-    total: number,
-    rememberedMode: string
+    entryId: ModeLaunchEntryId
   ) {
     Column({ space: 6 }) {
       Row({ space: 8 }) {
@@ -1138,7 +1153,7 @@ export struct HomeView {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
 
-            if (rememberedMode === entryId) {
+            if (this.lastModeForCard(card) === entryId) {
               Row()
                 .width(6)
                 .height(6)
@@ -1174,19 +1189,20 @@ export struct HomeView {
             StudioGlyph({
               name: 'chevron-up',
               glyphSize: 12,
-              color: index > 0 ? this.theme().text : this.theme().text3
+              color: this.modeChipIndex(entryId) > 0 ? this.theme().text : this.theme().text3
             })
           }
           .layoutWeight(1)
           .height(24)
           .borderRadius(7)
           .backgroundColor(this.theme().surface)
-          .enabled(index > 0)
-          .opacity(index > 0 ? 1 : 0.4)
+          .enabled(this.modeChipIndex(entryId) > 0)
+          .opacity(this.modeChipIndex(entryId) > 0 ? 1 : 0.4)
           .accessibilityText('前移')
           .onClick(() => {
-            if (index > 0) {
-              this.onMoveModeOrder(index, index - 1);
+            const idx: number = this.modeChipIndex(entryId);
+            if (idx > 0) {
+              this.onMoveModeOrder(idx, idx - 1);
             }
           })
 
@@ -1194,19 +1210,21 @@ export struct HomeView {
             StudioGlyph({
               name: 'chevron-down',
               glyphSize: 12,
-              color: index < total - 1 ? this.theme().text : this.theme().text3
+              color: this.modeChipIndex(entryId) < this.modeChipCount() - 1 ? this.theme().text : this.theme().text3
             })
           }
           .layoutWeight(1)
           .height(24)
           .borderRadius(7)
           .backgroundColor(this.theme().surface)
-          .enabled(index < total - 1)
-          .opacity(index < total - 1 ? 1 : 0.4)
+          .enabled(this.modeChipIndex(entryId) < this.modeChipCount() - 1)
+          .opacity(this.modeChipIndex(entryId) < this.modeChipCount() - 1 ? 1 : 0.4)
           .accessibilityText('后移')
           .onClick(() => {
-            if (index < total - 1) {
-              this.onMoveModeOrder(index, index + 1);
+            const idx: number = this.modeChipIndex(entryId);
+            const count: number = this.modeChipCount();
+            if (idx >= 0 && idx < count - 1) {
+              this.onMoveModeOrder(idx, idx + 1);
             }
           })
         }
@@ -1489,18 +1507,11 @@ export struct HomeView {
                   row,
                   (entryId: ModeLaunchEntryId) => {
                     Column() {
-                      this.mergedModeChip(
-                        card,
-                        entryId,
-                        this.indexOfModeEntry(this.resolvedModeOrder(), entryId),
-                        this.resolvedModeOrder().length,
-                        this.lastModeForCard(card)
-                      )
+                      this.mergedModeChip(card, entryId)
                     }
                     .layoutWeight(1)
                   },
-                  (entryId: ModeLaunchEntryId) =>
-                    `hero-mode:${card.id}:${entryId}:${this.indexOfModeEntry(this.resolvedModeOrder(), entryId)}:${this.modeReorderEditing ? 1 : 0}:${this.currentWorkMode}:${this.frameReady ? 1 : 0}:${this.lastModeForCard(card)}:${this.themeKey()}`
+                  (entryId: ModeLaunchEntryId) => this.modeChipRenderKey(card, entryId)
                 )
                 if (row.length < (this.compact ? 2 : 3)) {
                   ForEach(
@@ -1515,8 +1526,7 @@ export struct HomeView {
               .width('100%')
               .alignItems(VerticalAlign.Top)
             },
-            (row: Array<ModeLaunchEntryId>, rowIndex: number) =>
-              `hero-row:${rowIndex}:${this.compact ? 2 : 3}:${row.join('|')}:${this.modeReorderEditing ? 1 : 0}:${this.currentWorkMode}:${this.frameReady ? 1 : 0}:${this.lastModeForCard(card)}:${this.themeKey()}`
+            (row: Array<ModeLaunchEntryId>, rowIndex: number) => this.modeRowRenderKey(card, row, rowIndex)
           )
         }
         .width('100%')
@@ -1791,8 +1801,12 @@ export struct HomeView {
     .zIndex(30)
   }
 
+  private activePickerCard(): ComputerCardModel {
+    return this.pickerCard !== undefined ? this.pickerCard : EMPTY_COMPUTER_CARD;
+  }
+
   @Builder
-  private optionPickerOverlay(card: ComputerCardModel) {
+  private optionPickerOverlay() {
     Stack({ alignContent: Alignment.Bottom }) {
       Column()
         .width('100%')
@@ -1804,11 +1818,11 @@ export struct HomeView {
 
       Column({ space: 10 }) {
         Column({ space: 3 }) {
-          Text(card.name)
+          Text(this.activePickerCard().name)
             .fontSize(16)
             .fontWeight(FontWeight.Bold)
             .fontColor(this.theme().text)
-          Text(`${card.channelTag} · ${card.addressText} · ${card.statusText}`)
+          Text(`${this.activePickerCard().channelTag} · ${this.activePickerCard().addressText} · ${this.activePickerCard().statusText}`)
             .fontSize(12)
             .fontColor(this.theme().text2)
         }
@@ -1816,8 +1830,9 @@ export struct HomeView {
         .alignItems(HorizontalAlign.Start)
         .padding({ bottom: 4 })
 
-        if (!card.paired || card.state === 'unpaired') {
+        if (!this.activePickerCard().paired || this.activePickerCard().state === 'unpaired') {
           this.pickerOptionRow('输入 6 位码配对', this.theme().text, () => {
+            const card: ComputerCardModel = this.activePickerCard();
             this.pickerCard = undefined;
             this.openAddSheet(card.lanIp, card.lanPort, card.lanFingerprint, card.name);
           })
@@ -1827,23 +1842,29 @@ export struct HomeView {
           })
         }
 
-        if (card.state === 'online' && card.paired && card.channelTag === 'USB' && !card.isActiveSession) {
-          this.pickerOptionRow(
-            this.lanSessionActive ? '切换至 USB AOA 直连' : '建立 USB AOA 直连',
-            this.theme().primaryDeep,
-            () => {
+        if (this.activePickerCard().state === 'online' && this.activePickerCard().paired && this.activePickerCard().channelTag === 'USB' && !this.activePickerCard().isActiveSession) {
+          Button(this.lanSessionActive ? '切换至 USB 有线直连' : '建立 USB 有线直连', { type: ButtonType.Normal })
+            .width('100%')
+            .height(44)
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.theme().primaryDeep)
+            .backgroundColor(this.theme().surface)
+            .border({ width: 1, color: this.theme().border })
+            .borderRadius(12)
+            .onClick(() => {
               this.pickerCard = undefined;
               this.onReconnectUsb();
-            }
-          )
-        } else if (card.state === 'online' && card.paired) {
+            })
+        } else if (this.activePickerCard().state === 'online' && this.activePickerCard().paired) {
           this.pickerOptionRow('选择工作模式', this.theme().text, () => {
+            const card: ComputerCardModel = this.activePickerCard();
             this.pickerCard = undefined;
             this.onOpenComputerModes(card);
           })
         }
 
-        if (card.state === 'offline' && card.channelTag === 'USB') {
+        if (this.activePickerCard().state === 'offline' && this.activePickerCard().channelTag === 'USB') {
           this.pickerOptionRow('重新连接 USB', this.theme().primaryDeep, () => {
             this.pickerCard = undefined;
             this.onReconnectUsb();
@@ -1851,27 +1872,27 @@ export struct HomeView {
         }
 
         this.pickerOptionRow('查看连接状态', this.theme().text, () => {
-          const selectedCard: ComputerCardModel = card;
+          const selectedCard: ComputerCardModel = this.activePickerCard();
           this.pickerCard = undefined;
           this.onOpenDiagnostics(selectedCard);
         })
 
-        if (card.isActiveSession) {
+        if (this.activePickerCard().isActiveSession) {
           this.pickerOptionRow('断开当前连接', this.theme().danger, () => {
             this.pickerCard = undefined;
             this.onDisconnectActive();
           })
         }
 
-        if (card.lanFingerprint.length > 0) {
+        if (this.activePickerCard().lanFingerprint.length > 0) {
           this.pickerOptionRow('忘记此设备', this.theme().danger, () => {
-            const fp: string = card.lanFingerprint;
+            const fp: string = this.activePickerCard().lanFingerprint;
             this.pickerCard = undefined;
             this.onForgetLanHost(fp);
           })
-        } else if (card.recentHost !== undefined) {
+        } else if (this.activePickerCard().recentHost !== undefined) {
           this.pickerOptionRow('忘记此设备', this.theme().danger, () => {
-            const recent: HostDeviceItem | undefined = card.recentHost;
+            const recent: HostDeviceItem | undefined = this.activePickerCard().recentHost;
             this.pickerCard = undefined;
             if (recent !== undefined) {
               this.onRemoveRecentHost(recent);
@@ -2169,7 +2190,7 @@ export struct HomeView {
       }
 
       if (this.pickerCard !== undefined) {
-        this.optionPickerOverlay(this.pickerCard)
+        this.optionPickerOverlay()
       }
     }
     .width('100%')

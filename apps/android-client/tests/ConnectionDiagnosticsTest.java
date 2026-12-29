@@ -1,5 +1,10 @@
 package dev.deskmate.client;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+
 public final class ConnectionDiagnosticsTest {
     private static int failures = 0;
 
@@ -160,6 +165,164 @@ public final class ConnectionDiagnosticsTest {
                 "summary includes recent disconnect");
             check(summary.contains("Reconnect: attempts=3 completed=2 lastMs=740 maxMs=910"),
                 "summary includes reconnect timing");
+        }
+
+        // 8. B7A-04: Stability headlines carry clean semantic copy without raw Unicode '●' icons.
+        {
+            final String dot = "\u25CF";
+
+            // Waiting (null and disconnected)
+            final ConnectionDiagnostics.HealthResult waitingNull =
+                ConnectionDiagnostics.evaluateConnectionHealth(null);
+            check("等待连接".equals(waitingNull.title) && !waitingNull.title.contains(dot),
+                "null input waiting headline must be clean: " + waitingNull.title);
+
+            final ConnectionDiagnostics.HealthInput disconn = new ConnectionDiagnostics.HealthInput();
+            disconn.connected = false;
+            final ConnectionDiagnostics.HealthResult waiting =
+                ConnectionDiagnostics.evaluateConnectionHealth(disconn);
+            check("等待连接".equals(waiting.title) && !waiting.title.contains(dot),
+                "disconnected waiting headline must be clean: " + waiting.title);
+
+            // Excellent
+            final ConnectionDiagnostics.HealthInput excIn = new ConnectionDiagnostics.HealthInput();
+            excIn.connected = true;
+            excIn.frameReady = true;
+            excIn.fps = 60;
+            excIn.rttMs = 3.0;
+            excIn.lossPct = 0.0;
+            final ConnectionDiagnostics.HealthResult excellent =
+                ConnectionDiagnostics.evaluateConnectionHealth(excIn);
+            check("连接非常稳定".equals(excellent.title) && !excellent.title.contains(dot),
+                "excellent headline must be clean: " + excellent.title);
+
+            // Good (moderate RTT / moderate jitter)
+            final ConnectionDiagnostics.HealthInput goodIn = new ConnectionDiagnostics.HealthInput();
+            goodIn.connected = true;
+            goodIn.frameReady = true;
+            goodIn.fps = 60;
+            goodIn.rttMs = 22.0;
+            goodIn.lossPct = 1.0;
+            final ConnectionDiagnostics.HealthResult good =
+                ConnectionDiagnostics.evaluateConnectionHealth(goodIn);
+            check("连接良好".equals(good.title) && !good.title.contains(dot),
+                "good headline must be clean: " + good.title);
+
+            // Fluctuating (recovering, waitingForKeyframe, severe jitter, high loss)
+            final ConnectionDiagnostics.HealthInput recIn = new ConnectionDiagnostics.HealthInput();
+            recIn.connected = true;
+            recIn.frameReady = true;
+            recIn.recovering = true;
+            final ConnectionDiagnostics.HealthResult recovering =
+                ConnectionDiagnostics.evaluateConnectionHealth(recIn);
+            check("存在波动".equals(recovering.title) && !recovering.title.contains(dot),
+                "recovering headline must be clean: " + recovering.title);
+
+            final ConnectionDiagnostics.HealthInput kfIn = new ConnectionDiagnostics.HealthInput();
+            kfIn.connected = true;
+            kfIn.frameReady = true;
+            kfIn.waitingForKeyframe = true;
+            final ConnectionDiagnostics.HealthResult waitingKf =
+                ConnectionDiagnostics.evaluateConnectionHealth(kfIn);
+            check("存在波动".equals(waitingKf.title) && !waitingKf.title.contains(dot),
+                "waitingForKeyframe headline must be clean: " + waitingKf.title);
+
+            final ConnectionDiagnostics.HealthInput sevIn = new ConnectionDiagnostics.HealthInput();
+            sevIn.connected = true;
+            sevIn.frameReady = true;
+            sevIn.fps = 60;
+            sevIn.targetRefreshHz = 60.0;
+            sevIn.decoderOutMaxGapMs = 65.0;
+            sevIn.decoderOutJitter3x = 3;
+            final ConnectionDiagnostics.HealthResult severe =
+                ConnectionDiagnostics.evaluateConnectionHealth(sevIn);
+            check("存在波动".equals(severe.title) && !severe.title.contains(dot),
+                "severe jitter headline must be clean: " + severe.title);
+
+            final ConnectionDiagnostics.HealthInput lossIn = new ConnectionDiagnostics.HealthInput();
+            lossIn.connected = true;
+            lossIn.frameReady = true;
+            lossIn.fps = 60;
+            lossIn.rttMs = 60.0;
+            lossIn.lossPct = 20.0;
+            final ConnectionDiagnostics.HealthResult fallbackFluct =
+                ConnectionDiagnostics.evaluateConnectionHealth(lossIn);
+            check("存在波动".equals(fallbackFluct.title) && !fallbackFluct.title.contains(dot),
+                "fluctuating fallback headline must be clean: " + fallbackFluct.title);
+
+            // Rust invoker bridge normalization strips legacy leading dot prefix too.
+            BridgeJson.setRustInvoker((op, req) ->
+                "{\"ok\":true,\"data\":{\"stabilityPct\":99,\"title\":\"" + dot + " 连接非常稳定\",\"subtitle\":\"USB\"}}");
+            try {
+                final ConnectionDiagnostics.HealthResult rustNorm =
+                    ConnectionDiagnostics.evaluateConnectionHealth(excIn);
+                check("连接非常稳定".equals(rustNorm.title) && !rustNorm.title.contains(dot),
+                    "rust health response must strip leading raw dot: " + rustNorm.title);
+            } finally {
+                BridgeJson.setRustInvoker(null);
+            }
+            check("连接良好".equals(ConnectionDiagnostics.stripLeadingStatusDot(dot + "连接良好")),
+                "stripLeadingStatusDot handles dot without trailing space");
+
+            // ThemeTokens StabilityLevel enum titles must also stay clean.
+            for (ThemeTokens.StabilityLevel lv : ThemeTokens.StabilityLevel.values()) {
+                check(!lv.title.isEmpty() && !lv.title.contains(dot),
+                    "StabilityLevel title must be non-empty and dot-free: " + lv.name());
+            }
+
+            // Source contract: zero raw Unicode '●' in Android UI/diagnostics sources and native dots wired.
+            final String base = "apps/android-client/app/src/main/java/dev/deskmate/client/";
+            final String[] uiFiles = {
+                "ConnectionDiagnostics.java",
+                "SettingsSection.java",
+                "DiagnosticsSection.java",
+                "MainActivity.java"
+            };
+            for (String f : uiFiles) {
+                try {
+                    final String src = new String(
+                        Files.readAllBytes(Paths.get(base + f)), StandardCharsets.UTF_8);
+                    check(!src.contains(dot), f + " must not contain raw Unicode status dot");
+                } catch (IOException ex) {
+                    check(false, "failed to read " + f + ": " + ex.getMessage());
+                }
+            }
+            try {
+                final String settingsSrc = new String(
+                    Files.readAllBytes(Paths.get(base + "SettingsSection.java")), StandardCharsets.UTF_8);
+                check(settingsSrc.contains("TAG_DIAG_DOT")
+                        && settingsSrc.contains("StudioDrawables.stabilityDotColor(")
+                        && settingsSrc.contains("IMPORTANT_FOR_ACCESSIBILITY_NO"),
+                    "SettingsSection renders decorative native stability dot view");
+                check(!settingsSrc.contains("查看 ›"),
+                    "SettingsSection replaces raw chevron glyph with vector icon");
+
+                final String diagSrc = new String(
+                    Files.readAllBytes(Paths.get(base + "DiagnosticsSection.java")), StandardCharsets.UTF_8);
+                check(diagSrc.contains("heroDotView")
+                        && diagSrc.contains("StudioDrawables.stabilityDotColor(")
+                        && diagSrc.contains("IMPORTANT_FOR_ACCESSIBILITY_NO"),
+                    "DiagnosticsSection renders decorative native stability dot view");
+
+                final String resBase = "apps/android-client/app/src/main/res/";
+                final String colorsXml = new String(
+                    Files.readAllBytes(Paths.get(resBase + "values/colors.xml")), StandardCharsets.UTF_8);
+                final String lightTheme = new String(
+                    Files.readAllBytes(Paths.get(resBase + "values/themes.xml")), StandardCharsets.UTF_8);
+                final String darkTheme = new String(
+                    Files.readAllBytes(Paths.get(resBase + "values-night/themes.xml")), StandardCharsets.UTF_8);
+                check(colorsXml.contains("#F4F4F6") && colorsXml.contains("#151413")
+                        && colorsXml.contains("#2E7BFF") && colorsXml.contains("#3D82FF"),
+                    "colors.xml declares aligned Quiet Squircle palette tokens");
+                check(lightTheme.contains("@color/dm_canvas")
+                        && lightTheme.contains("@color/dm_accent_primary"),
+                    "light themes.xml references shared dm_* tokens");
+                check(darkTheme.contains("@color/dm_canvas_dark")
+                        && darkTheme.contains("@color/dm_accent_primary_dark"),
+                    "dark themes.xml references shared dm_* tokens");
+            } catch (IOException ex) {
+                check(false, "failed to read source contract files: " + ex.getMessage());
+            }
         }
 
         if (failures != 0) {

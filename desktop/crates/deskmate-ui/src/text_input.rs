@@ -7,7 +7,10 @@ use gpui::{
     TextRun, UTF16Selection, UnderlineStyle, Window,
 };
 use std::ops::Range;
+use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
+
+pub type SubmitCallback = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
 actions!(
     studio_text_input,
@@ -24,6 +27,7 @@ actions!(
         Paste,
         Copy,
         Cut,
+        Submit,
     ]
 );
 
@@ -37,6 +41,7 @@ pub fn bind_text_input_keys(cx: &mut App) {
         KeyBinding::new("shift-right", SelectRight, Some("StudioTextInput")),
         KeyBinding::new("home", Home, Some("StudioTextInput")),
         KeyBinding::new("end", End, Some("StudioTextInput")),
+        KeyBinding::new("enter", Submit, Some("StudioTextInput")),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-a", SelectAll, Some("StudioTextInput")),
         #[cfg(not(target_os = "macos"))]
@@ -71,6 +76,7 @@ pub struct StudioTextInput {
     palette: Palette,
     borderless: bool,
     compact: bool,
+    on_submit: Option<SubmitCallback>,
 }
 
 impl StudioTextInput {
@@ -82,7 +88,7 @@ impl StudioTextInput {
         let content: SharedString = initial.into();
         let end = content.len();
         Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle().tab_stop(true),
             content,
             placeholder: placeholder.into(),
             selected_range: end..end,
@@ -94,7 +100,12 @@ impl StudioTextInput {
             palette: Palette::for_mode(true),
             borderless: false,
             compact: false,
+            on_submit: None,
         }
+    }
+
+    pub fn set_on_submit(&mut self, cb: impl Fn(&str, &mut Window, &mut App) + 'static) {
+        self.on_submit = Some(Rc::new(cb));
     }
 
     pub fn with_borderless(mut self, borderless: bool) -> Self {
@@ -308,6 +319,17 @@ impl StudioTextInput {
                 self.content[self.selected_range.clone()].to_string(),
             ));
             self.replace_text_in_range(None, "", window, cx);
+        }
+    }
+
+    fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
+        // Never submit while a CJK IME composition is still active.
+        if self.marked_range.is_some() {
+            return;
+        }
+        if let Some(cb) = self.on_submit.clone() {
+            let text = self.content.to_string();
+            cb(&text, window, cx);
         }
     }
 
@@ -718,6 +740,7 @@ impl Render for StudioTextInput {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::submit))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

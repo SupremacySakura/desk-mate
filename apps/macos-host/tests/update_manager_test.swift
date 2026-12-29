@@ -19,6 +19,8 @@ struct UpdateManagerSecurityTests {
         testSkipVersionAndOneShotNotificationPolicy()
         testSnapshotVisibilityAndPersistence()
         try testNotificationRecordedAfterAcceptance()
+        try testSwapAndRelaunchScriptGuardsLiveProcess()
+        try testSwapAndRelaunchScriptSwapsAfterExit()
         print("all macOS UpdateManager security & scheduler tests passed")
     }
 
@@ -640,5 +642,135 @@ struct UpdateManagerSecurityTests {
         check(!mgrReloaded.autoCheckEnabled, "setAutoCheckEnabled(false) updates state")
         let mgrDisabled = UpdateManager(defaults: defaults)
         check(!mgrDisabled.autoCheckEnabled, "autoCheckEnabled persisted across reload")
+    }
+
+    static func testSwapAndRelaunchScriptGuardsLiveProcess() throws {
+        let defaultScript = UpdateManager.buildSwapAndRelaunchScript(
+            oldPID: 12345,
+            targetPath: "/Applications/桌伴副屏.app",
+            newAppPath: "/tmp/work/extracted/桌伴副屏.app",
+            backupPath: "/Applications/.DeskMate.app.bak-12345",
+            workDirPath: "/tmp/work"
+        )
+        check(defaultScript.contains("MAX_WAIT=\"150\""), "default swap wait is 150 iterations (15s)")
+        check(defaultScript.contains("SLEEP_INTERVAL=\"0.1\""), "default swap sleep interval is 0.1s")
+        check(defaultScript.contains("RELAUNCH_BIN=\"/usr/bin/open\""), "default relaunch binary is /usr/bin/open")
+        check(defaultScript.contains("if kill -0 \"$OLD_PID\" 2>/dev/null; then"), "swap script checks live PID after wait loop")
+
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("dm-swap-live-\(UUID().uuidString) space", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let workDir = root.appendingPathComponent("work", isDirectory: true)
+        let targetApp = root.appendingPathComponent("Target.app", isDirectory: true)
+        let newApp = workDir.appendingPathComponent("New.app", isDirectory: true)
+        let backupApp = root.appendingPathComponent(".Target.app.bak", isDirectory: true)
+        let relaunchLog = root.appendingPathComponent("relaunch.log")
+        let stubOpen = root.appendingPathComponent("stub-open.sh")
+        let swapScript = workDir.appendingPathComponent("swap-and-relaunch.sh")
+
+        try fm.createDirectory(at: targetApp, withIntermediateDirectories: true)
+        try fm.createDirectory(at: newApp, withIntermediateDirectories: true)
+        try "old-version".write(to: targetApp.appendingPathComponent("marker.txt"), atomically: true, encoding: .utf8)
+        try "new-version".write(to: newApp.appendingPathComponent("marker.txt"), atomically: true, encoding: .utf8)
+        try "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"\(relaunchLog.path)\"\n".write(to: stubOpen, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubOpen.path)
+
+        let sleeper = Process()
+        sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        sleeper.arguments = ["30"]
+        try sleeper.run()
+        defer {
+            if sleeper.isRunning {
+                sleeper.terminate()
+            }
+            sleeper.waitUntilExit()
+        }
+
+        let scriptBody = UpdateManager.buildSwapAndRelaunchScript(
+            oldPID: sleeper.processIdentifier,
+            targetPath: targetApp.path,
+            newAppPath: newApp.path,
+            backupPath: backupApp.path,
+            workDirPath: workDir.path,
+            maxWaitIterations: 3,
+            sleepIntervalSeconds: "0.05",
+            relaunchExecutable: stubOpen.path
+        )
+        try scriptBody.write(to: swapScript, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: swapScript.path)
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = [swapScript.path]
+        let errPipe = Pipe()
+        proc.standardError = errPipe
+        try proc.run()
+        proc.waitUntilExit()
+
+        let stderrText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        check(proc.terminationStatus != 0, "swap script exits non-zero when OLD_PID is still alive")
+        check(stderrText.contains("still running") && stderrText.contains("\(sleeper.processIdentifier)"), "swap script logs abort reason and PID")
+        let marker = try String(contentsOf: targetApp.appendingPathComponent("marker.txt"), encoding: .utf8)
+        check(marker == "old-version", "target app remains untouched when OLD_PID is alive")
+        check(fm.fileExists(atPath: newApp.path), "new app remains intact after abort")
+        check(fm.fileExists(atPath: workDir.path), "workDir remains intact after abort")
+        check(!fm.fileExists(atPath: backupApp.path), "backup path is not created after abort")
+        check(!fm.fileExists(atPath: relaunchLog.path), "relaunch is not invoked after abort")
+    }
+
+    static func testSwapAndRelaunchScriptSwapsAfterExit() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("dm-swap-exit-\(UUID().uuidString) space", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let workDir = root.appendingPathComponent("work", isDirectory: true)
+        let targetApp = root.appendingPathComponent("Target.app", isDirectory: true)
+        let newApp = workDir.appendingPathComponent("New.app", isDirectory: true)
+        let backupApp = root.appendingPathComponent(".Target.app.bak", isDirectory: true)
+        let relaunchLog = root.appendingPathComponent("relaunch.log")
+        let stubOpen = root.appendingPathComponent("stub-open.sh")
+        let swapScript = workDir.appendingPathComponent("swap-and-relaunch.sh")
+
+        try fm.createDirectory(at: targetApp, withIntermediateDirectories: true)
+        try fm.createDirectory(at: newApp, withIntermediateDirectories: true)
+        try "old-version".write(to: targetApp.appendingPathComponent("marker.txt"), atomically: true, encoding: .utf8)
+        try "new-version".write(to: newApp.appendingPathComponent("marker.txt"), atomically: true, encoding: .utf8)
+        try "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"\(relaunchLog.path)\"\n".write(to: stubOpen, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubOpen.path)
+
+        let shortLived = Process()
+        shortLived.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try shortLived.run()
+        shortLived.waitUntilExit()
+
+        let scriptBody = UpdateManager.buildSwapAndRelaunchScript(
+            oldPID: shortLived.processIdentifier,
+            targetPath: targetApp.path,
+            newAppPath: newApp.path,
+            backupPath: backupApp.path,
+            workDirPath: workDir.path,
+            maxWaitIterations: 5,
+            sleepIntervalSeconds: "0.05",
+            relaunchExecutable: stubOpen.path
+        )
+        try scriptBody.write(to: swapScript, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: swapScript.path)
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = [swapScript.path]
+        try proc.run()
+        proc.waitUntilExit()
+
+        check(proc.terminationStatus == 0, "swap script succeeds once OLD_PID has exited")
+        let marker = try String(contentsOf: targetApp.appendingPathComponent("marker.txt"), encoding: .utf8)
+        check(marker == "new-version", "target app is replaced with new version after OLD_PID exits")
+        check(!fm.fileExists(atPath: backupApp.path), "backup bundle is removed after successful swap")
+        check(!fm.fileExists(atPath: workDir.path), "workDir is removed after successful swap")
+        let relaunchArgs = try String(contentsOf: relaunchLog, encoding: .utf8)
+        check(relaunchArgs == "-n\n\(targetApp.path)\n", "relaunch invoked with -n and target path")
     }
 }

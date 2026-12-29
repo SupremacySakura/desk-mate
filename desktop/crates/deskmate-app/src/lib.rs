@@ -91,7 +91,8 @@ pub use work_modes::{
 pub use snapshot::{HostStateSnapshot, SnapshotPowerThermal};
 pub use state::{
     perf_panel_size, AppState, ClientPlatform, ConnectionAttempt, DeviceCard, DeviceLifecycle,
-    DeviceTransport, PendingAction, ThemeMode, TransportOption,
+    DeviceTransport, DiagnosticsRefreshTracker, OverlayDismissed, PendingAction, ThemeMode,
+    TransportOption, CMD_DIAGNOSTICS_REFRESH,
 };
 pub use theme::{AccentPreset, AppearanceMode, HexColor};
 pub use topology::{DisplayNode, GuideLine, TopologyState, ViewportTransform};

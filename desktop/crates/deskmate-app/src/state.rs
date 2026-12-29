@@ -234,6 +234,70 @@ impl DeviceCard {
     }
 }
 
+/// Host command emitted on demand when entering `SettingsSection::SystemDiagnostics`.
+pub const CMD_DIAGNOSTICS_REFRESH: &str = "diagnostics.refresh";
+
+/// Transient UI overlay dismissed by `Escape`, in strict top-to-bottom priority order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayDismissed {
+    None,
+    ContextMenu,
+    InlineRename,
+    UipiPrompt,
+    SettingsSearch,
+    FocusedSettingItem,
+    RedactedReportPreview,
+    Toast,
+}
+
+impl OverlayDismissed {
+    /// Returns the optional host command that should accompany dismissing this overlay.
+    pub fn host_command(self) -> Option<&'static str> {
+        match self {
+            Self::UipiPrompt => Some("uipi.dismiss_prompt"),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when keyboard focus should move back to the main window root handle
+    /// so focus is never stranded on an unmounted overlay element.
+    pub fn should_restore_focus(self) -> bool {
+        matches!(
+            self,
+            Self::ContextMenu | Self::InlineRename | Self::UipiPrompt | Self::SettingsSearch
+        )
+    }
+}
+
+/// Edge-triggered tracker that fires `"diagnostics.refresh"` once per transition into
+/// `NavMode::Settings` + `SettingsSection::SystemDiagnostics`, preventing frame/re-select spam.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiagnosticsRefreshTracker {
+    last_in_diagnostics: bool,
+}
+
+impl DiagnosticsRefreshTracker {
+    pub fn new() -> Self {
+        Self {
+            last_in_diagnostics: false,
+        }
+    }
+
+    /// Records the current `(nav_mode, section)` and returns `true` only when transitioning
+    /// from outside `SystemDiagnostics` into it.
+    pub fn observe(&mut self, nav_mode: NavMode, section: SettingsSection) -> bool {
+        let in_diag =
+            nav_mode == NavMode::Settings && section == SettingsSection::SystemDiagnostics;
+        let should_refresh = in_diag && !self.last_in_diagnostics;
+        self.last_in_diagnostics = in_diag;
+        should_refresh
+    }
+
+    pub fn is_in_diagnostics(&self) -> bool {
+        self.last_in_diagnostics
+    }
+}
+
 /// Exact metrics matching `PerformanceMonitorMetrics` in `PerformanceMetrics.swift`.
 pub fn perf_panel_size(mini_mode: bool, details_expanded: bool) -> (f32, f32) {
     if mini_mode {
@@ -1232,6 +1296,79 @@ impl AppState {
         self.nav_mode = origin;
         self.focused_setting_item_id = None;
         origin
+    }
+
+    /// Returns `true` when the user is actively viewing Settings -> System & Diagnostics.
+    pub fn is_viewing_diagnostics(&self) -> bool {
+        self.nav_mode == NavMode::Settings
+            && self.settings_section == SettingsSection::SystemDiagnostics
+    }
+
+    /// Identifies the highest-priority open transient overlay that `Escape` should dismiss.
+    pub fn active_overlay(&self) -> OverlayDismissed {
+        if self.context_menu_device_id.is_some() {
+            OverlayDismissed::ContextMenu
+        } else if self.renaming_device_id.is_some() {
+            OverlayDismissed::InlineRename
+        } else if self.host_platform == "windows" && self.windows_drivers.uipi_prompt_visible {
+            OverlayDismissed::UipiPrompt
+        } else if self.nav_mode == NavMode::Settings && !self.settings_search_query.is_empty() {
+            OverlayDismissed::SettingsSearch
+        } else if self.nav_mode == NavMode::Settings && self.focused_setting_item_id.is_some() {
+            OverlayDismissed::FocusedSettingItem
+        } else if self.is_viewing_diagnostics()
+            && (self.redacted_report_preview.is_some() || self.redacted_report_bundle.is_some())
+        {
+            OverlayDismissed::RedactedReportPreview
+        } else if self.toast_message.is_some() {
+            OverlayDismissed::Toast
+        } else {
+            OverlayDismissed::None
+        }
+    }
+
+    /// Dismisses only the top-priority open overlay without changing `nav_mode` or `settings_section`.
+    pub fn dismiss_top_overlay(&mut self) -> OverlayDismissed {
+        let target = self.active_overlay();
+        match target {
+            OverlayDismissed::ContextMenu => {
+                self.context_menu_device_id = None;
+            }
+            OverlayDismissed::InlineRename => {
+                self.renaming_device_id = None;
+                self.rename_draft.clear();
+            }
+            OverlayDismissed::UipiPrompt => {
+                self.windows_drivers.uipi_prompt_visible = false;
+            }
+            OverlayDismissed::SettingsSearch => {
+                self.settings_search_query.clear();
+            }
+            OverlayDismissed::FocusedSettingItem => {
+                self.focused_setting_item_id = None;
+            }
+            OverlayDismissed::RedactedReportPreview => {
+                self.redacted_report_preview = None;
+                self.redacted_report_bundle = None;
+            }
+            OverlayDismissed::Toast => {
+                self.toast_message = None;
+            }
+            OverlayDismissed::None => {}
+        }
+        target
+    }
+
+    /// Handles an `Escape` key press by dismissing the top-priority open overlay.
+    pub fn handle_escape(&mut self) -> OverlayDismissed {
+        self.dismiss_top_overlay()
+    }
+
+    /// Cancels an active inline device rename and clears its draft text.
+    pub fn cancel_rename(&mut self) -> bool {
+        let had = self.renaming_device_id.take().is_some();
+        self.rename_draft.clear();
+        had
     }
 
     pub fn is_dark(&self) -> bool {
@@ -3283,5 +3420,131 @@ mod tests {
         );
         let text_dedup = state.build_full_diagnostic_text();
         assert!(!text_dedup.contains("--- 最近日志"));
+    }
+
+    #[test]
+    fn escape_dismisses_overlays_in_strict_priority_order() {
+        let mut state = AppState::new_demo(Vec::new());
+        state.host_platform = "windows".to_string();
+        state.nav_mode = NavMode::Settings;
+        state.settings_section = SettingsSection::SystemDiagnostics;
+
+        // Open every transient overlay simultaneously.
+        state.context_menu_device_id = Some("dev-matepad".to_string());
+        state.renaming_device_id = Some("dev-matepad".to_string());
+        state.rename_draft = "我的平板".to_string();
+        state.windows_drivers.uipi_prompt_visible = true;
+        state.settings_search_query = "诊断".to_string();
+        state.focused_setting_item_id = Some("diag.health".to_string());
+        state.generate_redacted_report_preview();
+        state.toast_message = Some("提示".to_string());
+
+        // 1. Context menu first
+        assert_eq!(state.active_overlay(), OverlayDismissed::ContextMenu);
+        assert_eq!(state.handle_escape(), OverlayDismissed::ContextMenu);
+        assert!(state.context_menu_device_id.is_none());
+        assert!(state.renaming_device_id.is_some());
+        assert!(OverlayDismissed::ContextMenu.should_restore_focus());
+        assert_eq!(OverlayDismissed::ContextMenu.host_command(), None);
+
+        // 2. Inline rename (clears both id and draft)
+        assert_eq!(state.handle_escape(), OverlayDismissed::InlineRename);
+        assert!(state.renaming_device_id.is_none());
+        assert!(state.rename_draft.is_empty());
+        assert!(state.windows_drivers.uipi_prompt_visible);
+        assert!(OverlayDismissed::InlineRename.should_restore_focus());
+
+        // 3. Windows UIPI prompt (carries uipi.dismiss_prompt host command)
+        assert_eq!(state.handle_escape(), OverlayDismissed::UipiPrompt);
+        assert!(!state.windows_drivers.uipi_prompt_visible);
+        assert_eq!(
+            OverlayDismissed::UipiPrompt.host_command(),
+            Some("uipi.dismiss_prompt")
+        );
+        assert!(OverlayDismissed::UipiPrompt.should_restore_focus());
+
+        // 4. Settings search query
+        assert_eq!(state.handle_escape(), OverlayDismissed::SettingsSearch);
+        assert!(state.settings_search_query.is_empty());
+        assert_eq!(
+            state.focused_setting_item_id.as_deref(),
+            Some("diag.health")
+        );
+        assert!(OverlayDismissed::SettingsSearch.should_restore_focus());
+
+        // 5. Focused setting highlight ring
+        assert_eq!(state.handle_escape(), OverlayDismissed::FocusedSettingItem);
+        assert!(state.focused_setting_item_id.is_none());
+        assert!(state.redacted_report_preview.is_some());
+
+        // 6. Redacted report preview drawer (clears both preview and bundle)
+        assert_eq!(
+            state.handle_escape(),
+            OverlayDismissed::RedactedReportPreview
+        );
+        assert!(state.redacted_report_preview.is_none());
+        assert!(state.redacted_report_bundle.is_none());
+        assert!(state.toast_message.is_some());
+
+        // 7. Toast pill last
+        assert_eq!(state.handle_escape(), OverlayDismissed::Toast);
+        assert!(state.toast_message.is_none());
+
+        // 8. Pure no-op when nothing is open; navigation state untouched
+        assert_eq!(state.handle_escape(), OverlayDismissed::None);
+        assert_eq!(state.nav_mode, NavMode::Settings);
+        assert_eq!(state.settings_section, SettingsSection::SystemDiagnostics);
+    }
+
+    #[test]
+    fn escape_ignores_windows_and_settings_overlays_when_inactive() {
+        let mut state = AppState::new(Vec::new());
+        state.host_platform = "macos".to_string();
+        state.windows_drivers.uipi_prompt_visible = true;
+        state.nav_mode = NavMode::Devices;
+        state.settings_search_query = "帧率".to_string();
+        state.focused_setting_item_id = Some("display.hdr".to_string());
+        state.redacted_report_preview = Some("preview".to_string());
+
+        assert_eq!(state.handle_escape(), OverlayDismissed::None);
+        assert!(state.windows_drivers.uipi_prompt_visible);
+        assert_eq!(state.settings_search_query, "帧率");
+        assert_eq!(
+            state.focused_setting_item_id.as_deref(),
+            Some("display.hdr")
+        );
+        assert_eq!(state.redacted_report_preview.as_deref(), Some("preview"));
+    }
+
+    #[test]
+    fn diagnostics_refresh_tracker_fires_once_per_entry() {
+        let mut tracker = DiagnosticsRefreshTracker::new();
+        assert!(!tracker.is_in_diagnostics());
+
+        // Initial non-diagnostics views never fire.
+        assert!(!tracker.observe(NavMode::Devices, SettingsSection::General));
+        assert!(!tracker.observe(NavMode::Devices, SettingsSection::SystemDiagnostics));
+        assert!(!tracker.observe(NavMode::Add, SettingsSection::SystemDiagnostics));
+        assert!(!tracker.observe(NavMode::Settings, SettingsSection::General));
+
+        // Transitioning into Settings -> SystemDiagnostics fires exactly once.
+        assert!(tracker.observe(NavMode::Settings, SettingsSection::SystemDiagnostics));
+        assert!(tracker.is_in_diagnostics());
+
+        // Re-selecting or ticking on the same section does not spam.
+        assert!(!tracker.observe(NavMode::Settings, SettingsSection::SystemDiagnostics));
+        assert!(!tracker.observe(NavMode::Settings, SettingsSection::SystemDiagnostics));
+
+        // Switching to another section resets the latch.
+        assert!(!tracker.observe(NavMode::Settings, SettingsSection::Input));
+        assert!(!tracker.is_in_diagnostics());
+
+        // Re-entering SystemDiagnostics triggers one fresh refresh.
+        assert!(tracker.observe(NavMode::Settings, SettingsSection::SystemDiagnostics));
+        assert!(!tracker.observe(NavMode::Settings, SettingsSection::SystemDiagnostics));
+
+        // Leaving Settings resets the latch even when settings_section stays SystemDiagnostics.
+        assert!(!tracker.observe(NavMode::Devices, SettingsSection::SystemDiagnostics));
+        assert!(tracker.observe(NavMode::Settings, SettingsSection::SystemDiagnostics));
     }
 }

@@ -957,6 +957,29 @@ fn escape_json_str(s: &str) -> String {
     out
 }
 
+pub(crate) fn commit_device_rename(
+    state_entity: &Entity<AppState>,
+    dev_id: &str,
+    new_name: &str,
+    on_exec_command: &BackendCommandCallback,
+    cx: &mut App,
+) {
+    let trimmed = new_name.trim();
+    if !trimmed.is_empty() {
+        let safe_name = escape_json_str(trimmed);
+        on_exec_command(
+            "device.rename",
+            &format!(r#"{{"device_id":"{dev_id}","name":{safe_name}}}"#),
+        );
+    }
+    state_entity.update(cx, |s, cx| {
+        s.rename_device(dev_id, new_name);
+        s.renaming_device_id = None;
+        s.rename_draft.clear();
+        cx.notify();
+    });
+}
+
 fn render_inline_rename_row(
     p: &Palette,
     state_entity: Entity<AppState>,
@@ -968,6 +991,7 @@ fn render_inline_rename_row(
     let st_cancel = state_entity;
     let id_ok = dev_id.to_string();
     let input_read = rename_input.clone();
+    let input_clear = rename_input.clone();
 
     div()
         .px(px(6.0))
@@ -979,25 +1003,14 @@ fn render_inline_rename_row(
         .child(
             primary_button("rename-save", p, "保存", true).on_click(move |_, _w, cx| {
                 let new_name = input_read.read(cx).content().to_string();
-                let trimmed = new_name.trim().to_string();
-                if !trimmed.is_empty() {
-                    let safe_name = escape_json_str(&trimmed);
-                    on_exec_command(
-                        "device.rename",
-                        &format!(r#"{{"device_id":"{id_ok}","name":{safe_name}}}"#),
-                    );
-                }
-                st_ok.update(cx, |s, cx| {
-                    s.rename_device(&id_ok, &new_name);
-                    s.renaming_device_id = None;
-                    cx.notify();
-                });
+                commit_device_rename(&st_ok, &id_ok, &new_name, &on_exec_command, cx);
             }),
         )
         .child(
             secondary_button("rename-cancel", p, "取消", true).on_click(move |_, _w, cx| {
+                input_clear.update(cx, |i, cx| i.set_content("", cx));
                 st_cancel.update(cx, |s, cx| {
-                    s.renaming_device_id = None;
+                    s.cancel_rename();
                     cx.notify();
                 });
             }),
@@ -1307,9 +1320,17 @@ fn render_settings_sidebar(
                 .child(search_icon(12.0, p.text3))
                 .child(div().flex_1().child(search_input))
                 .when(!query.is_empty(), |box_el| {
+                    let focus_border = p.accent;
+                    let clear_input_key = clear_input.clone();
+                    let st_clear_key = st_clear.clone();
                     box_el.child(
                         div()
                             .id("settings-search-clear")
+                            .tab_index(0)
+                            .rounded(Radii::PILL)
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .focus_visible(move |s| s.border_color(focus_border))
                             .cursor_pointer()
                             .on_click(move |_, _w, cx| {
                                 clear_input.update(cx, |i, cx| i.set_content("", cx));
@@ -1317,6 +1338,16 @@ fn render_settings_sidebar(
                                     s.settings_search_query.clear();
                                     cx.notify();
                                 });
+                            })
+                            .on_key_down(move |ev, _w, cx| {
+                                if ev.keystroke.key == "enter" || ev.keystroke.key == "space" {
+                                    cx.stop_propagation();
+                                    clear_input_key.update(cx, |i, cx| i.set_content("", cx));
+                                    st_clear_key.update(cx, |s, cx| {
+                                        s.settings_search_query.clear();
+                                        cx.notify();
+                                    });
+                                }
                             })
                             .child(glyph("close", px(11.0), p.text3)),
                     )
@@ -1334,11 +1365,14 @@ fn render_settings_sidebar(
                     let active = state.settings_section == section && matched;
                     let hover_bg = if active { p.well } else { p.hover };
                     let on_sel = Rc::clone(&on_select_section);
+                    let on_sel_key = Rc::clone(&on_select_section);
+                    let focus_border = p.accent;
                     div()
                         .id(SharedString::from(format!(
                             "settings-nav-{}",
                             section.label()
                         )))
+                        .tab_index(0)
                         .w_full()
                         .px(px(11.0))
                         .py(px(7.5))
@@ -1348,6 +1382,9 @@ fn render_settings_sidebar(
                         } else {
                             gpui::transparent_black()
                         })
+                        .border_1()
+                        .border_color(gpui::transparent_black())
+                        .focus_visible(move |s| s.border_color(focus_border))
                         .opacity(if matched { 1.0 } else { 0.36 })
                         .flex()
                         .items_center()
@@ -1356,6 +1393,12 @@ fn render_settings_sidebar(
                         .hover(move |s| s.bg(hover_bg))
                         .on_click(move |_, w, cx| {
                             on_sel(section, w, cx);
+                        })
+                        .on_key_down(move |ev, w, cx| {
+                            if ev.keystroke.key == "enter" || ev.keystroke.key == "space" {
+                                cx.stop_propagation();
+                                on_sel_key(section, w, cx);
+                            }
                         })
                         .child(glyph(
                             section.icon_name(),
@@ -1378,23 +1421,37 @@ fn render_settings_sidebar(
 }
 
 fn footer_nav_btn(
+    p: &Palette,
     id: &'static str,
     active_bg: Option<gpui::Hsla>,
     hover_bg: gpui::Hsla,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    on_press: impl Fn(&mut Window, &mut App) + 'static,
     icon: impl IntoElement,
 ) -> gpui::Stateful<gpui::Div> {
+    let on_press = Rc::new(on_press);
+    let on_press_key = Rc::clone(&on_press);
+    let focus_border = p.accent;
     div()
         .id(id)
+        .tab_index(0)
         .size(px(30.0))
         .rounded(px(9.0))
         .bg(active_bg.unwrap_or_else(gpui::transparent_black))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .focus_visible(move |s| s.border_color(focus_border))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
         .hover(move |s| s.bg(active_bg.unwrap_or(hover_bg)))
-        .on_click(on_click)
+        .on_click(move |_, w, cx| on_press(w, cx))
+        .on_key_down(move |ev, w, cx| {
+            if ev.keystroke.key == "enter" || ev.keystroke.key == "space" {
+                cx.stop_propagation();
+                on_press_key(w, cx);
+            }
+        })
         .child(icon)
 }
 
@@ -1415,10 +1472,11 @@ fn render_sidebar_footer(
     let st_pow = state_entity;
 
     let add_btn = footer_nav_btn(
+        p,
         "footer-btn-add",
         in_add.then_some(p.accent_soft),
         hover_bg,
-        move |_, _w, cx| {
+        move |_w, cx| {
             st_add.update(cx, |s, cx| {
                 s.nav_mode = if s.nav_mode == NavMode::Add {
                     NavMode::Devices
@@ -1432,10 +1490,11 @@ fn render_sidebar_footer(
     );
 
     let settings_btn = footer_nav_btn(
+        p,
         "footer-btn-settings",
         in_settings.then_some(p.accent_soft),
         hover_bg,
-        move |_, _w, cx| {
+        move |_w, cx| {
             st_set.update(cx, |s, cx| {
                 if s.nav_mode == NavMode::Settings {
                     let _ = s.return_from_settings();
@@ -1449,10 +1508,11 @@ fn render_sidebar_footer(
     );
 
     let power_btn = footer_nav_btn(
+        p,
         "footer-btn-power",
         running.then_some(p.success_soft),
         hover_bg,
-        move |_, _w, cx| {
+        move |_w, cx| {
             let next = !running;
             on_exec_command(
                 "service.set_running",

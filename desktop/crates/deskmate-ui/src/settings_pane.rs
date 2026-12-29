@@ -182,10 +182,13 @@ fn render_search_result_card(
     on_jump: JumpToSettingItemCallback,
 ) -> impl IntoElement {
     let hover_bg = p.hover;
+    let focus_border = p.accent;
     let target_section = item.section;
     let target_id = item.id;
+    let on_jump_key = Rc::clone(&on_jump);
     div()
         .id(SharedString::from(format!("search-item-{}", item.id)))
+        .tab_index(0)
         .w_full()
         .min_w_0()
         .px(px(16.0))
@@ -194,6 +197,7 @@ fn render_search_result_card(
         .bg(p.card)
         .border_1()
         .border_color(p.line)
+        .focus_visible(move |s| s.border_color(focus_border))
         .flex()
         .flex_col()
         .gap(px(6.0))
@@ -201,6 +205,12 @@ fn render_search_result_card(
         .hover(move |s| s.bg(hover_bg))
         .on_click(move |_, w, cx| {
             on_jump(target_section, target_id, w, cx);
+        })
+        .on_key_down(move |ev, w, cx| {
+            if ev.keystroke.key == "enter" || ev.keystroke.key == "space" {
+                cx.stop_propagation();
+                on_jump_key(target_section, target_id, w, cx);
+            }
         })
         .child(
             div()
