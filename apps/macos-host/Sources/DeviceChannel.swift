@@ -287,6 +287,7 @@ final class DeviceChannel {
     var virtualSerial: UInt32 = 0
     var manualDisplayID: UInt32? = nil
     var displaySession: DisplaySession? = nil
+    var windowSnapbackCapturedForDisplayID: UInt32? = nil
     var capture: CapturePipeline? = nil
     var inFlightCapture: CapturePipeline? = nil
     var captureGeneration: UInt64 = 0

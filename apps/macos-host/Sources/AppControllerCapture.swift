@@ -438,6 +438,78 @@ extension AppController {
         }
     }
 
+    private func virtualDisplayReclaimCandidate(
+        for channel: DeviceChannel,
+        isStoppingChannel: Bool
+    ) -> VirtualDisplayReclaimCandidate {
+        let siblingIDs = Set((channel.lastBridgeLinkSnapshot?.availableTransports ?? []).map(\.linkId))
+        return VirtualDisplayReclaimCandidate(
+            linkID: channel.linkID,
+            deviceID: channel.deviceID,
+            deviceSerial: channel.deviceSerial,
+            siblingLinkIDs: siblingIDs,
+            hasCreatedVirtualDisplay: channel.displaySession?.info.createdByUs == true,
+            isStoppingChannel: isStoppingChannel,
+            isLanSilenced: channel.lastBridgeLinkSnapshot?.lanSilenced ?? false,
+            captureWanted: channel.captureWanted,
+            hasActiveCapture: channel.capture != nil || channel.inFlightCapture != nil
+        )
+    }
+
+    @MainActor
+    private func reclaimStaleSameDeviceVirtualDisplays(for channel: DeviceChannel) async {
+        let target = virtualDisplayReclaimCandidate(for: channel, isStoppingChannel: false)
+        var seen = Set<ObjectIdentifier>()
+        var candidates: [(DeviceChannel, Bool)] = []
+        for stale in stoppingChannels where stale !== channel {
+            if seen.insert(ObjectIdentifier(stale)).inserted {
+                candidates.append((stale, true))
+            }
+        }
+        for sibling in channels.values where sibling !== channel {
+            if seen.insert(ObjectIdentifier(sibling)).inserted {
+                candidates.append((sibling, false))
+            }
+        }
+        let toReclaim = candidates.compactMap { entry -> DeviceChannel? in
+            let candidate = virtualDisplayReclaimCandidate(
+                for: entry.0,
+                isStoppingChannel: entry.1
+            )
+            return VirtualDisplayReclaimPolicy.shouldReclaimDisplay(for: target, from: candidate)
+                ? entry.0
+                : nil
+        }
+        for stale in toReclaim {
+            stale.cancelDestroyDisplayTask()
+            guard let oldSession = stale.displaySession, oldSession.info.createdByUs else {
+                continue
+            }
+            // Atomically detach the display session on @MainActor before any await
+            // so concurrent stopTask/reconnect paths cannot double-destroy it or
+            // reserve its serial number in `usedSerials`.
+            stale.displaySession = nil
+            stale.virtualSerial = 0
+            if stale.captureStopTask == nil {
+                stoppingChannels.removeAll { $0 === stale }
+            }
+            await captureWindowSnapbackBeforeDestroy(
+                for: stale,
+                session: oldSession,
+                wasExtended: stale.workMode == 1
+            )
+            appendDiagnosticLog(
+                "[link \(stale.linkID)] immediately destroying stale virtual display \(oldSession.info.displayID) before link \(channel.linkID) reconnect",
+                source: "display"
+            )
+            NSLog("DeskMate: [link %llu] immediately destroying stale virtual display %u before link %llu reconnect",
+                  stale.linkID, oldSession.info.displayID, channel.linkID)
+            await DisplayConfigCoordinator.shared.run {
+                oldSession.destroy()
+            }
+        }
+    }
+
     @MainActor
     func startCaptureIfNeeded(for channel: DeviceChannel) async {
         channel.cancelDestroyDisplayTask()
@@ -569,36 +641,13 @@ extension AppController {
                     }
                 }
 
-                if !channel.deviceID.isEmpty {
-                    let delayedSameDevice = stoppingChannels.filter {
-                        $0 !== channel &&
-                        $0.deviceID == channel.deviceID &&
-                        $0.capture == nil &&
-                        $0.destroyDisplayTask != nil &&
-                        ($0.displaySession?.info.createdByUs == true)
-                    }
-                    for stale in delayedSameDevice {
-                        stale.cancelDestroyDisplayTask()
-                        stoppingChannels.removeAll { $0 === stale }
-                        if let oldSession = stale.displaySession {
-                            stale.displaySession = nil
-                            appendDiagnosticLog(
-                                "[link \(stale.linkID)] immediately destroying delayed virtual display \(oldSession.info.displayID) before reconnect",
-                                source: "display"
-                            )
-                            NSLog("DeskMate: [link %llu] immediately destroying delayed virtual display %u before reconnect",
-                                  stale.linkID, oldSession.info.displayID)
-                            await DisplayConfigCoordinator.shared.run {
-                                oldSession.destroy()
-                            }
-                        }
-                    }
-                    guard channel.captureWanted, videoEnabled, channel.videoEnabled, autoVirtualDisplay, !channel.removedFromBridge else { return }
-                }
+                await reclaimStaleSameDeviceVirtualDisplays(for: channel)
+                guard channel.captureGeneration == startGen,
+                      channel.captureWanted, videoEnabled, channel.videoEnabled, autoVirtualDisplay, !channel.removedFromBridge else { return }
 
                 var usedSerials = Set(
                     allActiveChannelsSorted()
-                        .filter { $0.linkID != channel.linkID && $0.virtualSerial != 0 }
+                        .filter { $0.linkID != channel.linkID && $0.virtualSerial != 0 && $0.displaySession != nil }
                         .map(\.virtualSerial)
                 )
                 for stopping in stoppingChannels where stopping !== channel && stopping.virtualSerial != 0 && stopping.displaySession != nil {
@@ -635,6 +684,7 @@ extension AppController {
                     }
                     channel.virtualSerial = serialNum
                     channel.displaySession = created
+                    channel.windowSnapbackCapturedForDisplayID = nil
                     await rearrangeAllVirtualDisplays()
                     scheduleWindowSnapbackRestore(for: channel, displayID: created.info.displayID)
                     appendDiagnosticLog(
@@ -715,6 +765,7 @@ extension AppController {
         let boundLinkID = channel.linkID
         let boundBridgeHandle = self.bridgeHandle
         weak var weakPipeline: CapturePipeline?
+        let effectiveForceFallback8Bit = startForceFallback8Bit || channel.runtimeMain10FallbackLatched
         let pipeline = CapturePipeline(
             displayID: displaySession.info.displayID,
             width: captureWidth,
@@ -726,7 +777,7 @@ extension AppController {
             negotiatedPixelFormat: capturePixelFormat,
             colorProfileMode: startColorProfileMode,
             dynamicRangeMode: initialCaptureDynamicRangeMode,
-            forceFallback8Bit: startForceFallback8Bit,
+            forceFallback8Bit: effectiveForceFallback8Bit,
             idleFrameRatePolicy: idleFrameRatePolicy,
             keyframeRequestIDProvider: isDryRun ? nil : { [weak self, weak boundBridgeHandle] in
                 let handle = boundBridgeHandle ?? self?.bridgeHandle
@@ -790,6 +841,9 @@ extension AppController {
                         return
                     }
                     if recoverable {
+                        if message.hasPrefix(FirstFrameWatchdogPolicy.p010StallPrefix) {
+                            channel.runtimeMain10FallbackLatched = true
+                        }
                         self.scheduleCaptureRecovery(for: channel, reason: message)
                     } else {
                         channel.captureError = message
@@ -1094,6 +1148,10 @@ extension AppController {
         guard windowSnapbackEnabled, isExtended, !channel.deviceID.isEmpty, session.info.createdByUs else {
             return
         }
+        guard channel.windowSnapbackCapturedForDisplayID != session.info.displayID else {
+            return
+        }
+        channel.windowSnapbackCapturedForDisplayID = session.info.displayID
         await windowSnapback.captureFinalSnapshotAsync(deviceId: channel.deviceID, displayID: session.info.displayID)
     }
 
@@ -1135,8 +1193,10 @@ extension AppController {
             guard !Task.isCancelled, !channel.captureWanted,
                   let existing = channel.displaySession, existing.info.createdByUs else { return }
             await self?.captureWindowSnapbackBeforeDestroy(for: channel, session: existing)
-            guard !Task.isCancelled, !channel.captureWanted else { return }
+            guard !Task.isCancelled, !channel.captureWanted,
+                  channel.displaySession?.info.displayID == existing.info.displayID else { return }
             channel.displaySession = nil
+            channel.virtualSerial = 0
             self?.appendDiagnosticLog(
                 "[link \(channel.linkID)] destroying auto-created virtual display \(existing.info.displayID)",
                 source: "display"
@@ -1191,17 +1251,20 @@ extension AppController {
             guard let self, let channel = keepChannelAlive ?? channel else { return }
             if destroyNow, let existing = channel.displaySession, existing.info.createdByUs {
                 await self.captureWindowSnapbackBeforeDestroy(for: channel, session: existing)
-                channel.displaySession = nil
-                appendDiagnosticLog(
-                    "[link \(channel.linkID)] immediately destroying auto-created virtual display \(existing.info.displayID)",
-                    source: "display"
-                )
-                NSLog("DeskMate: [link %llu] immediately destroying auto-created virtual display %u",
-                      channel.linkID, existing.info.displayID)
-                await DisplayConfigCoordinator.shared.run {
-                    existing.destroy()
+                if channel.displaySession?.info.displayID == existing.info.displayID {
+                    channel.displaySession = nil
+                    channel.virtualSerial = 0
+                    appendDiagnosticLog(
+                        "[link \(channel.linkID)] immediately destroying auto-created virtual display \(existing.info.displayID)",
+                        source: "display"
+                    )
+                    NSLog("DeskMate: [link %llu] immediately destroying auto-created virtual display %u",
+                          channel.linkID, existing.info.displayID)
+                    await DisplayConfigCoordinator.shared.run {
+                        existing.destroy()
+                    }
+                    await self.rearrangeAllVirtualDisplays()
                 }
-                await self.rearrangeAllVirtualDisplays()
             } else if destroyAutoDisplay && !immediate && !channel.captureWanted,
                       let existing = channel.displaySession, existing.info.createdByUs {
                 await self.captureWindowSnapbackBeforeDestroy(for: channel, session: existing)

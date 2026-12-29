@@ -1862,6 +1862,205 @@ private func testCaptureLifecycleGenerationTransitions() {
     print("PASS CaptureLifecyclePolicy generation and in-flight cancellation checks")
 }
 
+private func testVirtualDisplayReclaimPolicy() {
+    let reconnectingUsb = VirtualDisplayReclaimCandidate(
+        linkID: 4,
+        deviceID: "usb:6YT0226523000451",
+        deviceSerial: "6YT0226523000451",
+        siblingLinkIDs: [4, 7],
+        hasCreatedVirtualDisplay: false,
+        isStoppingChannel: false,
+        isLanSilenced: false,
+        captureWanted: true,
+        hasActiveCapture: false
+    )
+
+    // Exact production failure mode: stale link 1/3 is in stoppingChannels while
+    // still awaiting pipeline.stop() (destroyDisplayTask == nil). Must reclaim.
+    let staleStoppingSameDevice = VirtualDisplayReclaimCandidate(
+        linkID: 1,
+        deviceID: "usb:6YT0226523000451",
+        deviceSerial: "6YT0226523000451",
+        siblingLinkIDs: [1],
+        hasCreatedVirtualDisplay: true,
+        isStoppingChannel: true,
+        isLanSilenced: false,
+        captureWanted: false,
+        hasActiveCapture: false
+    )
+    expect(
+        VirtualDisplayReclaimPolicy.shouldReclaimDisplay(
+            for: reconnectingUsb,
+            from: staleStoppingSameDevice
+        ),
+        "must reclaim virtual display from same-device stopping channel even before destroyDisplayTask starts"
+    )
+
+    // Cross-transport same physical device (LAN -> USB) matched via serial (case-insensitive).
+    let staleLanBySerial = VirtualDisplayReclaimCandidate(
+        linkID: 2,
+        deviceID: "lan:ba8f0ded16bdb1af",
+        deviceSerial: "6yt0226523000451",
+        siblingLinkIDs: [2],
+        hasCreatedVirtualDisplay: true,
+        isStoppingChannel: true,
+        isLanSilenced: false,
+        captureWanted: false,
+        hasActiveCapture: false
+    )
+    expect(
+        VirtualDisplayReclaimPolicy.shouldReclaimDisplay(
+            for: reconnectingUsb,
+            from: staleLanBySerial
+        ),
+        "must reclaim virtual display across usb/lan IDs when serial matches"
+    )
+
+    // Active silenced sibling link matched via arbiter siblingLinkIDs even without shared serial.
+    let silencedSibling = VirtualDisplayReclaimCandidate(
+        linkID: 7,
+        deviceID: "lan:ba8f0ded16bdb1af",
+        deviceSerial: "",
+        siblingLinkIDs: [4, 7],
+        hasCreatedVirtualDisplay: true,
+        isStoppingChannel: false,
+        isLanSilenced: true,
+        captureWanted: false,
+        hasActiveCapture: false
+    )
+    expect(
+        VirtualDisplayReclaimPolicy.shouldReclaimDisplay(
+            for: reconnectingUsb,
+            from: silencedSibling
+        ),
+        "must reclaim virtual display from arbiter-silenced sibling channel"
+    )
+
+    // Different physical device must NEVER be reclaimed, even if stopping.
+    let otherTabletStopping = VirtualDisplayReclaimCandidate(
+        linkID: 9,
+        deviceID: "usb:OTHER_TABLET_999",
+        deviceSerial: "OTHER_TABLET_999",
+        siblingLinkIDs: [9],
+        hasCreatedVirtualDisplay: true,
+        isStoppingChannel: true,
+        isLanSilenced: false,
+        captureWanted: false,
+        hasActiveCapture: false
+    )
+    expect(
+        !VirtualDisplayReclaimPolicy.shouldReclaimDisplay(
+            for: reconnectingUsb,
+            from: otherTabletStopping
+        ),
+        "must never reclaim virtual display belonging to a different physical device"
+    )
+
+    // Same linkID must never reclaim itself.
+    let selfCandidate = VirtualDisplayReclaimCandidate(
+        linkID: 4,
+        deviceID: "usb:6YT0226523000451",
+        deviceSerial: "6YT0226523000451",
+        siblingLinkIDs: [4],
+        hasCreatedVirtualDisplay: true,
+        isStoppingChannel: true,
+        isLanSilenced: false,
+        captureWanted: false,
+        hasActiveCapture: false
+    )
+    expect(
+        !VirtualDisplayReclaimPolicy.shouldReclaimDisplay(
+            for: reconnectingUsb,
+            from: selfCandidate
+        ),
+        "must never reclaim display from the same linkID"
+    )
+
+    print("PASS VirtualDisplayReclaimPolicy same-device and cross-transport checks")
+}
+
+private func testBoundedTeardownAndFirstFrameWatchdog() {
+    let sem = DispatchSemaphore(value: 0)
+    var fastAsyncOutcome: BoundedTeardownOutcome?
+    var hungAsyncOutcome: BoundedTeardownOutcome?
+    var fastBlockOutcome: BoundedTeardownOutcome?
+    var hungBlockOutcome: BoundedTeardownOutcome?
+    var hungAsyncElapsedMs: Double = 0
+    var hungBlockElapsedMs: Double = 0
+    let releaseHungBlock = DispatchSemaphore(value: 0)
+    let testQueue = DispatchQueue(label: "dev.deskmate.test.teardown", qos: .utility, attributes: .concurrent)
+
+    Task.detached {
+        fastAsyncOutcome = await BoundedTeardownPolicy.runAsyncWithTimeout(timeoutNs: 500_000_000) {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        let t0 = ProcessInfo.processInfo.systemUptime
+        hungAsyncOutcome = await BoundedTeardownPolicy.runAsyncWithTimeout(timeoutNs: 80_000_000) {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+        }
+        hungAsyncElapsedMs = (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
+
+        fastBlockOutcome = await BoundedTeardownPolicy.runBlockingWithTimeout(
+            timeoutNs: 500_000_000,
+            queue: testQueue
+        ) {
+            usleep(10_000)
+        }
+
+        let t1 = ProcessInfo.processInfo.systemUptime
+        hungBlockOutcome = await BoundedTeardownPolicy.runBlockingWithTimeout(
+            timeoutNs: 80_000_000,
+            queue: testQueue
+        ) {
+            _ = releaseHungBlock.wait(timeout: .now() + 2.0)
+        }
+        hungBlockElapsedMs = (ProcessInfo.processInfo.systemUptime - t1) * 1000.0
+        releaseHungBlock.signal()
+        sem.signal()
+    }
+
+    let waited = sem.wait(timeout: .now() + 5.0)
+    expect(waited == .success, "bounded teardown tests must finish promptly")
+    expect(fastAsyncOutcome == .completed, "fast async teardown must complete")
+    expect(hungAsyncOutcome == .timedOut, "hung async teardown must time out")
+    expect(hungAsyncElapsedMs < 400.0, "hung async teardown must not wait for 5s sleep (got \(hungAsyncElapsedMs)ms)")
+    expect(fastBlockOutcome == .completed, "fast blocking teardown must complete")
+    expect(hungBlockOutcome == .timedOut, "hung blocking teardown must time out")
+    expect(hungBlockElapsedMs < 400.0, "hung blocking teardown must return promptly at deadline (got \(hungBlockElapsedMs)ms)")
+
+    // First-frame watchdog policy matrix.
+    expect(
+        FirstFrameWatchdogPolicy.evaluate(framesReceived: 10, framesEncoded: 1, pixelFormat: .p010) == .ok,
+        "encoded frames > 0 must satisfy watchdog"
+    )
+    expect(
+        FirstFrameWatchdogPolicy.evaluate(framesReceived: 0, framesEncoded: 0, pixelFormat: .p010) == .screenCaptureStalled,
+        "0 received and 0 encoded frames must classify as screenCaptureStalled"
+    )
+    expect(
+        FirstFrameWatchdogPolicy.evaluate(framesReceived: 5, framesEncoded: 0, pixelFormat: .p010) == .encoderStalled(shouldFallbackToNV12: true),
+        "received > 0 with 0 encoded on P010 must request NV12 fallback"
+    )
+    expect(
+        FirstFrameWatchdogPolicy.evaluate(framesReceived: 5, framesEncoded: 0, pixelFormat: .nv12) == .encoderStalled(shouldFallbackToNV12: false),
+        "received > 0 with 0 encoded on NV12 must classify as encoderStalled without P010 fallback"
+    )
+    let p010Msg = FirstFrameWatchdogPolicy.failureMessage(
+        verdict: .encoderStalled(shouldFallbackToNV12: true),
+        displayID: 85,
+        framesReceived: 5,
+        timeoutSeconds: 3.5,
+        pixelFormatLabel: "10-bit SDR (Display P3)"
+    )
+    expect(
+        p010Msg?.hasPrefix(FirstFrameWatchdogPolicy.p010StallPrefix) == true,
+        "P010 stall message must carry p010StallPrefix so AppController latches NV12 fallback"
+    )
+
+    print("PASS BoundedTeardownPolicy and FirstFrameWatchdogPolicy checks")
+}
+
 @main
 private enum Hdr10PipelineTest {
     static func main() {
@@ -1880,5 +2079,7 @@ private enum Hdr10PipelineTest {
         testConcurrentEncodeAndBitrateUpdates()
         testCaptureStartCancellationDuringStop()
         testCaptureLifecycleGenerationTransitions()
+        testVirtualDisplayReclaimPolicy()
+        testBoundedTeardownAndFirstFrameWatchdog()
     }
 }

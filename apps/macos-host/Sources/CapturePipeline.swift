@@ -160,6 +160,175 @@ enum CaptureLifecyclePolicy {
     }
 }
 
+struct VirtualDisplayReclaimCandidate: Equatable {
+    let linkID: UInt64
+    let deviceID: String
+    let deviceSerial: String
+    let siblingLinkIDs: Set<UInt64>
+    let hasCreatedVirtualDisplay: Bool
+    let isStoppingChannel: Bool
+    let isLanSilenced: Bool
+    let captureWanted: Bool
+    let hasActiveCapture: Bool
+}
+
+enum VirtualDisplayReclaimPolicy {
+    static func isSamePhysicalDevice(
+        target: VirtualDisplayReclaimCandidate,
+        other: VirtualDisplayReclaimCandidate
+    ) -> Bool {
+        if target.linkID == other.linkID { return false }
+        let targetID = target.deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let otherID = other.deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !targetID.isEmpty && !otherID.isEmpty && targetID == otherID {
+            return true
+        }
+        let targetSerial = target.deviceSerial.trimmingCharacters(in: .whitespacesAndNewlines)
+        let otherSerial = other.deviceSerial.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !targetSerial.isEmpty && !otherSerial.isEmpty &&
+            targetSerial.caseInsensitiveCompare(otherSerial) == .orderedSame {
+            return true
+        }
+        if target.siblingLinkIDs.contains(other.linkID) ||
+            other.siblingLinkIDs.contains(target.linkID) {
+            return true
+        }
+        return false
+    }
+
+    static func shouldReclaimDisplay(
+        for target: VirtualDisplayReclaimCandidate,
+        from candidate: VirtualDisplayReclaimCandidate
+    ) -> Bool {
+        guard candidate.hasCreatedVirtualDisplay else { return false }
+        guard isSamePhysicalDevice(target: target, other: candidate) else { return false }
+        if candidate.isStoppingChannel {
+            return true
+        }
+        if candidate.isLanSilenced || (!candidate.captureWanted && !candidate.hasActiveCapture) {
+            return true
+        }
+        return false
+    }
+}
+
+enum BoundedTeardownOutcome: Equatable {
+    case completed
+    case timedOut
+}
+
+enum BoundedTeardownPolicy {
+    static let defaultStreamStopTimeoutNs: UInt64 = 1_200_000_000
+    static let defaultEncoderDrainTimeoutNs: UInt64 = 800_000_000
+
+    static func runAsyncWithTimeout(
+        timeoutNs: UInt64,
+        operation: @escaping () async -> Void
+    ) async -> BoundedTeardownOutcome {
+        await withCheckedContinuation { continuation in
+            let lock = NSLock()
+            var resumed = false
+            let resumeOnce: (BoundedTeardownOutcome) -> Void = { outcome in
+                lock.lock()
+                let shouldResume = !resumed
+                resumed = true
+                lock.unlock()
+                if shouldResume {
+                    continuation.resume(returning: outcome)
+                }
+            }
+
+            let timeoutTask = Task.detached(priority: .utility) {
+                try? await Task.sleep(nanoseconds: timeoutNs)
+                resumeOnce(.timedOut)
+            }
+
+            Task.detached(priority: .utility) {
+                await operation()
+                timeoutTask.cancel()
+                resumeOnce(.completed)
+            }
+        }
+    }
+
+    static func runBlockingWithTimeout(
+        timeoutNs: UInt64,
+        queue: DispatchQueue,
+        operation: @escaping () -> Void
+    ) async -> BoundedTeardownOutcome {
+        await withCheckedContinuation { continuation in
+            let lock = NSLock()
+            var resumed = false
+            let resumeOnce: (BoundedTeardownOutcome) -> Void = { outcome in
+                lock.lock()
+                let shouldResume = !resumed
+                resumed = true
+                lock.unlock()
+                if shouldResume {
+                    continuation.resume(returning: outcome)
+                }
+            }
+
+            let timeoutTask = Task.detached(priority: .utility) {
+                try? await Task.sleep(nanoseconds: timeoutNs)
+                resumeOnce(.timedOut)
+            }
+
+            queue.async {
+                operation()
+                timeoutTask.cancel()
+                resumeOnce(.completed)
+            }
+        }
+    }
+}
+
+enum FirstFrameWatchdogVerdict: Equatable {
+    case ok
+    case screenCaptureStalled
+    case encoderStalled(shouldFallbackToNV12: Bool)
+}
+
+enum FirstFrameWatchdogPolicy {
+    static let defaultTimeoutSeconds: TimeInterval = 3.5
+    static let p010StallPrefix = "FIRST_FRAME_WATCHDOG_P010_STALL:"
+    static let captureStallPrefix = "FIRST_FRAME_WATCHDOG_CAPTURE_STALL:"
+    static let encoderStallPrefix = "FIRST_FRAME_WATCHDOG_ENCODE_STALL:"
+
+    static func evaluate(
+        framesReceived: Int,
+        framesEncoded: Int,
+        pixelFormat: StreamPixelFormat
+    ) -> FirstFrameWatchdogVerdict {
+        if framesEncoded > 0 {
+            return .ok
+        }
+        if framesReceived == 0 {
+            return .screenCaptureStalled
+        }
+        return .encoderStalled(shouldFallbackToNV12: pixelFormat == .p010)
+    }
+
+    static func failureMessage(
+        verdict: FirstFrameWatchdogVerdict,
+        displayID: UInt32,
+        framesReceived: Int,
+        timeoutSeconds: TimeInterval,
+        pixelFormatLabel: String
+    ) -> String? {
+        let sec = String(format: "%.1f", timeoutSeconds)
+        switch verdict {
+        case .ok:
+            return nil
+        case .screenCaptureStalled:
+            return "\(captureStallPrefix) ScreenCaptureKit produced 0 frames in \(sec)s (display=\(displayID), fmt=\(pixelFormatLabel))"
+        case .encoderStalled(let shouldFallbackToNV12):
+            let prefix = shouldFallbackToNV12 ? p010StallPrefix : encoderStallPrefix
+            return "\(prefix) VideoToolbox produced 0 encoded frames from \(framesReceived) captured frames in \(sec)s (display=\(displayID), fmt=\(pixelFormatLabel))"
+        }
+    }
+}
+
 final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     let displayID: UInt32
     let width: Int
@@ -181,10 +350,20 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     private let sourceSupportsEDR: Bool
     private let captureQueue: DispatchQueue
     private let encodeQueue: DispatchQueue
+    private static let teardownQueue = DispatchQueue(
+        label: "dev.deskmate.host.capture-teardown",
+        qos: .utility,
+        attributes: .concurrent
+    )
+    private static let watchdogQueue = DispatchQueue(
+        label: "dev.deskmate.host.capture-watchdog",
+        qos: .utility
+    )
     private let idlePacer: IdleFramePacer
     private var cachedIsIdlePaced = false
     private let stateLock = NSLock()
     private var encoder: VideoEncoderCore?
+    private var firstFrameWatchdogTimer: DispatchSourceTimer?
     private struct PendingEncodeFrame {
         let pixelBuffer: CVPixelBuffer
         let presentationTime: CMTime
@@ -347,6 +526,8 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     deinit {
         idleTimer?.cancel()
         idleTimer = nil
+        firstFrameWatchdogTimer?.cancel()
+        firstFrameWatchdogTimer = nil
     }
 
     var activeColorConfig: ResolvedStreamColorConfig {
@@ -406,14 +587,79 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         return { [weak self] frame in
             guard let self else { return }
             let now = ProcessInfo.processInfo.systemUptime
-            let isCurrent = self.locked { () -> Bool in
-                guard !self.stopping, self.encoderToken == token else { return false }
+            let (isCurrent, watchdogToCancel) = self.locked { () -> (Bool, DispatchSourceTimer?) in
+                guard !self.stopping, self.encoderToken == token else { return (false, nil) }
                 self.lastEncodedOutputUptime = now
-                return true
+                let wd = self.firstFrameWatchdogTimer
+                self.firstFrameWatchdogTimer = nil
+                return (true, wd)
             }
+            watchdogToCancel?.cancel()
             guard isCurrent else { return }
             self.onFrame(frame, token)
         }
+    }
+
+    private func cancelFirstFrameWatchdog() {
+        let timer = locked { () -> DispatchSourceTimer? in
+            let current = firstFrameWatchdogTimer
+            firstFrameWatchdogTimer = nil
+            return current
+        }
+        timer?.cancel()
+    }
+
+    private func startFirstFrameWatchdog(
+        timeoutSeconds: TimeInterval = FirstFrameWatchdogPolicy.defaultTimeoutSeconds
+    ) {
+        let newTimer = DispatchSource.makeTimerSource(queue: Self.watchdogQueue)
+        let delayNs = max(100_000_000, Int((timeoutSeconds * 1_000_000_000.0).rounded()))
+        newTimer.schedule(deadline: .now() + .nanoseconds(delayNs))
+        newTimer.setEventHandler { [weak self] in
+            self?.handleFirstFrameWatchdogFired(timeoutSeconds: timeoutSeconds)
+        }
+        let previousTimer = locked { () -> DispatchSourceTimer? in
+            let prev = firstFrameWatchdogTimer
+            guard !stopping, started, runtimeFailure == nil else {
+                firstFrameWatchdogTimer = nil
+                return prev
+            }
+            firstFrameWatchdogTimer = newTimer
+            return prev
+        }
+        previousTimer?.cancel()
+        let shouldResume = locked { firstFrameWatchdogTimer === newTimer }
+        if shouldResume {
+            newTimer.resume()
+        } else {
+            newTimer.cancel()
+        }
+    }
+
+    private func handleFirstFrameWatchdogFired(timeoutSeconds: TimeInterval) {
+        let snapshot = locked { () -> (Int, VideoEncoderCore?, ResolvedStreamColorConfig)? in
+            firstFrameWatchdogTimer = nil
+            guard !stopping, started, runtimeFailure == nil else { return nil }
+            return (framesReceived, encoder, resolvedColorConfig)
+        }
+        guard let (received, activeEncoder, colorConfig) = snapshot else { return }
+        let encoded = activeEncoder?.encodedFrameCount ?? 0
+        let verdict = FirstFrameWatchdogPolicy.evaluate(
+            framesReceived: received,
+            framesEncoded: encoded,
+            pixelFormat: colorConfig.pixelFormat
+        )
+        guard let message = FirstFrameWatchdogPolicy.failureMessage(
+            verdict: verdict,
+            displayID: displayID,
+            framesReceived: received,
+            timeoutSeconds: timeoutSeconds,
+            pixelFormatLabel: colorConfig.diagnosticLabel
+        ) else {
+            return
+        }
+        NSLog("DeskMate: %@", message)
+        recordFailure(message, recoverable: true)
     }
 
     func didTriggerRuntimeMain10Fallback() -> Bool {
@@ -1232,12 +1478,81 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         failedEncoder?.stop()
     }
 
+    private func teardownStreamAndEncoderBounded(
+        stream targetStream: SCStream?,
+        wasStarted: Bool,
+        wasRegistered: Bool,
+        encoder targetEncoder: VideoEncoderCore?,
+        contextLabel: String
+    ) async {
+        let diag = locked { () -> (Int, String) in
+            (framesReceived, resolvedColorConfig.diagnosticLabel)
+        }
+        if let targetStream {
+            if wasStarted {
+                let stopOutcome = await BoundedTeardownPolicy.runAsyncWithTimeout(
+                    timeoutNs: BoundedTeardownPolicy.defaultStreamStopTimeoutNs
+                ) {
+                    do {
+                        try await targetStream.stopCapture()
+                    } catch {
+                        NSLog("DeskMate: stopCapture ignored error during %@: %@",
+                              contextLabel, error.localizedDescription)
+                    }
+                    if wasRegistered {
+                        do {
+                            try targetStream.removeStreamOutput(self, type: .screen)
+                        } catch {
+                            NSLog("DeskMate: removeStreamOutput ignored error during %@: %@",
+                                  contextLabel, error.localizedDescription)
+                        }
+                    }
+                }
+                if stopOutcome == .timedOut {
+                    let encoded = targetEncoder?.encodedFrameCount ?? 0
+                    NSLog(
+                        "DeskMate: SCStream.stopCapture() timed out during %@ (display=%u recv=%d enc=%d fmt=%@); detaching hung stream cleanup",
+                        contextLabel, displayID, diag.0, encoded, diag.1
+                    )
+                }
+            } else if wasRegistered {
+                do {
+                    try targetStream.removeStreamOutput(self, type: .screen)
+                } catch {
+                    NSLog("DeskMate: removeStreamOutput ignored error during %@: %@",
+                          contextLabel, error.localizedDescription)
+                }
+            }
+        }
+
+        let drainOutcome = await BoundedTeardownPolicy.runBlockingWithTimeout(
+            timeoutNs: BoundedTeardownPolicy.defaultEncoderDrainTimeoutNs,
+            queue: Self.teardownQueue
+        ) {
+            self.captureQueue.sync {
+                self.stopIdleTimerOnCaptureQueue()
+                self.idlePacer.reset()
+                self.locked { self.cachedIsIdlePaced = false }
+            }
+            self.encodeQueue.sync {}
+            targetEncoder?.stop()
+        }
+        if drainOutcome == .timedOut {
+            let encoded = targetEncoder?.encodedFrameCount ?? 0
+            NSLog(
+                "DeskMate: capture/encoder drain timed out during %@ (display=%u recv=%d enc=%d fmt=%@); detaching hung encoder teardown",
+                contextLabel, displayID, diag.0, encoded, diag.1
+            )
+        }
+    }
+
     private func teardownCancelledStartAttempt(
         stream cancelledStream: SCStream?,
         wasStarted: Bool,
         outputWasAdded: Bool,
         encoder cancelledEncoder: VideoEncoderCore?
     ) async {
+        cancelFirstFrameWatchdog()
         let wasRegistered = locked { () -> Bool in
             let reg = outputRegistered
             if stream === cancelledStream || cancelledStream == nil {
@@ -1252,31 +1567,13 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             consecutiveIdleFrames = 0
             return reg
         }
-        if let cancelledStream {
-            if wasStarted {
-                do {
-                    try await cancelledStream.stopCapture()
-                } catch {
-                    NSLog("DeskMate: stopCapture ignored error during cancelled start: %@",
-                          error.localizedDescription)
-                }
-            }
-            if outputWasAdded || wasRegistered {
-                do {
-                    try cancelledStream.removeStreamOutput(self, type: .screen)
-                } catch {
-                    NSLog("DeskMate: removeStreamOutput ignored error during cancelled start: %@",
-                          error.localizedDescription)
-                }
-            }
-        }
-        captureQueue.sync {
-            self.stopIdleTimerOnCaptureQueue()
-            self.idlePacer.reset()
-            self.locked { self.cachedIsIdlePaced = false }
-        }
-        encodeQueue.sync {}
-        cancelledEncoder?.stop()
+        await teardownStreamAndEncoderBounded(
+            stream: cancelledStream,
+            wasStarted: wasStarted,
+            wasRegistered: outputWasAdded || wasRegistered,
+            encoder: cancelledEncoder,
+            contextLabel: "cancelled start"
+        )
     }
 
     private func startStreamAttempt(target: SCDisplay, config: ResolvedStreamColorConfig, activeEncoder: VideoEncoderCore) async throws -> SCStream {
@@ -1440,12 +1737,16 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func requestStop() {
-        locked {
+        let watchdogToCancel = locked { () -> DispatchSourceTimer? in
             stopping = true
             colorUpdateToken &+= 1
             colorUpdateInFlight = false
             pendingEncodeFrame = nil
+            let wd = firstFrameWatchdogTimer
+            firstFrameWatchdogTimer = nil
+            return wd
         }
+        watchdogToCancel?.cancel()
     }
 
     func start() async throws {
@@ -1573,6 +1874,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         captureQueue.sync {
             self.startIdleTimerOnCaptureQueue()
         }
+        startFirstFrameWatchdog()
         if appliedConfig != desiredConfig && !locked({ stopping }) {
             let cbRev = locked { activeColorProfileRevision }
             onColorConfigChanged?(appliedConfig, triggeredMain10Fallback, cbRev)
@@ -1580,8 +1882,11 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stop() async {
-        let (wasStarted, wasRegistered, activeStream) = locked { () -> (Bool, Bool, SCStream?) in
-            let snapshot = (started, outputRegistered, stream)
+        let (wasStarted, wasRegistered, activeStream, oldEncoder, watchdogToCancel) = locked {
+            () -> (Bool, Bool, SCStream?, VideoEncoderCore?, DispatchSourceTimer?) in
+            let snapshotStream = stream
+            let snapshotStarted = started
+            let snapshotRegistered = outputRegistered
             stream = nil
             stopping = true
             started = false
@@ -1589,44 +1894,24 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             colorUpdateToken &+= 1
             colorUpdateInFlight = false
             pendingEncodeFrame = nil
-            return snapshot
-        }
-
-        if let activeStream {
-            if wasStarted {
-                do {
-                    try await activeStream.stopCapture()
-                } catch {
-                    NSLog("DeskMate: stopCapture ignored error during teardown: %@",
-                          error.localizedDescription)
-                }
-            }
-            if wasRegistered {
-                do {
-                    try activeStream.removeStreamOutput(self, type: .screen)
-                } catch {
-                    NSLog("DeskMate: removeStreamOutput ignored error during teardown: %@",
-                          error.localizedDescription)
-                }
-            }
-        }
-        captureQueue.sync {
-            self.stopIdleTimerOnCaptureQueue()
-            self.idlePacer.reset()
-            self.locked { self.cachedIsIdlePaced = false }
-        }
-        let oldEncoder = locked { () -> VideoEncoderCore? in
             nextEncoderTokenCounter &+= 1
             if nextEncoderTokenCounter == 0 { nextEncoderTokenCounter = 1 }
             encoderToken = nextEncoderTokenCounter
-            let prev = encoder
+            let prevEncoder = encoder
             encoder = nil
-            pendingEncodeFrame = nil
             consecutiveIdleFrames = 0
-            return prev
+            let wd = firstFrameWatchdogTimer
+            firstFrameWatchdogTimer = nil
+            return (snapshotStarted, snapshotRegistered, snapshotStream, prevEncoder, wd)
         }
-        encodeQueue.sync {}
-        oldEncoder?.stop()
+        watchdogToCancel?.cancel()
+        await teardownStreamAndEncoderBounded(
+            stream: activeStream,
+            wasStarted: wasStarted,
+            wasRegistered: wasRegistered,
+            encoder: oldEncoder,
+            contextLabel: "teardown"
+        )
     }
 
     func currentFailure() -> String? {
@@ -1921,17 +2206,20 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func recordFailure(_ message: String, recoverable: Bool = false) {
-        let isFirst = locked { () -> Bool in
+        let (isFirst, watchdogToCancel) = locked { () -> (Bool, DispatchSourceTimer?) in
             if stopping {
-                return false
+                return (false, nil)
             }
             if runtimeFailure == nil {
                 runtimeFailure = message
                 pendingEncodeFrame = nil
-                return true
+                let wd = firstFrameWatchdogTimer
+                firstFrameWatchdogTimer = nil
+                return (true, wd)
             }
-            return false
+            return (false, nil)
         }
+        watchdogToCancel?.cancel()
         if isFirst {
             captureQueue.async { [weak self] in
                 self?.stopIdleTimerOnCaptureQueue()

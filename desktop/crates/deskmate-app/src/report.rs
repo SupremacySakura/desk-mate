@@ -79,25 +79,53 @@ pub struct RedactedPerfSummary {
     pub video_active: Option<bool>,
 }
 
+fn sanitize_opt_metric_f32(val: Option<f32>) -> Option<f32> {
+    val.and_then(|v| v.is_finite().then(|| (v * 100.0).round() / 100.0))
+}
+
 impl RedactedPerfSummary {
+    pub fn sanitized(&self) -> Self {
+        Self {
+            sample_count: self.sample_count,
+            capture_fps: sanitize_opt_metric_f32(self.capture_fps),
+            encode_fps: sanitize_opt_metric_f32(self.encode_fps),
+            send_fps: sanitize_opt_metric_f32(self.send_fps),
+            receive_fps: sanitize_opt_metric_f32(self.receive_fps),
+            decode_fps: sanitize_opt_metric_f32(self.decode_fps),
+            commit_fps: sanitize_opt_metric_f32(self.commit_fps),
+            present_fps: sanitize_opt_metric_f32(self.present_fps),
+            rtt_ms: sanitize_opt_metric_f32(self.rtt_ms),
+            encode_ms: sanitize_opt_metric_f32(self.encode_ms),
+            bitrate_mbps: sanitize_opt_metric_f32(self.bitrate_mbps),
+            loss_pct: sanitize_opt_metric_f32(self.loss_pct),
+            is_idle_paced: self.is_idle_paced,
+            video_active: self.video_active,
+        }
+    }
+
     pub fn from_perf_summary(summary: &PerfSummary) -> Self {
         if !summary.has_samples || summary.sample_count == 0 {
             return Self::default();
         }
         Self {
             sample_count: Some(summary.sample_count),
-            capture_fps: summary.latest_capture_fps,
-            encode_fps: summary.latest_encode_fps,
-            send_fps: summary.latest_send_fps,
-            receive_fps: summary.latest_receive_fps,
-            decode_fps: summary.latest_decode_fps,
-            commit_fps: summary.latest_commit_fps,
-            present_fps: summary.latest_present_fps,
-            rtt_ms: summary.latest_rtt_ms_opt,
-            encode_ms: (summary.latest_encode_ms > 0.0).then_some(summary.latest_encode_ms),
-            bitrate_mbps: (summary.latest_bitrate_mbps > 0.0)
-                .then_some(summary.latest_bitrate_mbps),
-            loss_pct: (summary.latest_loss_pct >= 0.0).then_some(summary.latest_loss_pct),
+            capture_fps: sanitize_opt_metric_f32(summary.latest_capture_fps),
+            encode_fps: sanitize_opt_metric_f32(summary.latest_encode_fps),
+            send_fps: sanitize_opt_metric_f32(summary.latest_send_fps),
+            receive_fps: sanitize_opt_metric_f32(summary.latest_receive_fps),
+            decode_fps: sanitize_opt_metric_f32(summary.latest_decode_fps),
+            commit_fps: sanitize_opt_metric_f32(summary.latest_commit_fps),
+            present_fps: sanitize_opt_metric_f32(summary.latest_present_fps),
+            rtt_ms: sanitize_opt_metric_f32(summary.latest_rtt_ms_opt),
+            encode_ms: sanitize_opt_metric_f32(
+                (summary.latest_encode_ms > 0.0).then_some(summary.latest_encode_ms),
+            ),
+            bitrate_mbps: sanitize_opt_metric_f32(
+                (summary.latest_bitrate_mbps > 0.0).then_some(summary.latest_bitrate_mbps),
+            ),
+            loss_pct: sanitize_opt_metric_f32(
+                (summary.latest_loss_pct >= 0.0).then_some(summary.latest_loss_pct),
+            ),
             is_idle_paced: Some(summary.latest_is_idle_paced),
             video_active: Some(summary.latest_video_active),
         }
@@ -557,7 +585,8 @@ fn sanitize_device_input(alias_index: usize, input: &RedactedReportDeviceInput) 
         })
         .collect();
 
-    let mut uncollected_fields = input.perf_summary.collect_uncollected_fields();
+    let perf_summary = input.perf_summary.sanitized();
+    let mut uncollected_fields = perf_summary.collect_uncollected_fields();
     for extra in &input.extra_uncollected_fields {
         if let Some(tok) = sanitize_whitelist_token(extra, 48) {
             if !uncollected_fields.contains(&tok) {
@@ -576,7 +605,7 @@ fn sanitize_device_input(alias_index: usize, input: &RedactedReportDeviceInput) 
         error_codes,
         repair_outcomes,
         stage_timing_deltas_ms,
-        perf_summary: input.perf_summary.clone(),
+        perf_summary,
         uncollected_fields,
     }
 }
@@ -997,17 +1026,26 @@ fn contains_six_digit_pin(s: &str) -> bool {
     while i < bytes.len() {
         if bytes[i].is_ascii_digit() {
             let prev_is_word = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            // Do not treat the 6-digit fractional part of a decimal number (e.g. `26.600001` or `0.499999`)
+            // as a 6-digit pairing PIN.
+            let prev_is_decimal_fraction =
+                i >= 2 && bytes[i - 1] == b'.' && bytes[i - 2].is_ascii_digit();
             let start = i;
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
             let len = i - start;
             let next_is_word = i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_');
-            if !prev_is_word && !next_is_word && len == 6 {
+            if !prev_is_word && !prev_is_decimal_fraction && !next_is_word && len == 6 {
                 return true;
             }
             // Also detect spaced 6-digit PIN form like "482 910".
-            if !prev_is_word && len == 3 && i + 4 <= bytes.len() && bytes[i] == b' ' {
+            if !prev_is_word
+                && !prev_is_decimal_fraction
+                && len == 3
+                && i + 4 <= bytes.len()
+                && bytes[i] == b' '
+            {
                 let tail_digits = bytes[i + 1..i + 4].iter().all(|b| b.is_ascii_digit());
                 let after_ok = i + 4 == bytes.len()
                     || (!bytes[i + 4].is_ascii_alphanumeric() && bytes[i + 4] != b'_');
@@ -1218,5 +1256,51 @@ mod tests {
         assert!(!good_dest.exists());
         let entries_after: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
         assert!(entries_after.is_empty());
+    }
+
+    #[test]
+    fn json_export_does_not_false_positive_on_float_metrics_as_pairing_pin() {
+        assert!(!contains_six_digit_pin(r#"{"encode_ms": 26.600001, "bitrate_mbps": 0.499999}"#));
+        assert!(contains_six_digit_pin(r#"{"pin": "482910"}"#));
+        assert!(contains_six_digit_pin("pin=482910"));
+        assert!(contains_six_digit_pin("pin.482910"));
+        assert!(contains_six_digit_pin("code 482 910"));
+
+        let bundle = build_redacted_report(&RedactedReportInput {
+            time_range_local: "2026-12-29 13:10 - 13:16".to_string(),
+            timezone_offset: "+08:00".to_string(),
+            app_version: "2.5.2".to_string(),
+            os_major: "macOS 15".to_string(),
+            selected_device: RedactedReportDeviceInput {
+                platform_category: "harmonyos".to_string(),
+                transport_kind: "usb_aoa".to_string(),
+                work_mode: "扩展副屏".to_string(),
+                connection_phase: "可用".to_string(),
+                perf_summary: RedactedPerfSummary {
+                    sample_count: Some(200),
+                    capture_fps: Some(5.012345),
+                    encode_fps: Some(56.812347),
+                    send_fps: Some(56.79999),
+                    encode_ms: Some(26.600002),
+                    bitrate_mbps: Some(0.499999),
+                    loss_pct: Some(0.0),
+                    is_idle_paced: Some(true),
+                    video_active: Some(true),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            peer_contention_summaries: Vec::new(),
+        });
+
+        assert_eq!(assert_no_sensitive_leaks(bundle.preview_json(), &[]), Ok(()));
+        assert_eq!(assert_no_sensitive_leaks(bundle.preview_text(), &[]), Ok(()));
+        assert_eq!(bundle.model.selected_device.perf_summary.encode_ms, Some(26.6));
+        assert_eq!(bundle.model.selected_device.perf_summary.bitrate_mbps, Some(0.5));
+
+        let dir = tempdir().unwrap();
+        let json_path = dir.path().join("report.json");
+        export_report_atomic(&bundle, &json_path, ExportFormat::StructuredJson).unwrap();
+        assert_eq!(fs::read_to_string(&json_path).unwrap(), bundle.preview_json());
     }
 }
