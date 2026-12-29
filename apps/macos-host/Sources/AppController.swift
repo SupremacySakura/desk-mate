@@ -15,6 +15,84 @@ struct HostOptions {
     var dryRun = false
 }
 
+/// Thread-safe bounded ring buffer capturing Bridge and AppController lifecycle logs
+/// for embedded GPUI diagnostics.
+final class DiagnosticLogBuffer {
+    private let lock = NSLock()
+    private let maxEntries: Int
+    private let maxLineLength: Int
+    private var entries: [String] = []
+    private var revision: UInt64 = 0
+    private let timeFormatter: DateFormatter
+
+    init(maxEntries: Int = 200, maxLineLength: Int = 1024) {
+        self.maxEntries = max(1, maxEntries)
+        self.maxLineLength = max(64, maxLineLength)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss.SSS"
+        self.timeFormatter = formatter
+    }
+
+    func append(_ message: String, source: String? = nil) {
+        let singleLine = message
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !singleLine.isEmpty else { return }
+        let prefix = source.map { "[\($0)] " } ?? ""
+        let rawBody = "\(prefix)\(singleLine)"
+        let body: String
+        if rawBody.count > maxLineLength {
+            body = String(rawBody.prefix(maxLineLength - 3)) + "..."
+        } else {
+            body = rawBody
+        }
+
+        lock.lock()
+        let stamp = timeFormatter.string(from: Date())
+        let formatted = "\(stamp) \(body)"
+        if entries.count >= maxEntries {
+            entries.removeFirst(entries.count - maxEntries + 1)
+        }
+        entries.append(formatted)
+        revision &+= 1
+        lock.unlock()
+    }
+
+    func snapshot() -> [String] {
+        lock.lock()
+        let copy = entries
+        lock.unlock()
+        return copy
+    }
+
+    func currentRevision() -> UInt64 {
+        lock.lock()
+        let rev = revision
+        lock.unlock()
+        return rev
+    }
+
+    func snapshotWithRevision() -> (revision: UInt64, lines: [String]) {
+        lock.lock()
+        let out = (revision, entries)
+        lock.unlock()
+        return out
+    }
+}
+
+/// Lifetime-safe callback box passed to `dm_bridge_set_log` so the C callback never
+/// holds an unretained `AppController` pointer.
+final class DiagnosticLogCallbackBox: @unchecked Sendable {
+    weak var buffer: DiagnosticLogBuffer?
+
+    init(buffer: DiagnosticLogBuffer) {
+        self.buffer = buffer
+    }
+}
+
 final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let options: HostOptions
     var terminationPending = false
@@ -114,6 +192,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var activityToken: NSObjectProtocol?
     var lastRawSnapshot = "{\"activeLinkCount\":0,\"links\":[],\"state\":\"starting\"}"
     var latestSnapshot: BridgeSnapshot?
+    var lastBridgeSnapshotDecodeError: String?
+    var lastLoggedSnapshotDecodeError: String?
+    let diagnosticLogBuffer = DiagnosticLogBuffer()
     var fatalError: String?
     var lastReportTick = Date()
     var cachedScreenPermission = CGPreflightScreenCaptureAccess()
@@ -122,6 +203,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var cachedInputPermission = AXIsProcessTrusted() && CGPreflightPostEventAccess()
     var lastPermissionCheckTime = 0.0
     var accessibilityWatchDeadline = 0.0
+    private var hasLoggedInitialPermissions = false
 
     init(options: HostOptions) {
         self.options = options
@@ -194,16 +276,42 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         powerKeepAlive.update(shouldPreventSleep: shouldPrevent)
     }
 
+    func appendDiagnosticLog(_ message: String, source: String? = nil) {
+        diagnosticLogBuffer.append(message, source: source)
+    }
+
+    func recentDiagnosticLogs() -> [String] {
+        diagnosticLogBuffer.snapshot()
+    }
+
+    func diagnosticLogRevision() -> UInt64 {
+        diagnosticLogBuffer.currentRevision()
+    }
+
     func refreshPermissions(force: Bool = false) {
         let now = ProcessInfo.processInfo.systemUptime
         let watchingAccessibility = now < accessibilityWatchDeadline
         if force || watchingAccessibility || !cachedScreenPermission || !cachedInputPermission || (now - lastPermissionCheckTime) >= 2.0 {
+            let prevScreen = cachedScreenPermission
+            let prevAX = cachedAXPermission
+            let prevPostEvent = cachedPostEventPermission
+            let prevInput = cachedInputPermission
             cachedScreenPermission = CGPreflightScreenCaptureAccess()
-            let wasInputOK = cachedInputPermission
             cachedAXPermission = AXIsProcessTrusted()
             cachedPostEventPermission = CGPreflightPostEventAccess()
             cachedInputPermission = cachedAXPermission && cachedPostEventPermission
-            if cachedInputPermission && !wasInputOK {
+            if !hasLoggedInitialPermissions ||
+                prevScreen != cachedScreenPermission ||
+                prevAX != cachedAXPermission ||
+                prevPostEvent != cachedPostEventPermission ||
+                prevInput != cachedInputPermission {
+                hasLoggedInitialPermissions = true
+                appendDiagnosticLog(
+                    "permissions screen=\(cachedScreenPermission) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) input=\(cachedInputPermission)",
+                    source: "app"
+                )
+            }
+            if cachedInputPermission && !prevInput {
                 accessibilityWatchDeadline = 0.0
                 if UserDefaults.standard.object(forKey: Self.inputPreference) == nil || allowInput {
                     allowInput = true
@@ -660,6 +768,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if fatalError == nil {
             fatalError = message
         }
+        appendDiagnosticLog("error: \(message)", source: "app")
         NSLog("DeskMate error: %@", message)
         DispatchQueue.main.async { [weak self] in
             self?.syncWindow()

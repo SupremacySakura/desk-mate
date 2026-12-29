@@ -58,6 +58,7 @@ private final class EmbeddedMacBackend {
     private var thermalObserver: NSObjectProtocol?
     private var inFlightCallbacks: Int = 0
     private var revision: UInt64 = 1
+    private var lastSentLogRevision: UInt64 = 0
     private var cachedJsonBytes: [UInt8] = Array("{\"schema_version\":2,\"revision\":1}".utf8) + [0]
     private var cachedDisplays: [TopologyDisplayItem] = []
 
@@ -102,9 +103,10 @@ private final class EmbeddedMacBackend {
                 }
                 .store(in: &self.cancellables)
 
-            // 1Hz real performance telemetry push (only emits when an active session is linked).
+            // 1Hz real performance telemetry push (also flushes new diagnostic logs even when state is idle).
             self.perfTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
                 self?.emitRealPerfSampleIfActive()
+                self?.flushDiagnosticLogsIfChanged()
             }
             // Refresh snapshot immediately on thermal state changes.
             self.thermalObserver = NotificationCenter.default.addObserver(
@@ -173,14 +175,27 @@ private final class EmbeddedMacBackend {
         }
     }
 
+    private func flushDiagnosticLogsIfChanged() {
+        guard let ctrl = self.controller else { return }
+        let logRev = ctrl.diagnosticLogRevision()
+        lock.lock()
+        let changed = (logRev != lastSentLogRevision)
+        lock.unlock()
+        if changed {
+            storeSnapshot(ctrl.windowModel.state, notifyDirty: true)
+        }
+    }
+
     private func storeSnapshot(_ state: HostWindowState, notifyDirty: Bool) {
+        let logSnap = self.controller?.diagnosticLogBuffer.snapshotWithRevision() ?? (revision: 0, lines: [])
         let rev: UInt64
         lock.lock()
         revision &+= 1
         rev = revision
+        lastSentLogRevision = logSnap.revision
         lock.unlock()
 
-        let bytes = RealBackendJson.serialize(state: state, revision: rev)
+        let bytes = RealBackendJson.serialize(state: state, revision: rev, recentLogs: logSnap.lines)
         lock.lock()
         cachedJsonBytes = bytes
         cachedDisplays = state.topologyDisplays
@@ -262,6 +277,16 @@ private final class EmbeddedMacBackend {
             ctrl.refreshSnapshotFromBridge()
             ctrl.refreshPermissions(force: true)
             ctrl.syncWindow()
+            let logRev = ctrl.diagnosticLogRevision()
+            let needFlushLogs: Bool
+            if let self {
+                self.lock.lock()
+                needFlushLogs = (logRev != self.lastSentLogRevision)
+                self.lock.unlock()
+                if needFlushLogs {
+                    self.storeSnapshot(ctrl.windowModel.state, notifyDirty: false)
+                }
+            }
             let rev: UInt64
             if let self {
                 self.lock.lock()

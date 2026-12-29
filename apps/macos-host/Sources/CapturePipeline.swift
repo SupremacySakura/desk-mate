@@ -452,17 +452,24 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func updateDynamicBitrate(kbps: Int) {
-        captureQueue.async { [weak self] in
-            guard let self else { return }
-            let activeEncoder = self.locked { () -> VideoEncoderCore? in
-                if kbps > 0 {
-                    self.lastAbrTargetKbps = UInt32(clamping: kbps)
-                }
-                return self.encoder
+        let activeEncoder = locked { () -> VideoEncoderCore? in
+            if kbps > 0 {
+                lastAbrTargetKbps = UInt32(clamping: kbps)
             }
-            guard let activeEncoder else { return }
+            guard !stopping else { return nil }
+            return encoder
+        }
+        guard let activeEncoder else { return }
+        encodeQueue.async { [weak self] in
+            guard let self else { return }
+            let isCurrent = self.locked { !self.stopping && self.encoder === activeEncoder }
+            guard isCurrent else { return }
             let ok = activeEncoder.updateDynamicBitrate(kbps: kbps)
-            self.locked { self.lastDynamicBitrateUpdateSucceeded = ok }
+            self.locked {
+                if self.encoder === activeEncoder {
+                    self.lastDynamicBitrateUpdateSucceeded = ok
+                }
+            }
             if !ok {
                 NSLog("DeskMate: dynamic ABR bitrate update to %dkbps failed", kbps)
             }
@@ -712,7 +719,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                let activeEncoder,
                activeEncoder.updateStreamBitrateConfig(preset: preset, maxBitrateMbps: clampedMax) {
                 self.locked {
-                    if self.encoder === activeEncoder {
+                    if !self.stopping && self.encoder === activeEncoder {
                         self.qualityPreset = preset
                         self.maxBitrateMbps = clampedMax
                     }

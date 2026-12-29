@@ -1876,28 +1876,7 @@ fn render_diagnostics_section(
     let report_preview = state.redacted_report_preview.clone();
     let logs = state.recent_logs.clone();
 
-    let diag_text = if !state.diagnostic_text.trim().is_empty() {
-        state.diagnostic_text.clone()
-    } else if summary.has_samples {
-        let rtt_part = summary
-            .latest_rtt_ms_opt
-            .map(|v| format!("{v:.1}ms"))
-            .unwrap_or_else(|| "—".to_string());
-        format!(
-            "DeskMate v{} | stability={} | fps={:.1} | rtt={} | bitrate={:.1}Mbps",
-            state.app_version,
-            stability.label(),
-            summary.latest_fps,
-            rtt_part,
-            summary.latest_bitrate_mbps
-        )
-    } else {
-        format!(
-            "DeskMate v{} | stability={} | fps=暂无数据",
-            state.app_version,
-            stability.label(),
-        )
-    };
+    let diag_text = state.build_full_diagnostic_text();
 
     let top_section = if state.host_platform == "windows" {
         focusable_item(
@@ -2307,31 +2286,54 @@ fn render_diagnostics_section(
                     )
                     .on_click(move |_, w, cx| on_toggle_perf(w, cx)),
                 ),
-        )
-        .item("diag.report", report_card);
+        );
 
     if !logs.is_empty() {
+        let log_count = logs.len();
         card = card.push(
             div()
-                .id("diag-logs-scroll")
-                .w_full()
-                .max_h(px(140.0))
-                .flex_shrink_0()
-                .p(px(12.0))
-                .bg(p.well)
-                .overflow_y_scroll()
-                .on_scroll(|_ev, _w, cx| {
-                    cx.stop_propagation();
-                })
+                .px(px(16.0))
+                .py(px(12.0))
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
-                .children(logs.into_iter().map(|line| {
-                    mono_plain_style(10.0, p.text2)
-                        .child(line)
-                })),
+                .gap(px(8.0))
+                .child(
+                    flex_between(8.0, false)
+                        .child(
+                            txt_style(12.0, FontWeight::MEDIUM, p.text2)
+                                .child("完整诊断日志"),
+                        )
+                        .child(
+                            mono_txt_style(11.0, FontWeight::MEDIUM, p.text3)
+                                .child(format!("{log_count} 条")),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("diag-logs-scroll")
+                        .w_full()
+                        .max_h(px(140.0))
+                        .flex_shrink_0()
+                        .p(px(12.0))
+                        .rounded(Radii::CONTROL)
+                        .bg(p.well)
+                        .border_1()
+                        .border_color(p.line)
+                        .overflow_y_scroll()
+                        .on_scroll(|_ev, _w, cx| {
+                            cx.stop_propagation();
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .children(logs.into_iter().map(|line| {
+                            mono_plain_style(10.0, p.text2).child(line)
+                        })),
+                ),
         );
     }
+
+    card = card.item("diag.report", report_card);
 
     card.into_any()
 }

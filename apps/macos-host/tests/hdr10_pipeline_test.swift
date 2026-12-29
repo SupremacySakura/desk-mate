@@ -1268,6 +1268,178 @@ private func testSoftwareFallbackQualityCompatibility() {
     }
 }
 
+private func runConcurrentEncodeAndControlStress(
+    label: String,
+    pixelFormat: StreamPixelFormat,
+    dynamicRangeMode: DynamicRangeMode
+) {
+    let width = 640
+    let height = 360
+    let cvPixelFormat: OSType = (pixelFormat == .p010)
+        ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+
+    var pixelBuffer: CVPixelBuffer?
+    let attrs: [String: Any] = [
+        kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+    ]
+    let bufStatus = CVPixelBufferCreate(
+        kCFAllocatorDefault,
+        width,
+        height,
+        cvPixelFormat,
+        attrs as CFDictionary,
+        &pixelBuffer
+    )
+    expect(bufStatus == kCVReturnSuccess && pixelBuffer != nil,
+           "[\(label)] failed to allocate \(width)x\(height) CVPixelBuffer (status \(bufStatus))")
+    let buf = pixelBuffer!
+    if pixelFormat == .p010 && dynamicRangeMode == .hdr10Pq {
+        CVBufferSetAttachment(buf, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, .shouldPropagate)
+        CVBufferSetAttachment(buf, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, .shouldPropagate)
+        CVBufferSetAttachment(buf, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
+    }
+
+    let stateLock = NSLock()
+    var encodedCount = 0
+    var hasValidAnnexB = false
+    var callbackFailure: String?
+    var encodeError: String?
+
+    let encoder: VideoEncoderCore
+    do {
+        encoder = try VideoEncoderCore(
+            codec: "hevc",
+            width: width,
+            height: height,
+            frameRate: 60.0,
+            qualityPreset: .standard,
+            maxBitrateMbps: 25,
+            effectiveColorSpace: .bt709,
+            pixelFormat: pixelFormat,
+            dynamicRangeMode: dynamicRangeMode,
+            onFrame: { frame in
+                let prefix = Array(frame.annexB.prefix(4))
+                let valid = frame.annexB.count > 16 && prefix == [0x00, 0x00, 0x00, 0x01]
+                stateLock.lock()
+                encodedCount += 1
+                if valid { hasValidAnnexB = true }
+                stateLock.unlock()
+            },
+            onFailure: { msg in
+                stateLock.lock()
+                if callbackFailure == nil { callbackFailure = msg }
+                stateLock.unlock()
+            }
+        )
+    } catch {
+        expect(false, "[\(label)] failed to create VideoEncoderCore: \(error)")
+        return
+    }
+
+    let group = DispatchGroup()
+    let encodeQueue = DispatchQueue(label: "dev.deskmate.test.concurrent.encode", qos: .userInteractive)
+    let controlQueue = DispatchQueue(label: "dev.deskmate.test.concurrent.control", qos: .userInteractive)
+    let frameTotal = 45
+    let controlIterations = 120
+    let doneLock = NSLock()
+    var encodeDone = false
+
+    group.enter()
+    encodeQueue.async {
+        defer {
+            doneLock.lock()
+            encodeDone = true
+            doneLock.unlock()
+            group.leave()
+        }
+        for i in 1...frameTotal {
+            if i == 1 || i == 20 {
+                encoder.requestKeyframe()
+            }
+            do {
+                try encoder.encode(
+                    pixelBuffer: buf,
+                    presentationTime: CMTime(value: Int64(i), timescale: 60),
+                    duration: CMTime(value: 1, timescale: 60)
+                )
+            } catch {
+                stateLock.lock()
+                if encodeError == nil { encodeError = "\(error)" }
+                stateLock.unlock()
+                return
+            }
+            usleep(1_000)
+        }
+    }
+
+    group.enter()
+    controlQueue.async {
+        defer { group.leave() }
+        let bitrates = [6_000, 12_000, 20_000, 30_000, 15_000, 40_000]
+        let maxCaps = [15, 25, 40, 20, 0]
+        for j in 0..<controlIterations {
+            doneLock.lock()
+            let finished = encodeDone
+            doneLock.unlock()
+            if finished && j >= 20 { break }
+            switch j % 3 {
+            case 0:
+                _ = encoder.updateDynamicBitrate(kbps: bitrates[j % bitrates.count])
+            case 1:
+                let preset: StreamQualityPreset = (j % 2 == 0) ? .standard : .textSharp
+                _ = encoder.updateStreamBitrateConfig(
+                    preset: preset,
+                    maxBitrateMbps: maxCaps[j % maxCaps.count]
+                )
+            default:
+                _ = encoder.setIdleBitrateActive((j / 3) % 2 == 0)
+            }
+            usleep(500)
+        }
+    }
+
+    let waitResult = group.wait(timeout: .now() + 15.0)
+    expect(waitResult == .success,
+           "[\(label)] timed out during concurrent encode + bitrate/quality updates (possible VideoToolbox deadlock)")
+
+    let stopDone = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .userInitiated).async {
+        encoder.stop()
+        stopDone.signal()
+    }
+    expect(stopDone.wait(timeout: .now() + 5.0) == .success,
+           "[\(label)] encoder.stop() timed out after concurrent encode + control stress")
+
+    stateLock.lock()
+    let finalCount = encodedCount
+    let finalValid = hasValidAnnexB
+    let finalFailure = callbackFailure
+    let finalEncodeError = encodeError
+    stateLock.unlock()
+
+    expect(finalEncodeError == nil, "[\(label)] unexpected encode error: \(finalEncodeError ?? "")")
+    expect(finalFailure == nil, "[\(label)] unexpected encoder callback failure: \(finalFailure ?? "")")
+    expect(finalCount > 0 && finalValid,
+           "[\(label)] expected >=1 valid Annex-B encoded frame, got count=\(finalCount) valid=\(finalValid)")
+    print("PASS concurrent encode + bitrate/quality stress [\(label)] (\(finalCount) frames, zero deadlock)")
+}
+
+private func testConcurrentEncodeAndBitrateUpdates() {
+    runConcurrentEncodeAndControlStress(
+        label: "HEVC NV12",
+        pixelFormat: .nv12,
+        dynamicRangeMode: .sdr8Bit
+    )
+    if VideoEncoderCore.supportsHardwareMain10() {
+        runConcurrentEncodeAndControlStress(
+            label: "HEVC P010 Main10",
+            pixelFormat: .p010,
+            dynamicRangeMode: .sdr10Bit
+        )
+    }
+}
+
 @main
 private enum Hdr10PipelineTest {
     static func main() {
@@ -1283,5 +1455,6 @@ private enum Hdr10PipelineTest {
         testAbrAndBitrateHotUpdate()
         testIdleBitrateClamp()
         testSoftwareFallbackQualityCompatibility()
+        testConcurrentEncodeAndBitrateUpdates()
     }
 }

@@ -236,10 +236,30 @@ extension AppController {
         guard let raw = rawOpt else { return }
         lastRawSnapshot = String(cString: raw)
         free(raw)
-        if let data = lastRawSnapshot.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode(BridgeSnapshot.self, from: data) {
+        guard let data = lastRawSnapshot.data(using: .utf8) else {
+            let errText = "UTF-8 encoding failed for bridge snapshot (len=\(lastRawSnapshot.count))"
+            lastBridgeSnapshotDecodeError = errText
+            if lastLoggedSnapshotDecodeError != errText {
+                lastLoggedSnapshotDecodeError = errText
+                appendDiagnosticLog("BridgeSnapshot 解码失败：\(errText)", source: "snapshot")
+                NSLog("DeskMate: BridgeSnapshot UTF-8 conversion failed: %@", errText)
+            }
+            return
+        }
+        do {
+            let decoded = try JSONDecoder().decode(BridgeSnapshot.self, from: data)
+            lastBridgeSnapshotDecodeError = nil
+            lastLoggedSnapshotDecodeError = nil
             latestSnapshot = decoded
             reconcileChannels(with: decoded)
+        } catch {
+            let errText = String(describing: error)
+            lastBridgeSnapshotDecodeError = errText
+            if lastLoggedSnapshotDecodeError != errText {
+                lastLoggedSnapshotDecodeError = errText
+                appendDiagnosticLog("BridgeSnapshot 解码失败：\(errText)", source: "snapshot")
+                NSLog("DeskMate: BridgeSnapshot decode failed: %@", errText)
+            }
         }
     }
 
@@ -385,6 +405,10 @@ extension AppController {
         let removedIDs = channels.keys.filter { !activeIDs.contains($0) }
         for linkID in removedIDs {
             if let removed = channels.removeValue(forKey: linkID) {
+                appendDiagnosticLog(
+                    "[link \(linkID)] removed channel device=\(removed.deviceID.isEmpty ? "none" : removed.deviceID) state=\(removed.bridgeState)",
+                    source: "reconcile"
+                )
                 if !removed.deviceID.isEmpty {
                     windowSnapback.cancelPendingRestore(for: removed.deviceID)
                 }
@@ -402,7 +426,14 @@ extension AppController {
         }
 
         for linkSnap in snapshot.links {
+            let isNewChannel = (channels[linkSnap.linkId] == nil)
             let channel = getOrCreateChannel(linkID: linkSnap.linkId, hint: linkSnap)
+            if isNewChannel {
+                appendDiagnosticLog(
+                    "[link \(linkSnap.linkId)] added channel device=\(linkSnap.deviceId.isEmpty ? "none" : linkSnap.deviceId) state=\(linkSnap.state) transport=\(linkSnap.transport ?? "usb")",
+                    source: "reconcile"
+                )
+            }
             applySnapshot(linkSnap, to: channel)
         }
 
@@ -1048,9 +1079,29 @@ extension AppController {
             ? "\n内置RNDIS共享：installed=true running=\(view.usbNet.running) enabled=\(view.usbNet.enabled) mode=\(view.usbNet.routingMode.rawValue) ver=\(view.usbNet.installedVersion) conflict=\(view.usbNet.tetherKitConflict) rx=\(view.usbNet.rxBytes)B tx=\(view.usbNet.txBytes)B" + (usbNetIfaces.isEmpty ? "" : " ifaces=[\(usbNetIfaces)]")
             : ""
         let lanDiag = "局域网：enabled=\(view.lan.enabled) running=\(view.lan.running) addr=\(view.lan.localIp.isEmpty ? "none" : "\(view.lan.localIp):\(view.lan.tcpPort)") trusted=\(view.lan.trustedCount) bonjour=\(view.lan.bonjourStatus)" + (view.lan.error.isEmpty ? "" : " error=\(view.lan.error)") + (ifacesText.isEmpty ? "" : "\n本机网卡：\(ifacesText)") + usbTetherDiag + usbNetDiag
+        let permDiag = "权限与策略：screenPermission=\(view.screenPermission) inputPermission=\(view.inputPermission) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) autoVirtualDisplay=\(autoVirtualDisplay) autoConnectOnPlug=\(autoConnectOnPlug)"
+        let decodeDiag = "Bridge快照解码：\(lastBridgeSnapshotDecodeError.map { "failed(\($0))" } ?? "ok")"
+        let systemDisplayLines = DisplayInventory.describeAll()
+        let systemDisplaysDiag = "系统显示器 (\(systemDisplayLines.count))：" + (systemDisplayLines.isEmpty ? " none" : "\n" + systemDisplayLines.joined(separator: "\n"))
+        let topologyLines = view.topologyDisplays.map { d -> String in
+            let linkText = d.linkID.map { String($0) } ?? "none"
+            return "- id=\(d.id) name=\(d.name) primary=\(d.isPrimary) virtual=\(d.isVirtual) deskMateVirtual=\(d.isDeskMateVirtual) linkID=\(linkText) pos=(\(Int(d.x.rounded())),\(Int(d.y.rounded()))) size=\(Int(d.width.rounded()))x\(Int(d.height.rounded())) px=\(d.pixelWidth)x\(d.pixelHeight)@\(Int(d.refreshHz.rounded()))Hz streaming=\(d.streaming)"
+        }
+        let topologyDiag = "拓扑显示器 (\(topologyLines.count))：" + (topologyLines.isEmpty ? " none" : "\n" + topologyLines.joined(separator: "\n"))
+        let pairedLines = view.pairedDevices.map { d in
+            "- \(d.displayName) (id=\(d.id) platform=\(d.resolvedPlatform.rawValue) allowed=\(d.allowed) manualConnectOnly=\(d.manualConnectOnly ?? false) online=\(view.onlineDeviceIDs.contains(d.id)) connected=\(view.connectedDeviceIDs.contains(d.id)) manualDisc=\(view.manuallyDisconnectedDeviceIDs.contains(d.id)) passiveDisc=\(view.passivelyDisconnectedDeviceIDs.contains(d.id)))"
+        }
+        let pendingLines = view.pendingConnectDevices.map { d in
+            "- \(d.name) (id=\(d.id) platform=\(d.platform.rawValue) accessory=\(d.inAccessoryMode))"
+        }
+        let manualDiscList = view.manuallyDisconnectedDeviceIDs.sorted().joined(separator: ", ")
+        let passiveDiscList = view.passivelyDisconnectedDeviceIDs.sorted().joined(separator: ", ")
+        let deviceStateDiag = "设备状态汇总：paired=\(view.pairedDevices.count) pending=\(view.pendingConnectDevices.count) online=\(view.onlineDeviceIDs.count) connected=\(view.connectedDeviceIDs.count) manualDisc=[\(manualDiscList)] passiveDisc=[\(passiveDiscList)] stoppingChannels=\(stoppingChannels.count)" +
+            (pairedLines.isEmpty ? "" : "\n已配对设备明细：\n" + pairedLines.joined(separator: "\n")) +
+            (pendingLines.isEmpty ? "" : "\n待连接设备明细：\n" + pendingLines.joined(separator: "\n"))
         let summaryBlock = view.faultSummary.trimmingCharacters(in: .whitespacesAndNewlines)
         return (summaryBlock.isEmpty ? "" : "\(summaryBlock)\n\n") +
-            "服务：\(serviceRunning ? "运行中" : "已停止")（登录启动=\(view.launchAtLogin)，自动启动=\(autoStartService)，剪贴板同步=\(clipboardSyncEnabled)，窗口归位=\(windowSnapbackEnabled)，HEVC Main10 硬件编码=\(VideoEncoderCore.supportsHardwareMain10())，HEVC 4:4:4 硬件编码=\(VideoEncoderCore.supportsHardwareHevc444())，帧率=由客户端控制，不活跃帧率=\(idleFrameRatePolicy.diagnosticDescription)）\n\(lanDiag)\n在线连接数：\(activeSessions.count)（已记录 \(view.pairedDevices.count) 台）\n显示来源：\(view.source)\(channelDiagnostics)\n触控：mode=\(touchInputMode.rawValue) multiFinger=\(multiFingerGestureMode.rawValue)(\(view.resolvedMultiFingerPolicySummary)) backend=\(touchCapability.activeBackendLabel) allow=\(allowInput) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) totalEvents=\(totalInputs)\n\(fatalError ?? "")\n\(lastRawSnapshot)"
+            "服务：\(serviceRunning ? "运行中" : "已停止")（登录启动=\(view.launchAtLogin)，自动启动=\(autoStartService)，剪贴板同步=\(clipboardSyncEnabled)，窗口归位=\(windowSnapbackEnabled)，HEVC Main10 硬件编码=\(VideoEncoderCore.supportsHardwareMain10())，HEVC 4:4:4 硬件编码=\(VideoEncoderCore.supportsHardwareHevc444())，帧率=由客户端控制，不活跃帧率=\(idleFrameRatePolicy.diagnosticDescription)）\n\(permDiag)\n\(decodeDiag)\n\(lanDiag)\n在线连接数：\(activeSessions.count)（已记录 \(view.pairedDevices.count) 台）\n\(deviceStateDiag)\n显示来源：\(view.source)\n\(systemDisplaysDiag)\n\(topologyDiag)\(channelDiagnostics)\n触控：mode=\(touchInputMode.rawValue) multiFinger=\(multiFingerGestureMode.rawValue)(\(view.resolvedMultiFingerPolicySummary)) backend=\(touchCapability.activeBackendLabel) allow=\(allowInput) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) totalEvents=\(totalInputs)\n\(fatalError ?? "")\n\(lastRawSnapshot)"
     }
 
     func createBridge() {
@@ -1073,7 +1124,14 @@ extension AppController {
             fail("failed to create USB bridge")
             return
         }
-        self.bridgeHandle = BridgeHandle(bridge)
+        let logBox = DiagnosticLogCallbackBox(buffer: diagnosticLogBuffer)
+        let logContext = Unmanaged.passRetained(logBox).toOpaque()
+        self.bridgeHandle = BridgeHandle(bridge, destroy: { ptr in
+            dm_bridge_stop(ptr)
+            dm_bridge_set_log(ptr, nil, nil)
+            dm_bridge_destroy(ptr)
+            Unmanaged<DiagnosticLogCallbackBox>.fromOpaque(logContext).release()
+        })
         windowModel.state.hostName.withCString { dm_bridge_set_host_name(bridge, $0) }
         let hidTrackpadAvailable = InputInjector.hasVirtualTrackpadHID
         let trackpadBackend: UInt8 = hidTrackpadAvailable ? 1 : 2
@@ -1084,10 +1142,16 @@ extension AppController {
         dm_bridge_set_host_capabilities(bridge, 1, trackpadBackend, hostInputCapabilities)
         _ = dm_bridge_set_lan_enabled(bridge, lanEnabled ? 1 : 0)
         dm_bridge_set_mirror_available(bridge, DisplayInventory.physicalDisplays().isEmpty ? 0 : 1)
-        dm_bridge_set_log(bridge, { message, _ in
+        dm_bridge_set_log(bridge, { message, context in
             guard let message else { return }
-            NSLog("DeskMate bridge: %@", String(cString: message))
-        }, nil)
+            let text = String(cString: message)
+            if let context {
+                let box = Unmanaged<DiagnosticLogCallbackBox>.fromOpaque(context).takeUnretainedValue()
+                box.buffer?.append(text, source: "bridge")
+            }
+            NSLog("DeskMate bridge: %@", text)
+        }, logContext)
+        appendDiagnosticLog("bridge created (codec=\(options.codec) autoMatch=\(config.auto_match_device_resolution) hdr10=\(config.supports_hdr10_p010) lan=\(lanEnabled))", source: "app")
         dm_bridge_set_link_intent_callback(bridge, { linkID, capture, input, context in
             guard let context else { return }
             let controller = Unmanaged<AppController>.fromOpaque(context).takeUnretainedValue()
@@ -1138,6 +1202,8 @@ extension AppController {
             let handle = self.bridgeHandle
             self.bridgeHandle = nil
             handle?.invalidateAndDestroy()
+        } else {
+            appendDiagnosticLog("bridge started", source: "app")
         }
     }
 
@@ -1184,6 +1250,10 @@ extension AppController {
             let baseInp: Int32 = hasAuthoritativeIntent ? liveInp : input
             let effectiveInput: Int32 = isLanSilenced ? 0 : baseInp
             let effectiveCapture: Int32 = isLanSilenced ? 0 : baseCap
+            appendDiagnosticLog(
+                "[link \(linkID)] applyIntent raw=(\(capture),\(input)) auth=\(hasAuthoritativeIntent) gen=\(gen) silenced=\(isLanSilenced) mode=\(liveWorkMode) eff=(\(effectiveCapture),\(effectiveInput))",
+                source: "app"
+            )
             if effectiveInput >= 0 {
                 channel.inputWanted = effectiveInput != 0
                 if !channel.inputWanted {

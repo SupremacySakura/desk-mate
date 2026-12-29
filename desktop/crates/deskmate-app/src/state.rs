@@ -2063,13 +2063,171 @@ impl AppState {
         self.redacted_report_bundle = Some(bundle);
     }
 
+    /// Builds the full clipboard diagnostic report combining GPUI state, native backend
+    /// `diagnostic_text`, and `recent_logs` (without duplicating logs already embedded).
+    ///
+    /// Note: This is strictly for explicit user-initiated full diagnostic copying; it is
+    /// never used by the redacted report exporter in `report.rs`.
+    pub fn build_full_diagnostic_text(&self) -> String {
+        use std::fmt::Write as _;
+
+        let active = self.selected_device().filter(|d| d.is_online());
+        let stability = self.perf_buffer.evaluate_stability(active.is_some());
+        let summary = self.perf_buffer.summary();
+        let mut out = String::new();
+
+        if summary.has_samples {
+            let rtt_part = summary
+                .latest_rtt_ms_opt
+                .map(|v| format!("{v:.1}ms"))
+                .unwrap_or_else(|| "—".to_string());
+            let _ = writeln!(
+                out,
+                "DeskMate v{} | platform={} | stability={} | fps={:.1} | rtt={} | bitrate={:.1}Mbps",
+                self.app_version,
+                self.host_platform,
+                stability.label(),
+                summary.latest_fps,
+                rtt_part,
+                summary.latest_bitrate_mbps
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "DeskMate v{} | platform={} | stability={} | fps=暂无数据",
+                self.app_version,
+                self.host_platform,
+                stability.label(),
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "服务状态：running={} | has_real_snapshot={} | screen_permission={} | input_permission={} | lan_running={}",
+            self.service_running,
+            self.has_real_snapshot,
+            self.screen_permission,
+            self.input_permission,
+            self.lan_running
+        );
+
+        let online_count = self
+            .devices
+            .iter()
+            .filter(|d| d.lifecycle == DeviceLifecycle::Online)
+            .count();
+        let pending_count = self
+            .devices
+            .iter()
+            .filter(|d| d.lifecycle == DeviceLifecycle::Pending)
+            .count();
+        let offline_count = self
+            .devices
+            .iter()
+            .filter(|d| d.lifecycle == DeviceLifecycle::Offline)
+            .count();
+        let _ = writeln!(
+            out,
+            "GPUI 设备列表 (共 {} 台：在线 {online_count} / 待连接 {pending_count} / 离线 {offline_count})：",
+            self.devices.len()
+        );
+        if self.devices.is_empty() {
+            let _ = writeln!(out, "- (无)");
+        } else {
+            for d in &self.devices {
+                let display_id_text = d
+                    .display_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "none".to_string());
+                let last_seen = if d.last_seen_label.is_empty() {
+                    "-"
+                } else {
+                    d.last_seen_label.as_str()
+                };
+                let _ = writeln!(
+                    out,
+                    "- {} (id={} platform={:?} lifecycle={:?} transport={:?}/{} work_mode={} display_id={} ready={} last_seen={})",
+                    d.name,
+                    d.id,
+                    d.platform,
+                    d.lifecycle,
+                    d.transport,
+                    d.transport_kind,
+                    d.work_mode,
+                    display_id_text,
+                    d.ready,
+                    last_seen
+                );
+            }
+        }
+
+        let topo_displays = self.topology.displays();
+        let _ = writeln!(out, "GPUI 拓扑节点 (共 {} 个)：", topo_displays.len());
+        if topo_displays.is_empty() {
+            let _ = writeln!(out, "- (无)");
+        } else {
+            for node in topo_displays {
+                let is_ghost =
+                    node.id == deskmate_desktop_core::topology::DM_TOPO_GHOST_DISPLAY_ID;
+                let _ = writeln!(
+                    out,
+                    "- id={} name={} primary={} virtual={} deskmate_virtual={} ghost={} pos=({:.0},{:.0}) size={:.0}x{:.0} scale={:.2}",
+                    node.id,
+                    node.name,
+                    node.is_primary,
+                    node.is_virtual,
+                    node.is_deskmate_virtual,
+                    is_ghost,
+                    node.x,
+                    node.y,
+                    node.width,
+                    node.height,
+                    node.scale
+                );
+            }
+        }
+
+        let diag_trimmed = self.diagnostic_text.trim();
+        if !diag_trimmed.is_empty() {
+            let _ = writeln!(out, "\n--- 后端诊断信息 ---");
+            let _ = writeln!(out, "{diag_trimmed}");
+        }
+
+        if !self.recent_logs.is_empty() {
+            let already_embedded = !diag_trimmed.is_empty()
+                && self
+                    .recent_logs
+                    .iter()
+                    .all(|line| diag_trimmed.contains(line.as_str()));
+            if !already_embedded {
+                let _ = writeln!(out, "\n--- 最近日志 ({} 条) ---", self.recent_logs.len());
+                for line in &self.recent_logs {
+                    let _ = writeln!(out, "{line}");
+                }
+            }
+        }
+
+        out.trim_end().to_string()
+    }
+
     /// Atomically exports the currently previewed redacted report as both `.txt` and `.json`.
     pub fn export_current_redacted_report(&self) -> Result<std::path::PathBuf, String> {
+        let dir = default_reports_dir()
+            .ok_or_else(|| "无法确定本地报告保存目录".to_string())?;
+        self.export_current_redacted_report_to(&dir)
+    }
+
+    /// Atomically exports the currently previewed redacted report into `dir`, creating
+    /// missing parent directories first.
+    pub fn export_current_redacted_report_to(
+        &self,
+        dir: &std::path::Path,
+    ) -> Result<std::path::PathBuf, String> {
         let Some(bundle) = self.redacted_report_bundle.as_ref() else {
             return Err("请先生成并预览脱敏报告".to_string());
         };
-        let dir = default_reports_dir()
-            .ok_or_else(|| "无法确定本地报告保存目录".to_string())?;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("创建报告目录失败：{e}"))?;
         let epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -3002,5 +3160,128 @@ mod tests {
                 "keyword {kw} did not hit {expected_id}"
             );
         }
+    }
+
+    #[test]
+    fn export_current_redacted_report_creates_missing_nested_dir_and_matches_preview() {
+        let mut state = AppState::new(Vec::new());
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a").join("b").join("reports");
+        assert!(!nested.exists());
+
+        // Exporting before generating a preview must fail cleanly.
+        assert!(state.export_current_redacted_report_to(&nested).is_err());
+
+        state.devices.push(make_device("secret-dev-id", DeviceLifecycle::Online, 1, 60.0));
+        state.selected_device_id = Some("secret-dev-id".to_string());
+        state.generate_redacted_report_preview();
+
+        let bundle = state.redacted_report_bundle.as_ref().expect("bundle generated");
+        let txt_path = state
+            .export_current_redacted_report_to(&nested)
+            .expect("export should create missing parent dirs");
+        let json_path = txt_path.with_extension("json");
+
+        assert!(nested.is_dir());
+        assert_eq!(
+            std::fs::read_to_string(&txt_path).unwrap(),
+            bundle.preview_text()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&json_path).unwrap(),
+            bundle.preview_json()
+        );
+        assert!(!bundle.preview_text().contains("secret-dev-id"));
+    }
+
+    #[test]
+    fn build_full_diagnostic_text_combines_gpui_backend_and_logs() {
+        let mut state = AppState::new(Vec::new());
+        state.app_version = "2.5.1".to_string();
+        state.host_platform = "macos".to_string();
+        state.service_running = true;
+        state.has_real_snapshot = true;
+        state.screen_permission = true;
+        state.input_permission = false;
+        state.lan_running = true;
+
+        let mut online = make_device("dev-online", DeviceLifecycle::Online, 1, 60.0);
+        online.name = "MatePad".to_string();
+        online.platform = ClientPlatform::HarmonyOS;
+        online.transport = DeviceTransport::UsbAoa;
+        online.transport_kind = "usb_aoa".to_string();
+        online.display_id = Some(42);
+        online.last_seen_label = "刚刚".to_string();
+
+        let mut pending = make_device("dev-pending", DeviceLifecycle::Pending, 1, 0.0);
+        pending.name = "Phone".to_string();
+        pending.last_seen_label = "等待确认".to_string();
+
+        let mut offline = make_device("dev-offline", DeviceLifecycle::Offline, 2, 0.0);
+        offline.name = "OldTab".to_string();
+        offline.last_seen_label = "5分钟前".to_string();
+
+        state.devices = vec![online, pending, offline];
+        state.topology.set_displays(vec![
+            DisplayNode {
+                id: 1,
+                name: "Mac 主屏".to_string(),
+                x: 0.0,
+                y: 0.0,
+                width: 1728.0,
+                height: 1117.0,
+                scale: 2.0,
+                is_primary: true,
+                is_virtual: false,
+                is_deskmate_virtual: false,
+                anchor_key: "primary".to_string(),
+            },
+            DisplayNode {
+                id: deskmate_desktop_core::topology::DM_TOPO_GHOST_DISPLAY_ID,
+                name: "Ghost Preview".to_string(),
+                x: 1728.0,
+                y: 0.0,
+                width: 1400.0,
+                height: 900.0,
+                scale: 1.0,
+                is_primary: false,
+                is_virtual: true,
+                is_deskmate_virtual: true,
+                anchor_key: "ghost".to_string(),
+            },
+        ]);
+
+        // Case 1: without diagnostic_text and without recent_logs
+        let text_minimal = state.build_full_diagnostic_text();
+        assert!(text_minimal.contains("DeskMate v2.5.1 | platform=macos"));
+        assert!(text_minimal.contains("screen_permission=true | input_permission=false"));
+        assert!(text_minimal.contains("在线 1 / 待连接 1 / 离线 1"));
+        assert!(text_minimal.contains("id=dev-online platform=HarmonyOS lifecycle=Online transport=UsbAoa/usb_aoa work_mode=1 display_id=42 ready=true last_seen=刚刚"));
+        assert!(text_minimal.contains("id=dev-pending"));
+        assert!(text_minimal.contains("id=dev-offline"));
+        assert!(text_minimal.contains("ghost=true"));
+        assert!(!text_minimal.contains("--- 后端诊断信息 ---"));
+        assert!(!text_minimal.contains("--- 最近日志"));
+
+        // Case 2: with diagnostic_text and separate recent_logs
+        state.diagnostic_text = "服务：运行中\nBridge快照解码：ok".to_string();
+        state.recent_logs = vec![
+            "12:00:01.100 [bridge] [discovery] usb scan ok".to_string(),
+            "12:00:02.200 [link 1] handshake complete".to_string(),
+        ];
+        let text_full = state.build_full_diagnostic_text();
+        assert!(text_full.contains("--- 后端诊断信息 ---"));
+        assert!(text_full.contains("Bridge快照解码：ok"));
+        assert!(text_full.contains("--- 最近日志 (2 条) ---"));
+        assert!(text_full.contains("[discovery] usb scan ok"));
+        assert!(text_full.contains("[link 1] handshake complete"));
+
+        // Case 3: when all recent_logs lines are already in diagnostic_text, do not duplicate
+        state.diagnostic_text = format!(
+            "服务：运行中\n{}\n{}",
+            state.recent_logs[0], state.recent_logs[1]
+        );
+        let text_dedup = state.build_full_diagnostic_text();
+        assert!(!text_dedup.contains("--- 最近日志"));
     }
 }

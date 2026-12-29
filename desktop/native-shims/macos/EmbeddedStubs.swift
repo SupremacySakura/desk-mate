@@ -54,6 +54,8 @@ extension AppController {
     /// VideoToolbox, InputInjector, Audio, LanDiscovery, PairedDeviceStore, UpdateManager,
     /// and system power observers without creating legacy SwiftUI windows or status items.
     func startEmbedded() {
+        windowModel.showDiagnostics = true
+        appendDiagnosticLog("startEmbedded (autoStart=\(autoStartService), dryRun=\(options.dryRun))", source: "app")
         activityToken = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
             reason: "DeskMate real-time extended display streaming"
@@ -128,6 +130,7 @@ extension AppController {
     func stopEmbedded() {
         guard !terminationPending else { return }
         terminationPending = true
+        appendDiagnosticLog("stopEmbedded", source: "app")
         serviceRunning = false
         updateManager.stopBackgroundScheduling()
         performanceMonitorController?.shutdown()

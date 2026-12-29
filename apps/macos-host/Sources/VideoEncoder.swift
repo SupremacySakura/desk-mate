@@ -406,6 +406,10 @@ final class VideoEncoderCore {
     let onFrame: (EncodedFrame) -> Void
     let onFailure: (String) -> Void
 
+    // Strict lock ordering: always acquire `vtSessionLock` outside `lock`.
+    // Never acquire `vtSessionLock` or invoke VTCompressionSession C APIs on
+    // the VideoToolbox output callback thread (`deskMateCompressionCallback`).
+    private let vtSessionLock = NSLock()
     private let lock = NSLock()
     private let callbackContext = EncoderCallbackContext()
     private var retainedCallbackContext: Unmanaged<EncoderCallbackContext>?
@@ -427,6 +431,7 @@ final class VideoEncoderCore {
     private static let spikeGuardCooldownSeconds: TimeInterval = 0.05
     private var currentQuality: Double = 0.45
     private var savedActiveQuality: Double = 0.45
+    private var pendingFeedbackQuality: Double?
     private var rateWindowBytes = 0
     private var rateWindowStartUptime: TimeInterval = 0
     private var lastSpikeGuardUptime: TimeInterval = 0
@@ -879,18 +884,20 @@ final class VideoEncoderCore {
         idleBitrateClamped = false
         currentQuality = targetQuality
         savedActiveQuality = targetQuality
+        pendingFeedbackQuality = nil
         rateWindowBytes = 0
         rateWindowStartUptime = 0
         lastSpikeGuardUptime = 0
         lock.unlock()
     }
 
+    /// Applies a deferred feedback Quality update. Caller must hold `vtSessionLock`
+    /// and must NOT hold `lock` or be executing on the VideoToolbox callback thread.
     private func applyFeedbackQualityProperty(
-        session pendingSession: VTCompressionSession?,
-        quality pendingQuality: Double?,
+        session pendingSession: VTCompressionSession,
+        quality pendingQuality: Double,
         isHardware: Bool
     ) {
-        guard let pendingSession, let pendingQuality else { return }
         let qStatus = setSessionProperty(
             pendingSession,
             key: kVTCompressionPropertyKey_Quality,
@@ -905,12 +912,9 @@ final class VideoEncoderCore {
     }
 
     private func maybeAdjustQualityForMeasuredBitrate(frameBytes: Int, keyframe: Bool, now: TimeInterval) {
-        var pendingSession: VTCompressionSession?
-        var pendingQuality: Double?
-
         lock.lock()
+        defer { lock.unlock() }
         if !qualityPropertySupported && propertySetterForTesting == nil {
-            lock.unlock()
             return
         }
         rateWindowBytes += frameBytes
@@ -925,21 +929,16 @@ final class VideoEncoderCore {
             currentQuality > Self.minFeedbackQuality &&
             (lastSpikeGuardUptime == 0 || (now - lastSpikeGuardUptime) >= Self.spikeGuardCooldownSeconds) {
             let nextQ = max(Self.minFeedbackQuality, currentQuality - Self.spikeGuardStep)
-            if abs(nextQ - currentQuality) >= 0.005, let activeSession = session, !invalidated {
+            if abs(nextQ - currentQuality) >= 0.005, session != nil, !invalidated {
                 currentQuality = nextQ
                 savedActiveQuality = nextQ
                 lastSpikeGuardUptime = now
-                pendingSession = activeSession
-                pendingQuality = nextQ
+                pendingFeedbackQuality = nextQ
             }
-            let isHardware = isHardwareEncoderSession
-            lock.unlock()
-            applyFeedbackQualityProperty(session: pendingSession, quality: pendingQuality, isHardware: isHardware)
             return
         }
         let dt = now - rateWindowStartUptime
         guard dt >= Self.rateFeedbackWindowSeconds else {
-            lock.unlock()
             return
         }
         let actualBps = Double(rateWindowBytes) * 8.0 / dt
@@ -954,24 +953,22 @@ final class VideoEncoderCore {
         } else if !idleBitrateClamped && actualBps < capBps * 0.82 && currentQuality < maxQ {
             nextQ = min(maxQ, currentQuality + 0.025)
         }
-        if abs(nextQ - currentQuality) >= 0.005, let activeSession = session, !invalidated {
+        if abs(nextQ - currentQuality) >= 0.005, session != nil, !invalidated {
             currentQuality = nextQ
             if !idleBitrateClamped {
                 savedActiveQuality = nextQ
             }
-            pendingSession = activeSession
-            pendingQuality = nextQ
+            pendingFeedbackQuality = nextQ
         }
-        let isHardware = isHardwareEncoderSession
-        lock.unlock()
-
-        applyFeedbackQualityProperty(session: pendingSession, quality: pendingQuality, isHardware: isHardware)
     }
 
     @discardableResult
     func updateStreamBitrateConfig(preset: StreamQualityPreset, maxBitrateMbps nextMaxMbps: Int) -> Bool {
+        vtSessionLock.lock()
+        defer { vtSessionLock.unlock() }
+
         lock.lock()
-        let activeSession = session
+        let activeSession = invalidated ? nil : session
         let prevPreset = qualityPreset
         let prevMax = maxBitrateMbps
         let prevApplied = appliedBitRateBps
@@ -1029,8 +1026,11 @@ final class VideoEncoderCore {
 
     @discardableResult
     func updateDynamicBitrate(kbps: Int) -> Bool {
+        vtSessionLock.lock()
+        defer { vtSessionLock.unlock() }
+
         lock.lock()
-        let activeSession = session
+        let activeSession = invalidated ? nil : session
         let prevApplied = appliedBitRateBps
         let prevConfigured = configuredBitRate
         let prevQuality = currentQuality
@@ -1091,8 +1091,16 @@ final class VideoEncoderCore {
     /// or forced IDR so the first live frame is crisp.
     @discardableResult
     func setIdleBitrateActive(_ active: Bool) -> Bool {
+        vtSessionLock.lock()
+        defer { vtSessionLock.unlock() }
+        return setIdleBitrateActiveLocked(active)
+    }
+
+    /// Caller must hold `vtSessionLock` and must NOT hold `lock`.
+    @discardableResult
+    private func setIdleBitrateActiveLocked(_ active: Bool) -> Bool {
         lock.lock()
-        let activeSession = session
+        let activeSession = invalidated ? nil : session
         let wasClamped = idleBitrateClamped
         let activeTargetBps = appliedBitRateBps ?? configuredBitRate
         let restoreQ = savedActiveQuality
@@ -1114,6 +1122,7 @@ final class VideoEncoderCore {
                 lock.lock()
                 savedActiveQuality = liveQ
                 currentQuality = Self.idleQuality
+                pendingFeedbackQuality = nil
                 idleBitrateClamped = true
                 rateWindowBytes = 0
                 rateWindowStartUptime = 0
@@ -1134,6 +1143,7 @@ final class VideoEncoderCore {
             ) {
                 lock.lock()
                 currentQuality = restoreQ
+                pendingFeedbackQuality = nil
                 idleBitrateClamped = false
                 rateWindowBytes = 0
                 rateWindowStartUptime = 0
@@ -1155,8 +1165,11 @@ final class VideoEncoderCore {
             )
         }
 
+        vtSessionLock.lock()
+        defer { vtSessionLock.unlock() }
+
         lock.lock()
-        guard let session else {
+        guard !invalidated, let activeSession = session else {
             lock.unlock()
             throw EncoderError.missingSession
         }
@@ -1168,19 +1181,28 @@ final class VideoEncoderCore {
         let forceKeyframe = forceKeyframeNext
         forceKeyframeNext = false
         let needsRestoreForKeyframe = forceKeyframe && idleBitrateClamped
+        let feedbackQuality = needsRestoreForKeyframe ? nil : pendingFeedbackQuality
+        pendingFeedbackQuality = nil
+        let isHardware = isHardwareEncoderSession
         let submitStart = ProcessInfo.processInfo.systemUptime
         recordInFlightSubmitLocked(pts: presentationTime, submitUptime: submitStart)
         lock.unlock()
 
         if needsRestoreForKeyframe {
-            setIdleBitrateActive(false)
+            _ = setIdleBitrateActiveLocked(false)
+        } else if let feedbackQuality {
+            applyFeedbackQualityProperty(
+                session: activeSession,
+                quality: feedbackQuality,
+                isHardware: isHardware
+            )
         }
 
         let frameProperties: CFDictionary? = forceKeyframe
             ? ([kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary)
             : nil
         let status = VTCompressionSessionEncodeFrame(
-            session,
+            activeSession,
             imageBuffer: pixelBuffer,
             presentationTimeStamp: presentationTime,
             duration: duration,
@@ -1202,21 +1224,21 @@ final class VideoEncoderCore {
     }
 
     func stop() {
+        vtSessionLock.lock()
         lock.lock()
         invalidated = true
+        pendingFeedbackQuality = nil
         let activeSession = session
         session = nil
         lock.unlock()
 
-        guard let activeSession else {
-            callbackContext.stopAndWait()
-            callbackContext.encoder = nil
-            releaseCallbackContext()
-            return
+        if let activeSession {
+            _ = VTCompressionSessionCompleteFrames(activeSession, untilPresentationTimeStamp: .invalid)
+            VTCompressionSessionInvalidate(activeSession)
         }
-        _ = VTCompressionSessionCompleteFrames(activeSession, untilPresentationTimeStamp: .invalid)
+        vtSessionLock.unlock()
+
         callbackContext.stopAndWait()
-        VTCompressionSessionInvalidate(activeSession)
         callbackContext.encoder = nil
         releaseCallbackContext()
     }
@@ -1388,6 +1410,7 @@ final class VideoEncoderCore {
         idleBitrateClamped = false
         currentQuality = initQuality
         savedActiveQuality = initQuality
+        pendingFeedbackQuality = nil
         rateWindowBytes = 0
         rateWindowStartUptime = 0
         lastSpikeGuardUptime = 0
@@ -1586,8 +1609,11 @@ final class VideoEncoderCore {
     }
 
     private func releaseCallbackContext() {
-        retainedCallbackContext?.release()
+        lock.lock()
+        let retained = retainedCallbackContext
         retainedCallbackContext = nil
+        lock.unlock()
+        retained?.release()
     }
 
     private func convertCopiedBlockBuffer(
