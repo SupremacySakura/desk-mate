@@ -164,8 +164,8 @@ final class SettingsSection {
         boolean copiedDiagnostics;
 
         // 10. 关于
-        String versionName = "2.5.1";
-        int versionCode = 31;
+        String versionName = "2.5.2";
+        int versionCode = 32;
         String packageName = "dev.deskmate.client";
         boolean isPhone;
         UpdatePolicy.Snapshot updateSnapshot = UpdatePolicy.Snapshot.idle();

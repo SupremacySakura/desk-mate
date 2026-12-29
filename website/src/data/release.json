@@ -1,16 +1,16 @@
 {
 	"schema": 1,
 	"source": "fallback",
-	"version": "2.5.1",
-	"tag": "v2.5.1",
-	"publishedAt": "2026-12-28T11:16:32Z",
-	"releaseUrl": "https://github.com/SupremacySakura/desk-mate/releases/tag/v2.5.1",
-	"downloadBase": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.1",
-	"notes": "DeskMate v2.5.1 精简四端重复代码，保留现有连接协议与配置，补充配置兼容、诊断数据和 USB 重连测试。",
+	"version": "2.5.2",
+	"tag": "v2.5.2",
+	"publishedAt": "2026-12-29T02:06:31Z",
+	"releaseUrl": "https://github.com/SupremacySakura/desk-mate/releases/tag/v2.5.2",
+	"downloadBase": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.2",
+	"notes": "DeskMate v2.5.2 修复 macOS 编码器并发死锁与虚拟屏重连问题、HarmonyOS 平板设置页切换不刷新及桌面端脱敏报告导出目录缺失问题，并补全 macOS 完整诊断信息与运行日志。",
 	"highlights": [
-		"统一桌面设置、设备菜单与偏好迁移逻辑",
-		"复用移动端快捷键与 Touch Bar 编辑组件",
-		"补充配置兼容、诊断数据与 USB 首帧回归测试"
+		"修复 macOS 编码器并发死锁与快速重连时的虚拟屏清理",
+		"修复 HarmonyOS 平板设置页右栏切换不刷新问题",
+		"修复桌面端脱敏报告导出并补全 macOS 完整诊断日志"
 	],
 	"mirrors": [
 		{
@@ -35,19 +35,19 @@
 			"os": "macOS 15.0+ · arm64",
 			"available": true,
 			"primary": {
-				"file": "DeskMate-v2.5.1-macos-arm64.dmg",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.1/DeskMate-v2.5.1-macos-arm64.dmg",
-				"size": 0,
-				"sha256": null,
+				"file": "DeskMate-v2.5.2-macos-arm64.dmg",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.2/DeskMate-v2.5.2-macos-arm64.dmg",
+				"size": 6135752,
+				"sha256": "ab6973f0a5a0abae181b0ef614131f3dcd82d627d51544ca362b2d0f9676d6a9",
 				"format": "DMG",
 				"directMirrors": []
 			},
 			"extras": [
 				{
-					"file": "DeskMate-v2.5.1-macos-arm64.zip",
-					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.1/DeskMate-v2.5.1-macos-arm64.zip",
-					"size": 0,
-					"sha256": null,
+					"file": "DeskMate-v2.5.2-macos-arm64.zip",
+					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.2/DeskMate-v2.5.2-macos-arm64.zip",
+					"size": 6016291,
+					"sha256": "55fdf172ca6b933d1fb291a280382231ab0a2413832b14239a70c1ce44d8ca71",
 					"format": "ZIP（应用内自动更新包）",
 					"directMirrors": []
 				}
@@ -59,19 +59,19 @@
 			"os": "macOS 15.0+ · x86_64",
 			"available": true,
 			"primary": {
-				"file": "DeskMate-v2.5.1-macos-x86_64.dmg",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.1/DeskMate-v2.5.1-macos-x86_64.dmg",
-				"size": 0,
-				"sha256": null,
+				"file": "DeskMate-v2.5.2-macos-x86_64.dmg",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.2/DeskMate-v2.5.2-macos-x86_64.dmg",
+				"size": 6555513,
+				"sha256": "e2a885d3efba85a661897a3ba8d724649ed4df854ed139b2da3dc96c598134bd",
 				"format": "DMG",
 				"directMirrors": []
 			},
 			"extras": [
 				{
-					"file": "DeskMate-v2.5.1-macos-x86_64.zip",
-					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.1/DeskMate-v2.5.1-macos-x86_64.zip",
-					"size": 0,
-					"sha256": null,
+					"file": "DeskMate-v2.5.2-macos-x86_64.zip",
+					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.2/DeskMate-v2.5.2-macos-x86_64.zip",
+					"size": 6447823,
+					"sha256": "9b7be34ac45beaa18c2a6b4d25f0cbad8f336b99f8d4c8b7467573aa057dd4e5",
 					"format": "ZIP（应用内自动更新包）",
 					"directMirrors": []
 				}
@@ -83,20 +83,20 @@
 			"os": "Windows 10 / 11 · x64",
 			"available": true,
 			"primary": {
-				"file": "DeskMate-v2.5.1-windows-x64-setup.exe",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.1/DeskMate-v2.5.1-windows-x64-setup.exe",
-				"size": 0,
-				"sha256": null,
+				"file": "DeskMate-v2.5.2-windows-x64-setup.exe",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.2/DeskMate-v2.5.2-windows-x64-setup.exe",
+				"size": 18536678,
+				"sha256": "ef72ca2729b8d61be20a2f77f52d3b69cb49f1cfaf484aedc6c9061249230440",
 				"format": "EXE",
 				"badge": "推荐 · 内置虚拟屏驱动",
 				"directMirrors": []
 			},
 			"extras": [
 				{
-					"file": "DeskMate-v2.5.1-windows-x64.zip",
-					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.1/DeskMate-v2.5.1-windows-x64.zip",
-					"size": 0,
-					"sha256": null,
+					"file": "DeskMate-v2.5.2-windows-x64.zip",
+					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.2/DeskMate-v2.5.2-windows-x64.zip",
+					"size": 18725403,
+					"sha256": "1217b0a28b5954ca0a5eba89a5fd608c04be7245f9f2acaa4dc912b9b7151236",
 					"format": "ZIP",
 					"badge": "绿色便携版",
 					"directMirrors": []
@@ -109,10 +109,10 @@
 			"os": "Android 8.0+（minSdk 26）",
 			"available": true,
 			"primary": {
-				"file": "DeskMate-v2.5.1-android.apk",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.1/DeskMate-v2.5.1-android.apk",
-				"size": 0,
-				"sha256": null,
+				"file": "DeskMate-v2.5.2-android.apk",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.2/DeskMate-v2.5.2-android.apk",
+				"size": 4150086,
+				"sha256": "c82baafaf474cd37b0f65a9133e370652ad6cb35310e54c69301aea07ecbd265",
 				"format": "APK",
 				"directMirrors": []
 			},
@@ -124,10 +124,10 @@
 			"os": "HarmonyOS NEXT（compatibleSdkVersion 6.1.1(24)）",
 			"available": true,
 			"primary": {
-				"file": "DeskMate-v2.5.1-harmonyos-unsigned.hap",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.1/DeskMate-v2.5.1-harmonyos-unsigned.hap",
-				"size": 0,
-				"sha256": null,
+				"file": "DeskMate-v2.5.2-harmonyos-unsigned.hap",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.2/DeskMate-v2.5.2-harmonyos-unsigned.hap",
+				"size": 10869325,
+				"sha256": "9d4c74854060dd9730ff654ca991fb0bd3a3e6b47a598cfc461cd6d2242fca16",
 				"format": "HAP（未签名）",
 				"directMirrors": []
 			},
