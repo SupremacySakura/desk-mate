@@ -10,6 +10,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -2808,6 +2810,97 @@ int main() {
   test_text_input_callback_and_silence_gating();
   test_ordered_text_and_key_fifo_delivery();
   test_media_recovery_and_diag_contracts();
+
+  // P0 #05 regression: LAN revoke/clear must disconnect active links immediately
+  // and return non-zero when persisting to disk fails (and succeed on retry).
+  {
+    namespace fs = std::filesystem;
+    const fs::path dir =
+        fs::temp_directory_path() /
+        ("deskmate_macos_revoke_fail_" + std::to_string(getpid()));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    const fs::path trust_file = dir / "lan_trust.json";
+    const fs::path backup_file = dir / "lan_trust.json.bak";
+    {
+      std::ofstream out(trust_file);
+      out << "{\n"
+          << "  \"version\": 2,\n"
+          << "  \"host_ed25519_seed\": \"" << std::string(64, '2') << "\",\n"
+          << "  \"trusted_devices\": [\n"
+          << "    {\n"
+          << "      \"fingerprint\": \"placeholder\",\n"
+          << "      \"ed25519_public\": \"" << std::string(64, '4') << "\",\n"
+          << "      \"device_name\": \"Test Tablet\",\n"
+          << "      \"platform\": 2,\n"
+          << "      \"last_seen_epoch_s\": 1700000001\n"
+          << "    }\n"
+          << "  ]\n"
+          << "}\n";
+    }
+
+    DMBridge *fail_bridge = dm_bridge_create(nullptr);
+    CHECK(fail_bridge != nullptr);
+    dm_bridge_set_lan_test_config(fail_bridge, trust_file.c_str(), 0, 0, 0, 1,
+                                  1000);
+    CHECK(dm_bridge_lan_refresh_pairing(fail_bridge) == 0);
+    std::string fp;
+    {
+      std::lock_guard lock(fail_bridge->lan_mutex);
+      CHECK(fail_bridge->lan_identity_store.trusted_count() == 1);
+      fp = fail_bridge->lan_identity_store.trusted_devices()[0].fingerprint;
+    }
+    CHECK(!fp.empty());
+
+    deskmate::lan::LanPeerIdentity peer{};
+    auto active_lan =
+        make_test_lan_link(fail_bridge, 9001, "Test Tablet", fp, &peer);
+    {
+      std::lock_guard lock(fail_bridge->links_mutex);
+      fail_bridge->links[active_lan->link_id] = active_lan;
+    }
+
+    // Replace trust file with directory so atomic rename fails deterministically.
+    fs::rename(trust_file, backup_file, ec);
+    CHECK(!ec);
+    fs::create_directory(trust_file, ec);
+    CHECK(!ec);
+
+    CHECK(dm_bridge_lan_revoke_device(fail_bridge, fp.c_str()) != 0);
+    CHECK(active_lan->disconnect_requested.load());
+    {
+      std::lock_guard lock(fail_bridge->lan_mutex);
+      CHECK(fail_bridge->lan_identity_store.trusted_count() == 0);
+    }
+    // Retrying while still unwritable must continue returning error.
+    CHECK(dm_bridge_lan_revoke_device(fail_bridge, fp.c_str()) != 0);
+
+    // Restore file and verify retry persists cleanly.
+    fs::remove(trust_file, ec);
+    fs::rename(backup_file, trust_file, ec);
+    CHECK(!ec);
+    CHECK(dm_bridge_lan_revoke_device(fail_bridge, fp.c_str()) == 0);
+
+    // clear_trusted_devices must also disconnect active links and report error.
+    active_lan->disconnect_requested.store(false);
+    fs::rename(trust_file, backup_file, ec);
+    fs::create_directory(trust_file, ec);
+    CHECK(dm_bridge_lan_clear_trusted_devices(fail_bridge) != 0);
+    CHECK(active_lan->disconnect_requested.load());
+
+    fs::remove(trust_file, ec);
+    fs::rename(backup_file, trust_file, ec);
+    CHECK(dm_bridge_lan_clear_trusted_devices(fail_bridge) == 0);
+
+    {
+      std::lock_guard lock(fail_bridge->links_mutex);
+      fail_bridge->links.clear();
+    }
+    dm_bridge_stop(fail_bridge);
+    dm_bridge_destroy(fail_bridge);
+    fs::remove_all(dir, ec);
+  }
 
   if (g_failures == 0) {
     std::cout << "lan_bridge_test: ALL PASSED\n";

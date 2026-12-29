@@ -20,7 +20,36 @@ use deskmate_ui_kit::{
 use gpui::{
     div, prelude::*, px, rgba, App, Entity, FontWeight, ScrollHandle, SharedString, Window,
 };
+use std::cell::Cell;
 use std::rc::Rc;
+
+pub const LAN_CLEAR_TRUSTED_SUCCESS_TOAST: &str = "已清空所有已信任无线设备";
+pub const LAN_CLEAR_TRUSTED_PERSIST_FAILED_TOAST: &str =
+    "当前会话已断开信任，但写入磁盘失败，重启后可能恢复，请重试";
+
+/// Updates UI state after executing `lan.clear_trusted` against the backend.
+/// Keeps `persist_failed` set when disk persistence fails so the retry button remains visible.
+pub fn apply_clear_lan_trusted_result(
+    state: &mut AppState,
+    persist_failed: &Cell<bool>,
+    ok: bool,
+) {
+    if ok {
+        persist_failed.set(false);
+        state.lan_trusted_count = 0;
+        state.toast_message = Some(LAN_CLEAR_TRUSTED_SUCCESS_TOAST.to_string());
+    } else {
+        persist_failed.set(true);
+        state.toast_message = Some(LAN_CLEAR_TRUSTED_PERSIST_FAILED_TOAST.to_string());
+    }
+}
+
+pub fn should_show_clear_lan_trusted_button(
+    lan_trusted_count: usize,
+    persist_failed: bool,
+) -> bool {
+    lan_trusted_count > 0 || persist_failed
+}
 
 pub type JumpToSettingItemCallback =
     Rc<dyn Fn(SettingsSection, &'static str, &mut Window, &mut App)>;
@@ -38,6 +67,7 @@ pub fn render_settings_pane(
     on_jump_to_item: JumpToSettingItemCallback,
     on_toggle_perf: impl Fn(&mut Window, &mut App) + 'static + Clone,
     on_exec_command: BackendCommandCallback,
+    lan_trust_persist_failed: Rc<Cell<bool>>,
 ) -> impl IntoElement {
     let query = state.settings_search_query.trim();
     if !query.is_empty() {
@@ -171,6 +201,7 @@ pub fn render_settings_pane(
                     hex_input.clone(),
                     on_toggle_perf.clone(),
                     Rc::clone(&on_exec_command),
+                    Rc::clone(&lan_trust_persist_failed),
                 ))
         }))
         .into_any_element()
@@ -466,12 +497,15 @@ fn render_section_card(
     hex_input: Entity<StudioTextInput>,
     on_toggle_perf: impl Fn(&mut Window, &mut App) + 'static,
     on_exec_command: BackendCommandCallback,
+    lan_trust_persist_failed: Rc<Cell<bool>>,
 ) -> gpui::AnyElement {
     match section {
         SettingsSection::General => {
             render_general_section(p, state, st, hex_input, on_exec_command)
         }
-        SettingsSection::Connection => render_connection_section(p, state, st, on_exec_command),
+        SettingsSection::Connection => {
+            render_connection_section(p, state, st, on_exec_command, lan_trust_persist_failed)
+        }
         SettingsSection::Display => render_display_section(p, state, st, on_exec_command),
         SettingsSection::Input => render_input_section(p, state, st, on_exec_command),
         SettingsSection::AudioCollab => render_audio_section(p, state, st, on_exec_command),
@@ -612,7 +646,7 @@ fn render_general_section(
                                     "立即安装",
                                     state.reduced_motion,
                                 )
-                                .on_click(move |_, _, _| cmd_inst("update.install", "{}")),
+                                .on_click(move |_, _, _| { cmd_inst("update.install", "{}"); }),
                             )
                             .child(
                                 secondary_button(
@@ -621,7 +655,7 @@ fn render_general_section(
                                     "跳过此版本",
                                     state.reduced_motion,
                                 )
-                                .on_click(move |_, _, _| cmd_skip("update.skip", "{}")),
+                                .on_click(move |_, _, _| { cmd_skip("update.skip", "{}"); }),
                             )
                         })
                         .when(state.update_skipped_version.is_some(), |row| {
@@ -632,7 +666,7 @@ fn render_general_section(
                                     "恢复提醒",
                                     state.reduced_motion,
                                 )
-                                .on_click(move |_, _, _| cmd_unskip("update.clear_skip", "{}")),
+                                .on_click(move |_, _, _| { cmd_unskip("update.clear_skip", "{}"); }),
                             )
                         })
                         .child(
@@ -751,6 +785,7 @@ fn render_connection_section(
     state: &AppState,
     st: Entity<AppState>,
     cmd: BackendCommandCallback,
+    lan_trust_persist_failed: Rc<Cell<bool>>,
 ) -> gpui::AnyElement {
     let st_add = st.clone();
     let addr = if state.lan_local_ip.is_empty() {
@@ -811,45 +846,61 @@ fn render_connection_section(
         )
         .item(
             "connection.lan_pairing",
-            info_row(
-                p,
-                11.5,
-                10.0,
-                true,
-                "局域网配对",
-                format!("已信任 {} 台无线设备", state.lan_trusted_count),
-                flex_row(8.0)
-                    .when(state.lan_trusted_count > 0, |row| {
-                        let cmd_clear = Rc::clone(&cmd);
-                        let st_clear = st.clone();
-                        row.child(
-                            secondary_button(
-                                "net-clear-trusted",
-                                p,
-                                "清空信任",
-                                state.reduced_motion,
+            {
+                let persist_failed = lan_trust_persist_failed.get();
+                let show_clear =
+                    should_show_clear_lan_trusted_button(state.lan_trusted_count, persist_failed);
+                let pairing_detail = if persist_failed {
+                    format!("已信任 {} 台无线设备（写入磁盘失败，请重试）", state.lan_trusted_count)
+                } else {
+                    format!("已信任 {} 台无线设备", state.lan_trusted_count)
+                };
+                let clear_label = if persist_failed {
+                    "重试清空信任"
+                } else {
+                    "清空信任"
+                };
+                info_row(
+                    p,
+                    11.5,
+                    10.0,
+                    true,
+                    "局域网配对",
+                    pairing_detail,
+                    flex_row(8.0)
+                        .when(show_clear, |row| {
+                            let cmd_clear = Rc::clone(&cmd);
+                            let st_clear = st.clone();
+                            let persist_flag = Rc::clone(&lan_trust_persist_failed);
+                            row.child(
+                                secondary_button(
+                                    "net-clear-trusted",
+                                    p,
+                                    clear_label,
+                                    state.reduced_motion,
+                                )
+                                .on_click(move |_, _w, cx| {
+                                    let ok = cmd_clear("lan.clear_trusted", "{}");
+                                    let persist_flag = Rc::clone(&persist_flag);
+                                    st_clear.update(cx, |s, cx| {
+                                        apply_clear_lan_trusted_result(s, &persist_flag, ok);
+                                        cx.notify();
+                                    });
+                                }),
                             )
-                            .on_click(move |_, _w, cx| {
-                                cmd_clear("lan.clear_trusted", "{}");
-                                st_clear.update(cx, |s, cx| {
-                                    s.lan_trusted_count = 0;
-                                    s.toast_message = Some("已清空所有已信任无线设备".to_string());
-                                    cx.notify();
-                                });
-                            }),
-                        )
-                    })
-                    .child(
-                        primary_button("net-open-qr", p, "扫码配对", state.reduced_motion)
-                            .on_click(move |_, _w, cx| {
-                                st_add.update(cx, |s, cx| {
-                                    s.add_device_tab = AddDeviceTab::Pairing;
-                                    s.nav_mode = NavMode::Add;
-                                    cx.notify();
-                                });
-                            }),
-                    ),
-            ),
+                        })
+                        .child(
+                            primary_button("net-open-qr", p, "扫码配对", state.reduced_motion)
+                                .on_click(move |_, _w, cx| {
+                                    st_add.update(cx, |s, cx| {
+                                        s.add_device_tab = AddDeviceTab::Pairing;
+                                        s.nav_mode = NavMode::Add;
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+            },
         );
 
     if state.host_platform == "windows" {
@@ -900,7 +951,7 @@ fn render_connection_section(
                             state.reduced_motion,
                         )
                         .when(!fixing, |button| {
-                            button.on_click(move |_, _w, _| cmd_fw("lan.fix_firewall", "{}"))
+                            button.on_click(move |_, _w, _| { cmd_fw("lan.fix_firewall", "{}"); })
                         })
                         .opacity(if fixing { 0.6 } else { 1.0 }),
                     ),
@@ -982,7 +1033,7 @@ fn render_connection_section(
                                         "卸载",
                                         state.reduced_motion,
                                     )
-                                    .on_click(move |_, _, _| cmd_uninst("usb_net.uninstall", "{}"))
+                                    .on_click(move |_, _, _| { cmd_uninst("usb_net.uninstall", "{}"); })
                                 } else {
                                     primary_button(
                                         "usbnet-install",
@@ -990,7 +1041,7 @@ fn render_connection_section(
                                         "安装",
                                         state.reduced_motion,
                                     )
-                                    .on_click(move |_, _, _| cmd_inst("usb_net.install", "{}"))
+                                    .on_click(move |_, _, _| { cmd_inst("usb_net.install", "{}"); })
                                 })
                                 .child(
                                     secondary_button(
@@ -1123,7 +1174,7 @@ fn render_display_section(
                         "display.set_idle_fps_policy",
                         r#"{"enabled":true,"idle_fps":-1,"active_fps":60}"#,
                     ),
-                }
+                };
                 st_idle.update(cx, |st, cx| {
                     st.idle_fps_policy = pol;
                     st.sync_config_fields();
@@ -1911,7 +1962,7 @@ fn render_diagnostics_section(
                     state.screen_permission,
                     {
                         let cmd_s = Rc::clone(&cmd);
-                        move |_, _| cmd_s("permission.open", r#"{"screen":true}"#)
+                        move |_, _| { cmd_s("permission.open", r#"{"screen":true}"#); }
                     },
                 ))
                 .child(hairline_divider(p))
@@ -2357,7 +2408,7 @@ fn windows_driver_settings(
     let action = |id, label, command| {
         let commands = Rc::clone(commands);
         secondary_button(id, p, label, state.reduced_motion)
-            .on_click(move |_, _, _| commands(command, "{}"))
+            .on_click(move |_, _, _| { commands(command, "{}"); })
     };
     let row = |title: &'static str, detail: String, buttons: gpui::Div| {
         row_bar(11.0, 8.0, true)
@@ -2545,5 +2596,37 @@ fn recovery_primary_command(blocker: BlockerKind) -> (&'static str, &'static str
         BlockerKind::WindowsFirewallBlocked => ("lan.fix_firewall", "{}"),
         BlockerKind::UsbPortOccupied => ("driver.resolve_usb_conflicts", "{}"),
         _ => ("display.refresh", "{}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_lan_trusted_failure_keeps_retry_visible_and_preserves_count() {
+        let mut state = AppState::new_demo(vec![]);
+        state.lan_trusted_count = 3;
+        let persist_failed = Cell::new(false);
+
+        apply_clear_lan_trusted_result(&mut state, &persist_failed, false);
+        assert!(persist_failed.get());
+        assert_eq!(state.lan_trusted_count, 3);
+        assert_eq!(
+            state.toast_message.as_deref(),
+            Some(LAN_CLEAR_TRUSTED_PERSIST_FAILED_TOAST)
+        );
+        // Even if a subsequent backend snapshot reports 0 in-memory trusted devices,
+        // the retry button must remain visible until persistence succeeds.
+        assert!(should_show_clear_lan_trusted_button(0, persist_failed.get()));
+
+        apply_clear_lan_trusted_result(&mut state, &persist_failed, true);
+        assert!(!persist_failed.get());
+        assert_eq!(state.lan_trusted_count, 0);
+        assert_eq!(
+            state.toast_message.as_deref(),
+            Some(LAN_CLEAR_TRUSTED_SUCCESS_TOAST)
+        );
+        assert!(!should_show_clear_lan_trusted_button(0, persist_failed.get()));
     }
 }

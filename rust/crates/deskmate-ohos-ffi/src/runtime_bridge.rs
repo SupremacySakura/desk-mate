@@ -8,6 +8,7 @@
 //! USB and LAN sessions.
 
 use std::ffi::{c_char, c_int, c_void, CStr};
+use std::mem::ManuallyDrop;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +19,10 @@ use deskmate_mobile_engine::engine_abi::EngineClipboardCallbackFn;
 use deskmate_mobile_engine::runtime_abi::{
     MobileRuntimeApi, RuntimeDeviceConfigC, MOBILE_RUNTIME_ABI_VERSION,
 };
-use deskmate_mobile_engine::{ClipboardCallback, ClipboardSendResult, MobileSessionRuntime};
+use deskmate_mobile_engine::{
+    discover_lan_hosts_with_ifaces_json, get_lan_trusted_hosts_json, parse_lan_pairing_uri_json,
+    probe_lan_host_json, ClipboardCallback, ClipboardSendResult, MobileSessionRuntime,
+};
 use deskmate_protocol::lan_policy::{
     parse_pairing_uri, validate_lan_address, LanPairingEndpoint, LanPolicyError,
     K_DEFAULT_LAN_CONTROL_PORT,
@@ -73,12 +77,75 @@ unsafe fn cstr_string(ptr: *const c_char) -> String {
         .into_owned()
 }
 
+/// Rust-owned UTF-8 buffer returned by single-call `*_owned` FFI helpers.
+///
+/// Always release non-empty values via [`dm_ohos_string_free`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DmOhosOwnedString {
+    pub ptr: *mut c_char,
+    pub len: usize,
+    pub cap: usize,
+}
+
+impl DmOhosOwnedString {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            ptr: ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        }
+    }
+
+    fn from_string(text: String) -> Self {
+        let bytes = text.into_bytes();
+        if bytes.is_empty() {
+            return Self::empty();
+        }
+        let mut bytes = ManuallyDrop::new(bytes);
+        Self {
+            ptr: bytes.as_mut_ptr().cast::<c_char>(),
+            len: bytes.len(),
+            cap: bytes.capacity(),
+        }
+    }
+}
+
+/// Releases a [`DmOhosOwnedString`] allocated by a `dm_ohos_*_owned` helper.
+///
+/// # Safety
+/// `value` must be empty (`ptr == null` or `cap == 0`) or an unfreed value
+/// returned by a `dm_ohos_*_owned` function.
+#[no_mangle]
+pub unsafe extern "C" fn dm_ohos_string_free(value: DmOhosOwnedString) {
+    if value.ptr.is_null() || value.cap == 0 {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        drop(Vec::from_raw_parts(
+            value.ptr.cast::<u8>(),
+            value.len,
+            value.cap,
+        ));
+    }));
+}
+
 unsafe fn write_json<F>(out_buf: *mut c_char, out_cap: usize, make: F) -> usize
 where
     F: FnOnce() -> String,
 {
     let text = make();
     unsafe { write_utf8_to_buf(&text, out_buf, out_cap) }
+}
+
+fn owned_json<F>(fallback: &'static str, make: F) -> DmOhosOwnedString
+where
+    F: FnOnce() -> String,
+{
+    catch_unwind(AssertUnwindSafe(make))
+        .map(DmOhosOwnedString::from_string)
+        .unwrap_or_else(|_| DmOhosOwnedString::from_string(fallback.to_owned()))
 }
 
 #[no_mangle]
@@ -330,6 +397,23 @@ macro_rules! rt_buf_json_fn {
                     })
                 }))
                 .unwrap_or(0)
+            }
+        )*
+    };
+}
+
+macro_rules! rt_owned_json_fn {
+    ($( $name:ident, $empty:expr, $method:ident );* $(;)?) => {
+        $(
+            /// Single-call owned UTF-8 variant; free the result with `dm_ohos_string_free`.
+            ///
+            /// # Safety
+            /// `handle` must be a live runtime handle (or null).
+            #[no_mangle]
+            pub unsafe extern "C" fn $name(handle: *const c_void) -> DmOhosOwnedString {
+                owned_json($empty, || unsafe {
+                    runtime_ref(handle).map_or_else(|| $empty.to_owned(), OhosRuntime::$method)
+                })
             }
         )*
     };
@@ -633,6 +717,11 @@ rt_buf_json_fn!(
     "{}".to_owned(),
     touchbar_state_json
 );
+rt_owned_json_fn!(
+    dm_ohos_rt_touchbar_state_json_owned,
+    "{}",
+    touchbar_state_json
+);
 
 /// # Safety
 /// `handle` must be live and `utf8` valid for `len` bytes.
@@ -689,9 +778,36 @@ pub unsafe extern "C" fn dm_ohos_rt_set_clipboard_callback(
     }));
 }
 
-rt_buf_json_fn!(
-    dm_ohos_rt_take_clipboard_text,
-    String::new(),
+/// Legacy buffer-fill clipboard dequeue helper.
+///
+/// Does NOT dequeue when `out_buf` is null or `out_cap == 0`; returns the front
+/// item's UTF-8 byte length instead. Prefer [`dm_ohos_rt_take_clipboard_text_owned`]
+/// for atomic single-call dequeue.
+///
+/// # Safety
+/// `handle` must be live; `out_buf` writable for `out_cap` bytes when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn dm_ohos_rt_take_clipboard_text(
+    handle: *const c_void,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> usize {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(rt) = runtime_ref(handle) else {
+            return 0;
+        };
+        if out_buf.is_null() || out_cap == 0 {
+            return rt.peek_clipboard_text_len();
+        }
+        let text = rt.take_clipboard_text();
+        write_utf8_to_buf(&text, out_buf, out_cap)
+    }))
+    .unwrap_or(0)
+}
+
+rt_owned_json_fn!(
+    dm_ohos_rt_take_clipboard_text_owned,
+    "",
     take_clipboard_text
 );
 
@@ -715,11 +831,15 @@ pub unsafe extern "C" fn dm_ohos_rt_start_mic_capture(
             1 => true,
             _ => rt.is_native_mic_aec_ns_enabled(),
         };
-        rt.set_native_mic_aec_enabled(aec);
-        let started = rt.start_native_mic(48_000, 1, aec, false);
+        let is_hot_standby = expected_session_gen == 0
+            && expected_request_gen == 0
+            && rt.is_mic_hot_standby_requested();
+        let started = rt.start_native_mic(48_000, 1, aec, is_hot_standby);
         if started {
-            rt.set_mic_capture_gate(true, expected_session_gen, expected_request_gen);
-        } else {
+            if !is_hot_standby {
+                rt.set_mic_capture_gate(true, expected_session_gen, expected_request_gen);
+            }
+        } else if !is_hot_standby {
             rt.report_mic_permission_denied();
         }
         started
@@ -742,16 +862,7 @@ pub unsafe extern "C" fn dm_ohos_rt_set_mic_aec_enabled(
     enabled: bool,
 ) -> bool {
     catch_unwind(AssertUnwindSafe(|| unsafe {
-        let Some(rt) = runtime_ref(handle) else {
-            return false;
-        };
-        let was_running = rt.is_native_mic_running();
-        let was_muted = rt.is_native_mic_local_muted();
-        rt.set_native_mic_aec_enabled(enabled);
-        if was_running {
-            return rt.start_native_mic(48_000, 1, enabled, was_muted);
-        }
-        true
+        runtime_ref(handle).is_some_and(|rt| rt.set_native_mic_aec_enabled(enabled))
     }))
     .unwrap_or(false)
 }
@@ -784,6 +895,7 @@ rt_mut_unit_bool_fn!(
 );
 
 rt_buf_json_fn!(dm_ohos_rt_snapshot_json, "{}".to_owned(), snapshot_json);
+rt_owned_json_fn!(dm_ohos_rt_snapshot_json_owned, "{}", snapshot_json);
 
 /// # Safety
 /// `extra_ifaces_json` may be null; `out_buf` writable for `out_cap` bytes.
@@ -799,6 +911,21 @@ pub unsafe extern "C" fn dm_ohos_lan_discover_json(
     }
 }
 
+/// Single-call owned UTF-8 LAN discovery; executes discovery exactly once.
+///
+/// # Safety
+/// `extra_ifaces_json` may be null or a valid C string.
+#[no_mangle]
+pub unsafe extern "C" fn dm_ohos_lan_discover_json_owned(
+    timeout_ms: u32,
+    extra_ifaces_json: *const c_char,
+) -> DmOhosOwnedString {
+    owned_json("[]", || {
+        let extra = unsafe { cstr_string(extra_ifaces_json) };
+        discover_lan_hosts_with_ifaces_json(timeout_ms, &extra, false)
+    })
+}
+
 /// # Safety
 /// `host_ip` must be a valid C string; `out_buf` writable for `out_cap` bytes.
 #[no_mangle]
@@ -812,6 +939,22 @@ pub unsafe extern "C" fn dm_ohos_lan_probe_json(
     unsafe { (api().probe_lan_host_json)(host_ip, tcp_port, timeout_ms, false, out_buf, out_cap) }
 }
 
+/// Single-call owned UTF-8 LAN host probe; executes probe exactly once.
+///
+/// # Safety
+/// `host_ip` may be null or a valid C string.
+#[no_mangle]
+pub unsafe extern "C" fn dm_ohos_lan_probe_json_owned(
+    host_ip: *const c_char,
+    tcp_port: u16,
+    timeout_ms: u32,
+) -> DmOhosOwnedString {
+    owned_json("[]", || {
+        let ip = unsafe { cstr_string(host_ip) };
+        probe_lan_host_json(&ip, tcp_port, timeout_ms, false)
+    })
+}
+
 /// # Safety
 /// `trust_store_path` must be a valid C string; `out_buf` writable for `out_cap` bytes.
 #[no_mangle]
@@ -821,6 +964,20 @@ pub unsafe extern "C" fn dm_ohos_lan_trusted_hosts_json(
     out_cap: usize,
 ) -> usize {
     unsafe { (api().get_lan_trusted_hosts_json)(trust_store_path, out_buf, out_cap) }
+}
+
+/// Single-call owned UTF-8 trusted host listing.
+///
+/// # Safety
+/// `trust_store_path` may be null or a valid C string.
+#[no_mangle]
+pub unsafe extern "C" fn dm_ohos_lan_trusted_hosts_json_owned(
+    trust_store_path: *const c_char,
+) -> DmOhosOwnedString {
+    owned_json("[]", || {
+        let path = unsafe { cstr_string(trust_store_path) };
+        get_lan_trusted_hosts_json(&path)
+    })
 }
 
 /// # Safety
@@ -845,6 +1002,20 @@ pub unsafe extern "C" fn dm_ohos_lan_parse_pairing_uri(
     out_cap: usize,
 ) -> usize {
     unsafe { (api().parse_lan_pairing_uri)(uri, out_buf, out_cap) }
+}
+
+/// Single-call owned UTF-8 pairing URI parser.
+///
+/// # Safety
+/// `uri` may be null or a valid C string.
+#[no_mangle]
+pub unsafe extern "C" fn dm_ohos_lan_parse_pairing_uri_owned(
+    uri: *const c_char,
+) -> DmOhosOwnedString {
+    owned_json(r#"{"valid":false,"error":"invalid_arg"}"#, || {
+        let u = unsafe { cstr_string(uri) };
+        parse_lan_pairing_uri_json(&u)
+    })
 }
 
 // --- Minimal zero-dependency JSON field reader for `startLan` config objects ---
@@ -1069,6 +1240,299 @@ mod tests {
                 rt.snapshot_json()
             );
             assert!(dm_ohos_rt_stop_mic_capture(handle));
+            dm_ohos_runtime_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn hot_standby_start_mic_capture_starts_muted_and_aec_noop_preserves_running() {
+        let handle = dm_ohos_runtime_create();
+        assert!(!handle.is_null());
+        unsafe {
+            assert!(!dm_ohos_rt_set_mic_aec_enabled(ptr::null(), true));
+
+            assert!(dm_ohos_rt_request_mic_hot_standby(handle, true));
+            assert!(dm_ohos_rt_start_mic_capture(handle, 0, 0, 1));
+            let rt = runtime_ref(handle).expect("live runtime");
+            assert!(rt.is_native_mic_running());
+            assert!(
+                rt.is_native_mic_local_muted(),
+                "hot-standby capture must start locally muted"
+            );
+            assert!(rt.is_native_mic_aec_ns_enabled());
+
+            // No-op AEC toggle returns true without stopping/unmuting.
+            assert!(dm_ohos_rt_set_mic_aec_enabled(handle, true));
+            assert!(rt.is_native_mic_running());
+            assert!(rt.is_native_mic_local_muted());
+
+            assert!(dm_ohos_rt_request_mic_hot_standby(handle, false));
+            assert!(!rt.is_mic_hot_standby_requested());
+            assert!(dm_ohos_rt_stop_mic_capture(handle));
+            assert!(!rt.is_native_mic_running());
+            dm_ohos_runtime_destroy(handle);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owned_string_clipboard_and_legacy_probe_do_not_lose_items() {
+        use deskmate_mobile_engine::SystemMonotonicClock;
+        use deskmate_protocol::host_session::HostSession;
+        use deskmate_protocol::io::{ByteIo, IoResult};
+        use deskmate_protocol::protocol::{
+            CapabilitySet, DisplayResolution, HostCapabilities, PixelFormat, VideoEncoder,
+            K_INPUT_CAP_CLIPBOARD_SYNC,
+        };
+        use deskmate_protocol::session::{HostSessionConfig, NoopHostBoundary, SessionState};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        const AF_UNIX: c_int = 1;
+        const SOCK_STREAM: c_int = 1;
+        const F_GETFL: c_int = 3;
+        const F_SETFL: c_int = 4;
+        #[cfg(any(target_os = "linux", target_os = "android", target_env = "ohos"))]
+        const O_NONBLOCK: c_int = 0x800;
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_env = "ohos")))]
+        const O_NONBLOCK: c_int = 0x0004;
+        #[cfg(any(target_os = "linux", target_os = "android", target_env = "ohos"))]
+        const EAGAIN: i32 = 11;
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_env = "ohos")))]
+        const EAGAIN: i32 = 35;
+
+        extern "C" {
+            fn socketpair(
+                domain: c_int,
+                sock_type: c_int,
+                protocol: c_int,
+                sv: *mut c_int,
+            ) -> c_int;
+            fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+            fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+            fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+            fn close(fd: c_int) -> c_int;
+        }
+
+        struct NonBlockFd(c_int);
+        impl ByteIo for NonBlockFd {
+            fn read(&mut self, dst: &mut [u8]) -> IoResult {
+                let n = unsafe { read(self.0, dst.as_mut_ptr().cast(), dst.len()) };
+                if n > 0 {
+                    IoResult::ok(n as usize)
+                } else if n == 0 {
+                    IoResult::closed()
+                } else if std::io::Error::last_os_error().raw_os_error() == Some(EAGAIN) {
+                    IoResult::would_block()
+                } else {
+                    IoResult::error()
+                }
+            }
+            fn write(&mut self, src: &[u8]) -> IoResult {
+                let n = unsafe { write(self.0, src.as_ptr().cast(), src.len()) };
+                if n >= 0 {
+                    IoResult::ok(n as usize)
+                } else if std::io::Error::last_os_error().raw_os_error() == Some(EAGAIN) {
+                    IoResult::would_block()
+                } else {
+                    IoResult::error()
+                }
+            }
+        }
+
+        let mut fds = [-1 as c_int; 2];
+        assert_eq!(
+            unsafe { socketpair(AF_UNIX, SOCK_STREAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        for &fd in &fds {
+            unsafe {
+                let flags = fcntl(fd, F_GETFL, 0 as c_int);
+                if flags >= 0 {
+                    let _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+                }
+            }
+        }
+        let (host_fd, device_fd) = (fds[0], fds[1]);
+
+        let handle = dm_ohos_runtime_create();
+        assert!(!handle.is_null());
+
+        let msg1 = "DeskMate 剪贴板第一条";
+        let msg2 = "Second clipboard entry";
+        let stop_host = Arc::new(AtomicBool::new(false));
+        let stop_host_bg = Arc::clone(&stop_host);
+        let sent_flag = Arc::new(AtomicBool::new(false));
+        let sent_flag_bg = Arc::clone(&sent_flag);
+
+        let host_thread = thread::spawn(move || {
+            let mut host = HostSession::new(
+                NonBlockFd(host_fd),
+                SystemMonotonicClock::new(),
+                HostSessionConfig {
+                    capabilities: CapabilitySet {
+                        encoders: vec![VideoEncoder::H264],
+                        pixel_formats: vec![PixelFormat::Nv12],
+                        resolutions: vec![DisplayResolution {
+                            width: 1920,
+                            height: 1200,
+                            refresh_hz: 60,
+                        }],
+                    },
+                    video_stream_id: 0x2233_4455,
+                    host_capabilities: HostCapabilities {
+                        input_capabilities: K_INPUT_CAP_CLIPBOARD_SYNC,
+                        ..HostCapabilities::default()
+                    },
+                    ..HostSessionConfig::default()
+                },
+                NoopHostBoundary,
+            );
+            host.start();
+            let mut sent = false;
+            while !stop_host_bg.load(Ordering::Acquire) {
+                host.pump();
+                if host.state() == SessionState::Streaming && !sent {
+                    let _ = host.send_video_frame(&[0xde, 0xad, 0xbe, 0xef], 1_234, true);
+                    let _ = host.send_clipboard_text(msg1);
+                    let _ = host.send_clipboard_text(msg2);
+                    sent = true;
+                    sent_flag_bg.store(true, Ordering::Release);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            unsafe {
+                let _ = close(host_fd);
+            }
+        });
+
+        unsafe {
+            // Freeing empty/null owned strings is a safe no-op.
+            dm_ohos_string_free(DmOhosOwnedString::empty());
+            dm_ohos_string_free(DmOhosOwnedString {
+                ptr: ptr::null_mut(),
+                len: 12,
+                cap: 12,
+            });
+
+            let seen_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen_ptr = Arc::as_ptr(&seen_count) as *mut c_void;
+            unsafe extern "C" fn count_cb(user_data: *mut c_void, _utf8: *const u8, _len: usize) {
+                let counter = unsafe { &*(user_data.cast::<std::sync::atomic::AtomicUsize>()) };
+                counter.fetch_add(1, Ordering::AcqRel);
+            }
+            dm_ohos_rt_set_clipboard_callback(handle, Some(count_cb), seen_ptr);
+            assert!(dm_ohos_rt_start_usb(handle, device_fd));
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while seen_count.load(Ordering::Acquire) < 2 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(sent_flag.load(Ordering::Acquire));
+            assert_eq!(seen_count.load(Ordering::Acquire), 2);
+
+            // Legacy null/0 probe MUST NOT dequeue msg1 (repeated calls return exact same length).
+            assert_eq!(
+                dm_ohos_rt_take_clipboard_text(handle, ptr::null_mut(), 0),
+                msg1.len()
+            );
+            assert_eq!(
+                dm_ohos_rt_take_clipboard_text(handle, ptr::null_mut(), 0),
+                msg1.len()
+            );
+
+            // Single-call owned dequeue returns msg1 intact without losing it.
+            let owned1 = dm_ohos_rt_take_clipboard_text_owned(handle);
+            assert!(!owned1.ptr.is_null());
+            let got1 = std::str::from_utf8(std::slice::from_raw_parts(
+                owned1.ptr.cast::<u8>(),
+                owned1.len,
+            ))
+            .unwrap()
+            .to_owned();
+            dm_ohos_string_free(owned1);
+            assert_eq!(got1, msg1);
+
+            // Legacy two-step probe + fill now sees msg2 and returns it intact.
+            let len2 = dm_ohos_rt_take_clipboard_text(handle, ptr::null_mut(), 0);
+            assert_eq!(len2, msg2.len());
+            let mut buf = vec![0 as c_char; len2 + 1];
+            let written2 = dm_ohos_rt_take_clipboard_text(handle, buf.as_mut_ptr(), buf.len());
+            assert_eq!(written2, msg2.len());
+            assert_eq!(CStr::from_ptr(buf.as_ptr()).to_str().unwrap(), msg2);
+
+            // Queue is now empty.
+            let empty_owned = dm_ohos_rt_take_clipboard_text_owned(handle);
+            assert!(empty_owned.ptr.is_null());
+            assert_eq!(empty_owned.len, 0);
+            dm_ohos_string_free(empty_owned);
+
+            dm_ohos_rt_set_clipboard_callback(handle, None, ptr::null_mut());
+            stop_host.store(true, Ordering::Release);
+            let _ = dm_ohos_rt_stop_session(handle);
+            dm_ohos_runtime_destroy(handle);
+        }
+        let _ = host_thread.join();
+    }
+
+    #[test]
+    fn owned_string_json_helpers_return_complete_utf8_and_handle_nulls() {
+        let handle = dm_ohos_runtime_create();
+        assert!(!handle.is_null());
+        unsafe {
+            let take_str = |s: DmOhosOwnedString| -> String {
+                if s.ptr.is_null() {
+                    dm_ohos_string_free(s);
+                    return String::new();
+                }
+                let out =
+                    std::str::from_utf8(std::slice::from_raw_parts(s.ptr.cast::<u8>(), s.len))
+                        .expect("valid utf8")
+                        .to_owned();
+                dm_ohos_string_free(s);
+                out
+            };
+
+            dm_ohos_rt_set_preferred_codec(handle, c"hevc".as_ptr());
+            let snap = take_str(dm_ohos_rt_snapshot_json_owned(handle));
+            assert!(snap.starts_with('{') && snap.ends_with('}'));
+            assert!(snap.contains("\"preferredCodec\":\"hevc\""));
+
+            let null_snap = take_str(dm_ohos_rt_snapshot_json_owned(ptr::null()));
+            assert_eq!(null_snap, "{}");
+
+            let tb = take_str(dm_ohos_rt_touchbar_state_json_owned(handle));
+            assert!(tb.starts_with('{') && tb.ends_with('}'));
+            let null_tb = take_str(dm_ohos_rt_touchbar_state_json_owned(ptr::null()));
+            assert_eq!(null_tb, "{}");
+
+            let discover = take_str(dm_ohos_lan_discover_json_owned(1, ptr::null()));
+            assert!(discover.starts_with('[') && discover.ends_with(']'));
+
+            let probe = take_str(dm_ohos_lan_probe_json_owned(
+                c"8.8.8.8".as_ptr(),
+                19820,
+                150,
+            ));
+            assert_eq!(probe, "[]");
+
+            let trusted = take_str(dm_ohos_lan_trusted_hosts_json_owned(ptr::null()));
+            assert_eq!(trusted, "[]");
+
+            let fp = "0123456789abcdef";
+            let tok = "00112233445566778899aabbccddeeff";
+            let uri = CString::new(format!(
+                "deskmate://pair?v=2&ip=192.168.1.42&port=19999&fp={fp}&tok={tok}&name=DeskMate%20Mac"
+            ))
+            .unwrap();
+            let parsed = take_str(dm_ohos_lan_parse_pairing_uri_owned(uri.as_ptr()));
+            assert!(parsed.contains("\"valid\":true"));
+            assert!(parsed.contains("\"hostIp\":\"192.168.1.42\""));
+            assert!(parsed.contains("\"tcpPort\":19999"));
+
+            let invalid_uri = take_str(dm_ohos_lan_parse_pairing_uri_owned(ptr::null()));
+            assert!(invalid_uri.contains("\"valid\":false"));
+
             dm_ohos_runtime_destroy(handle);
         }
     }

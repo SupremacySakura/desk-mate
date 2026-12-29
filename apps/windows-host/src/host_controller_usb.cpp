@@ -1529,7 +1529,11 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
           !screen_locked_.load(std::memory_order_acquire) &&
           !ch->session->is_lan_silenced()) {
         for (const auto& clip : clip_batch) {
-          handle_remote_clipboard_text(clip.text);
+          if (handle_remote_clipboard_text(clip.text) ==
+              ClipboardWriteResult::Failed) {
+            append_log("[link " + std::to_string(ch->link_id) +
+                       "] 写入远端剪贴板失败，已保留本地剪贴板内容");
+          }
         }
       }
 
@@ -1619,11 +1623,26 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
           std::lock_guard mic_lock(mic_owner_mutex_);
           ch->mic_muted.store(true, std::memory_order_release);
           ch->mic_rms_level.store(0.0F, std::memory_order_release);
-          if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
-            virtual_mic_.silence();
+          const std::uint64_t ch_gen =
+              ch->mic_owner_gen.load(std::memory_order_acquire);
+          if (active_mic_link_id_.load(std::memory_order_acquire) ==
+                  ch->link_id &&
+              ch_gen == mic_owner_gen_) {
+            (void)virtual_mic_.set_owner_muted(ch->link_id, ch_gen, true,
+                                               /*clear_ring=*/true);
           }
         } else if (msg.command == deskmate::protocol::MicControlCommand::Unmute) {
+          std::lock_guard mic_lock(mic_owner_mutex_);
           ch->mic_muted.store(false, std::memory_order_release);
+          const std::uint64_t ch_gen =
+              ch->mic_owner_gen.load(std::memory_order_acquire);
+          if (active_mic_link_id_.load(std::memory_order_acquire) ==
+                  ch->link_id &&
+              ch->mic_enabled.load(std::memory_order_acquire) &&
+              ch_gen == mic_owner_gen_) {
+            (void)virtual_mic_.set_owner_muted(ch->link_id, ch_gen, false,
+                                               /*clear_ring=*/false);
+          }
         } else if (msg.command == deskmate::protocol::MicControlCommand::Stop) {
           release_mic_ownership_for_link(ch);
         } else if (msg.command ==
@@ -1635,21 +1654,44 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         }
       }
 
+      const std::uint64_t expected_mic_gen =
+          ch->mic_owner_gen.load(std::memory_order_acquire);
       const auto uplink_audio = ch->session->take_uplink_audio_frames();
       if (!uplink_audio.empty()) {
         const bool is_active_mic =
+            expected_mic_gen != 0 &&
             ch->mic_enabled.load(std::memory_order_acquire) &&
-            active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id;
+            active_mic_link_id_.load(std::memory_order_acquire) ==
+                ch->link_id &&
+            ch->mic_owner_gen.load(std::memory_order_acquire) ==
+                expected_mic_gen;
         if (is_active_mic) {
           const bool muted = ch->mic_muted.load(std::memory_order_acquire);
           float latest_rms = ch->mic_rms_level.load(std::memory_order_acquire);
+          bool wrote_any = false;
+          bool dropped = false;
           for (const auto& frame : uplink_audio) {
-            const float frame_rms = virtual_mic_.write_pcm_s16(
-                frame.frame.data.data(), frame.frame.data.size(),
-                frame.frame.channels, muted);
-            latest_rms = muted ? 0.0F : (latest_rms * 0.55F + frame_rms * 0.45F);
+            float frame_rms = 0.0F;
+            if (!virtual_mic_.write_pcm_s16_if_owner(
+                    ch->link_id, expected_mic_gen, frame.frame.data.data(),
+                    frame.frame.data.size(), frame.frame.channels, muted,
+                    &frame_rms)) {
+              dropped = true;
+              break;
+            }
+            wrote_any = true;
+            latest_rms =
+                muted ? 0.0F : (latest_rms * 0.55F + frame_rms * 0.45F);
           }
-          ch->mic_rms_level.store(latest_rms, std::memory_order_release);
+          if (wrote_any && !dropped &&
+              ch->mic_enabled.load(std::memory_order_acquire) &&
+              ch->mic_owner_gen.load(std::memory_order_acquire) ==
+                  expected_mic_gen) {
+            ch->mic_rms_level.store(
+                ch->mic_muted.load(std::memory_order_acquire) ? 0.0F
+                                                              : latest_rms,
+                std::memory_order_release);
+          }
         }
       }
 

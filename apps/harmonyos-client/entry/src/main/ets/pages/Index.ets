@@ -352,6 +352,10 @@ struct Index {
   @State private keyboardLaunchLayoutToken: number = 0;
   @State private displayPenActive: boolean = false;
   private vibeMicStandbyRequested: boolean = false;
+  private vibeMicStandbyActive: boolean = false;
+  private vibeMicStandbyStartInFlight: boolean = false;
+  private vibeMicStandbyFailed: boolean = false;
+  private vibeMicStandbyToken: number = 0;
   private vibeMicStandbyPausedForBackground: boolean = false;
   private audioDownlinkActive: boolean = false;
   private micGate: MicSessionGate = new MicSessionGate();
@@ -538,8 +542,10 @@ struct Index {
         this.activePixelFormat = '';
         this.hdrFallback8Bit = false;
         this.micGate.onDisconnect();
+        this.teardownNativeMicForDisconnect();
         this.micActive = false;
         this.micMuted = false;
+        this.micHostAck = false;
         this.audioDownlinkActive = false;
         this.micEchoHintShownThisSession = false;
         this.displayTouchRouter.clearCanvasTouch();
@@ -1562,8 +1568,10 @@ struct Index {
             parsed.session === 'error') {
           this.defaultConnectModeController.resetSession();
           this.micGate.onDisconnect();
+          this.teardownNativeMicForDisconnect();
           this.micActive = false;
           this.micMuted = false;
+          this.micHostAck = false;
           this.frameReady = false;
           this.fps = 0;
           this.rxFps = 0;
@@ -1600,7 +1608,11 @@ struct Index {
         this.micDriverUnavailable = parsed.micDriverUnavailable === true;
         this.micHostAck = parsed.micHostAck === true;
         this.audioDownlinkActive = parsed.audioActive === true;
-        if (this.vibeMicStandbyPausedForBackground &&
+        if ((this.vibeMicStandbyPausedForBackground ||
+             (this.vibeMicStandbyRequested &&
+              !this.vibeMicStandbyActive &&
+              !this.vibeMicStandbyStartInFlight &&
+              !this.vibeMicStandbyFailed)) &&
             this.appInForeground &&
             this.keyboardLayoutMode === 'vibe' &&
             parsed.session === 'streaming') {
@@ -1682,6 +1694,7 @@ struct Index {
         this.displayTransition.clear();
         this.syncDisplayTransitionUi();
         this.micGate.onDisconnect();
+        this.teardownNativeMicForDisconnect();
         this.frameReady = false;
         this.hostSupportsCanvasNativeTouch = false;
         this.hostSupportsClipboardSync = false;
@@ -1998,6 +2011,7 @@ struct Index {
   aboutToDisappear(): void {
     this.isDisappeared = true;
     this.micGate.onDisconnect();
+    this.teardownNativeMicForDisconnect();
     this.clearAutoRotateTimer();
     this.clearDisplayGestureGateTimer();
     this.clearDisplayGestureToastTimer();
@@ -2385,17 +2399,34 @@ struct Index {
   private onAppForegroundChanged(): void {
     if (!this.appInForeground) {
       this.micGate.onTrueBackground();
-      if (this.vibeMicStandbyRequested) {
-        this.vibeMicStandbyRequested = false;
+      this.vibeMicStandbyToken += 1;
+      this.vibeMicStandbyFailed = false;
+      const hadStandby: boolean = this.vibeMicStandbyRequested || this.vibeMicStandbyActive;
+      this.vibeMicStandbyRequested = false;
+      this.vibeMicStandbyActive = false;
+      if (hadStandby) {
         if (!this.micDriverUnavailable) {
           this.vibeMicStandbyPausedForBackground = true;
           try {
+            native.setMicLocalMuted(true);
+            native.stopMicCapture();
             native.requestMicHotStandby(false);
           } catch (_err) {
             // Guard older native binary.
           }
         } else {
           this.vibeMicStandbyPausedForBackground = false;
+          try {
+            native.stopMicCapture();
+          } catch (_err) {
+            // Guard older native binary.
+          }
+        }
+      } else {
+        try {
+          native.stopMicCapture();
+        } catch (_err) {
+          // Guard older native binary.
         }
       }
       this.micActive = false;
@@ -2408,6 +2439,7 @@ struct Index {
       return;
     }
     this.micGate.onForeground();
+    this.vibeMicStandbyFailed = false;
     if (!this.isDisappeared) {
       if (this.page === 'home') {
         this.refreshLanHosts();
@@ -2440,6 +2472,30 @@ struct Index {
     }
   }
 
+  private snapshotMicHotStandby(): boolean {
+    return /"micHotStandby"\s*:\s*true/.test(this.latestEngineJson);
+  }
+
+  private teardownNativeMicForDisconnect(): void {
+    this.vibeMicStandbyToken += 1;
+    const hadStandby: boolean =
+      this.vibeMicStandbyRequested ||
+      this.vibeMicStandbyActive ||
+      this.vibeMicStandbyPausedForBackground;
+    this.vibeMicStandbyRequested = false;
+    this.vibeMicStandbyActive = false;
+    this.vibeMicStandbyFailed = false;
+    this.vibeMicStandbyPausedForBackground = false;
+    try {
+      native.stopMicCapture();
+      if (hadStandby) {
+        native.requestMicHotStandby(false);
+      }
+    } catch (_err) {
+      // Guard older native binary.
+    }
+  }
+
   private evaluateMicGate(parsed: EngineSnapshot | undefined): void {
     if (parsed === undefined || this.isDisappeared) {
       return;
@@ -2452,6 +2508,39 @@ struct Index {
     const requestGen: number = parsed.micRequestGen || 0;
     if (!micRequested || parsed.micDriverUnavailable === true) {
       this.micGate.onHostStop();
+      if (parsed.micDriverUnavailable === true) {
+        this.vibeMicStandbyToken += 1;
+        this.vibeMicStandbyActive = false;
+        this.vibeMicStandbyRequested = false;
+        this.vibeMicStandbyPausedForBackground = false;
+        if (micActive || this.micActive) {
+          try {
+            native.stopMicCapture();
+          } catch (_err) {
+            // Guard older native binary.
+          }
+        }
+        this.micActive = false;
+        this.micMuted = false;
+        this.micHostAck = false;
+      } else if (!this.snapshotMicHotStandby() && !this.vibeMicStandbyStartInFlight) {
+        if (this.vibeMicStandbyActive) {
+          this.vibeMicStandbyActive = false;
+          if (!micActive) {
+            this.vibeMicStandbyRequested = false;
+          }
+        }
+        if (micActive && !this.vibeMicStandbyRequested) {
+          try {
+            native.stopMicCapture();
+          } catch (_err) {
+            // Guard older native binary.
+          }
+          this.micActive = false;
+          this.micMuted = false;
+          this.micHostAck = false;
+        }
+      }
       return;
     }
     const token: MicPermissionToken | undefined = this.micGate.beginPermissionRequestIfNeeded(
@@ -2508,8 +2597,20 @@ struct Index {
       if (!stillValid) {
         // Request became stale (host Stop, disconnect, background, or newer
         // generation arrived while the permission dialog was open).
-        this.micActive = latest?.micActive === true;
-        this.micMuted = latest?.micMuted === true;
+        if (latest?.micRequested !== true && !this.vibeMicStandbyActive && !this.vibeMicStandbyStartInFlight) {
+          if (latest?.micActive === true) {
+            try {
+              native.stopMicCapture();
+            } catch (_err) {
+              // Guard older native binary.
+            }
+          }
+          this.micActive = false;
+          this.micMuted = false;
+        } else {
+          this.micActive = latest?.micActive === true;
+          this.micMuted = latest?.micMuted === true;
+        }
         return;
       }
       const granted: boolean = result.authResults !== undefined && result.authResults.length > 0 && result.authResults[0] === 0;
@@ -2575,8 +2676,13 @@ struct Index {
   private handleRequestVibeMicStandby(enabled: boolean): void {
     this.vibeMicStandbyRequested = enabled;
     if (!enabled) {
+      this.vibeMicStandbyToken += 1;
+      this.vibeMicStandbyActive = false;
+      this.vibeMicStandbyFailed = false;
       this.vibeMicStandbyPausedForBackground = false;
       try {
+        native.setMicLocalMuted(true);
+        native.stopMicCapture();
         native.requestMicHotStandby(false);
       } catch (_err) {
         // Older native binary guard.
@@ -2590,15 +2696,123 @@ struct Index {
     if (this.link.state !== 'connected' || !this.appInForeground || this.micDriverUnavailable) {
       return;
     }
+    this.vibeMicStandbyFailed = false;
+    this.latestEngineJson = native.snapshotJson();
+    const parsed: EngineSnapshot | undefined = this.parseEngine();
+    if (parsed === undefined || parsed.session !== 'streaming' || parsed.micDriverUnavailable === true) {
+      return;
+    }
+    void this.startVibeMicStandbyPermissionAndCapture();
+  }
+
+  private async startVibeMicStandbyPermissionAndCapture(): Promise<void> {
+    if (this.isDisappeared || this.vibeMicStandbyStartInFlight || this.vibeMicStandbyActive) {
+      return;
+    }
+    this.vibeMicStandbyToken += 1;
+    const standbyToken: number = this.vibeMicStandbyToken;
+    this.vibeMicStandbyStartInFlight = true;
     try {
-      const ok: boolean = native.requestMicHotStandby(true);
-      if (ok) {
-        this.vibeMicStandbyPausedForBackground = false;
-        this.latestEngineJson = native.snapshotJson();
-        this.evaluateMicGate(this.parseEngine());
+      const ctx: common.UIAbilityContext | undefined = this.resolveAbilityContext();
+      if (ctx === undefined) {
+        if (standbyToken === this.vibeMicStandbyToken) {
+          this.vibeMicStandbyFailed = true;
+          this.showToast('手机麦克风启动失败，已切换为仅发听写热键');
+        }
+        return;
       }
+      const atManager: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
+      const result = await atManager.requestPermissionsFromUser(ctx, ['ohos.permission.MICROPHONE']);
+      if (this.isDisappeared || standbyToken !== this.vibeMicStandbyToken) {
+        return;
+      }
+      this.latestEngineJson = native.snapshotJson();
+      const latest: EngineSnapshot | undefined = this.parseEngine();
+      const eligible: boolean =
+        this.vibeMicStandbyRequested &&
+        this.appInForeground &&
+        this.link.state === 'connected' &&
+        this.page === 'keyboard' &&
+        this.keyboardLayoutMode === 'vibe' &&
+        parseVibeCodingConfigJson(this.vibeConfigJson).phoneMicEnabled &&
+        latest !== undefined &&
+        latest.session === 'streaming' &&
+        latest.micDriverUnavailable !== true;
+      if (!eligible) {
+        return;
+      }
+      const granted: boolean =
+        result.authResults !== undefined &&
+        result.authResults.length > 0 &&
+        result.authResults[0] === 0;
+      if (!granted) {
+        this.vibeMicStandbyFailed = true;
+        try {
+          native.requestMicHotStandby(false);
+        } catch (_err) {
+          // Older native binary guard.
+        }
+        this.micActive = false;
+        this.micMuted = false;
+        this.micHostAck = false;
+        this.showToast('未授予麦克风权限，已切换为仅发听写热键');
+        return;
+      }
+      // Stop any conflicting host-initiated capture before entering muted Vibe hot standby.
+      if (latest.micRequested === true || latest.micActive === true) {
+        this.micGate.onHostStop();
+        try {
+          native.stopMicCapture();
+        } catch (_err) {
+          // Older native binary guard.
+        }
+      }
+      const standbyOk: boolean = native.requestMicHotStandby(true);
+      if (!standbyOk) {
+        this.vibeMicStandbyFailed = true;
+        this.showToast('手机麦克风启动失败，已切换为仅发听写热键');
+        return;
+      }
+      const started: boolean = native.startMicCapture(0, 0, this.micAecEnabled);
+      if (!started) {
+        this.vibeMicStandbyFailed = true;
+        try {
+          native.requestMicHotStandby(false);
+        } catch (_err) {
+          // Older native binary guard.
+        }
+        this.micActive = false;
+        this.micMuted = false;
+        this.micHostAck = false;
+        this.showToast('手机麦克风启动失败，已切换为仅发听写热键');
+        return;
+      }
+      try {
+        native.setMicLocalMuted(true);
+      } catch (_err) {
+        // Defense in depth; startMicCapture already starts muted in standby.
+      }
+      this.vibeMicStandbyPausedForBackground = false;
+      this.vibeMicStandbyActive = true;
+      this.latestEngineJson = native.snapshotJson();
+      const afterStart: EngineSnapshot | undefined = this.parseEngine();
+      this.micActive = afterStart?.micActive === true;
+      this.micMuted = afterStart?.micMuted !== false;
+      this.micHostAck = afterStart?.micHostAck === true;
     } catch (_err) {
-      // Older native binary guard.
+      if (standbyToken === this.vibeMicStandbyToken) {
+        this.vibeMicStandbyFailed = true;
+        try {
+          native.requestMicHotStandby(false);
+        } catch (_innerErr) {
+          // Older native binary guard.
+        }
+        this.micActive = false;
+        this.micMuted = false;
+        this.micHostAck = false;
+      }
+    } finally {
+      this.vibeMicStandbyStartInFlight = false;
     }
   }
 

@@ -19,7 +19,7 @@ use gpui::{
     AnimationExt, App, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
     MouseButton, Pixels, Point, ScrollHandle, SharedString, Window, WindowControlArea,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -42,7 +42,7 @@ pub fn bind_main_window_keys(cx: &mut App) {
 }
 
 pub type WindowActionCallback = Rc<dyn Fn(&mut Window, &mut App)>;
-pub type BackendCommandCallback = Rc<dyn Fn(&str, &str)>;
+pub type BackendCommandCallback = Rc<dyn Fn(&str, &str) -> bool>;
 pub type ApplyLayoutCallback = Rc<dyn Fn(&deskmate_app::TopologyState)>;
 
 pub struct MainWindowCallbacks {
@@ -75,6 +75,7 @@ pub struct StudioMainWindow {
     diagnostics_refresh: DiagnosticsRefreshTracker,
     last_renaming_id: Option<String>,
     last_context_menu_open: bool,
+    lan_trust_persist_failed: Rc<Cell<bool>>,
 }
 
 impl Focusable for StudioMainWindow {
@@ -269,6 +270,7 @@ impl StudioMainWindow {
             diagnostics_refresh,
             last_renaming_id: None,
             last_context_menu_open: false,
+            lan_trust_persist_failed: Rc::new(Cell::new(false)),
         }
     }
 
@@ -590,6 +592,7 @@ impl Render for StudioMainWindow {
                 on_jump_to_item,
                 move |w, cx| on_perf_set(w, cx),
                 Rc::clone(&self.callbacks.on_exec_command),
+                Rc::clone(&self.lan_trust_persist_failed),
             )
             .into_any_element(),
         };
@@ -766,7 +769,7 @@ impl Render for StudioMainWindow {
                                         .tab_index(0)
                                         .focus_visible(|s| s.border_color(p.accent))
                                         .on_click(
-                                            move |_, _, _| elevate("uipi.elevated_restart", "{}"),
+                                            move |_, _, _| { elevate("uipi.elevated_restart", "{}"); },
                                         ),
                                     ),
                             ),

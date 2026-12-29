@@ -1241,4 +1241,20 @@ final class LanClientPolicy {
         }
         return !c.isEmpty() ? c : d;
     }
+
+    /**
+     * Returns true only when native trust-store persistence confirmed removal,
+     * so callers keep the host visible and retryable on persistence failure.
+     */
+    static boolean shouldFinalizeForgetLanHost(boolean persisted) {
+        return persisted;
+    }
+
+    static String forgetLanHostResultMessage(String hostName, boolean persisted) {
+        final String name = (hostName != null && !hostName.trim().isEmpty())
+            ? hostName.trim() : "该设备";
+        return persisted
+            ? "已遗忘「" + name + "」"
+            : "移除失败：无法写入信任记录，请重试";
+    }
 }

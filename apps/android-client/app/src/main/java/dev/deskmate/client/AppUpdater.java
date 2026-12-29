@@ -31,8 +31,6 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 
 import javax.net.ssl.HttpsURLConnection;
 
@@ -54,32 +52,58 @@ final class AppUpdater {
 
     private static WeakReference<AppUpdater> activeInstanceRef = new WeakReference<>(null);
 
+    @FunctionalInterface
+    interface ManifestFetcher {
+        String fetch(long taskId, String startUrl, String mirrorPrefix) throws Exception;
+    }
+
     private final Context appContext;
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
-        final Thread t = new Thread(r, "DeskMateUpdater");
-        t.setDaemon(true);
-        return t;
-    });
+    private final Handler mainHandler;
+    private final ExecutorService executor;
+    private final ManifestFetcher manifestFetcher;
 
     private final String currentVersionName;
     private final long currentVersionCode;
     private final Listener listener;
 
-    private final AtomicLong taskSeq = new AtomicLong(0L);
-    private final AtomicBoolean cancelled = new AtomicBoolean(false);
+    private final Object stateLock = new Object();
+    private long currentGeneration = 0L;
     private volatile HttpURLConnection activeConnection;
     private volatile UpdatePolicy.Snapshot snapshot = UpdatePolicy.Snapshot.idle();
     private volatile String configuredMirrorPrefix = "";
     private volatile boolean disposed;
 
     AppUpdater(Context context, String versionName, long versionCode, Listener listener) {
+        this(context, versionName, versionCode, listener,
+            new Handler(Looper.getMainLooper()),
+            Executors.newSingleThreadExecutor(r -> {
+                final Thread t = new Thread(r, "DeskMateUpdater");
+                t.setDaemon(true);
+                return t;
+            }),
+            null,
+            true);
+    }
+
+    AppUpdater(Context context, String versionName, long versionCode, Listener listener,
+               Handler mainHandler, ExecutorService executor, ManifestFetcher manifestFetcher) {
+        this(context, versionName, versionCode, listener, mainHandler, executor, manifestFetcher, false);
+    }
+
+    private AppUpdater(Context context, String versionName, long versionCode, Listener listener,
+                       Handler mainHandler, ExecutorService executor, ManifestFetcher manifestFetcher,
+                       boolean cleanupOnInit) {
         this.appContext = context.getApplicationContext();
         this.currentVersionName = versionName != null ? versionName : "0.0.0";
         this.currentVersionCode = Math.max(0L, versionCode);
         this.listener = listener;
+        this.mainHandler = mainHandler;
+        this.executor = executor;
+        this.manifestFetcher = manifestFetcher != null ? manifestFetcher : this::fetchManifestString;
         activeInstanceRef = new WeakReference<>(this);
-        cleanupCachedApksAsync();
+        if (cleanupOnInit) {
+            cleanupCachedApksAsync();
+        }
     }
 
     static void notifyPendingUserAction() {
@@ -105,97 +129,178 @@ final class AppUpdater {
     }
 
     void checkForUpdates(String mirrorPrefix, boolean silent) {
-        if (disposed) {
-            return;
-        }
-        final UpdatePolicy.Snapshot cur = snapshot;
-        if (cur.state == UpdatePolicy.State.CHECKING
-                || cur.state == UpdatePolicy.State.DOWNLOADING
-                || cur.state == UpdatePolicy.State.VERIFYING
-                || cur.state == UpdatePolicy.State.INSTALLING) {
-            return;
-        }
         final String normMirror = UpdatePolicy.normalizeMirrorPrefix(mirrorPrefix);
-        this.configuredMirrorPrefix = normMirror;
-        cancelled.set(false);
-        final long myTask = taskSeq.incrementAndGet();
-
-        publish(new UpdatePolicy.Snapshot(
+        final long myTask;
+        final UpdatePolicy.Snapshot initialSnapshot = new UpdatePolicy.Snapshot(
             UpdatePolicy.State.CHECKING, null, 0L, 0L, "",
-            silent ? "" : "正在检查更新…", silent, false, ""));
+            silent ? "" : "正在检查更新…", silent, false, "");
+        synchronized (stateLock) {
+            if (disposed) {
+                return;
+            }
+            final UpdatePolicy.Snapshot cur = snapshot;
+            if (cur.state == UpdatePolicy.State.CHECKING
+                    || cur.state == UpdatePolicy.State.DOWNLOADING
+                    || cur.state == UpdatePolicy.State.VERIFYING
+                    || cur.state == UpdatePolicy.State.INSTALLING) {
+                return;
+            }
+            this.configuredMirrorPrefix = normMirror;
+            myTask = ++currentGeneration;
+            this.snapshot = initialSnapshot;
+        }
+        postIfGenerationCurrent(myTask, initialSnapshot);
 
         executor.execute(() -> runCheckManifest(myTask, normMirror, silent));
     }
 
     void startDownloadAndInstall(String mirrorPrefix) {
-        if (disposed) {
+        final UpdatePolicy.Snapshot pre = snapshot;
+        if (disposed || pre.manifest == null || !pre.manifest.hasUpdate || !pre.manifest.hasArtifact || pre.isBusy()) {
             return;
         }
-        final UpdatePolicy.Snapshot cur = snapshot;
-        if (cur.manifest == null || !cur.manifest.hasUpdate || !cur.manifest.hasArtifact) {
-            return;
-        }
-        if (cur.isBusy()) {
-            return;
-        }
-        // If already verified and waiting for install permission, resume install directly.
-        if (cur.state == UpdatePolicy.State.AWAITING_PERMISSION
-                && !cur.pendingApkPath.isEmpty()) {
-            final File cached = new File(cur.pendingApkPath);
+        boolean canResumeInstall = false;
+        if (pre.state == UpdatePolicy.State.AWAITING_PERMISSION && !pre.pendingApkPath.isEmpty()) {
+            final File cached = new File(pre.pendingApkPath);
             if (cached.isFile() && cached.length() > 0L) {
-                if (canRequestPackageInstalls()) {
-                    proceedToInstallSession(cur.manifest, cached);
+                if (!canRequestPackageInstalls()) {
                     return;
                 }
-                return;
+                canResumeInstall = true;
             }
         }
         final String normMirror = UpdatePolicy.normalizeMirrorPrefix(mirrorPrefix);
-        this.configuredMirrorPrefix = normMirror;
-        cancelled.set(false);
-        final long myTask = taskSeq.incrementAndGet();
-        final UpdatePolicy.ManifestInfo manifest = cur.manifest;
+        final UpdatePolicy.ManifestInfo manifest;
+        final File resumeApk;
+        final long myTask;
+        final UpdatePolicy.Snapshot initialSnapshot;
+        synchronized (stateLock) {
+            if (disposed) {
+                return;
+            }
+            final UpdatePolicy.Snapshot cur = snapshot;
+            if (cur.manifest == null || !cur.manifest.hasUpdate || !cur.manifest.hasArtifact) {
+                return;
+            }
+            if (cur.isBusy()) {
+                return;
+            }
+            manifest = cur.manifest;
+            // If already verified and waiting for install permission, resume install directly.
+            if (canResumeInstall
+                    && cur.state == UpdatePolicy.State.AWAITING_PERMISSION
+                    && !cur.pendingApkPath.isEmpty()) {
+                final File cached = new File(cur.pendingApkPath);
+                if (cached.isFile() && cached.length() > 0L) {
+                    resumeApk = cached;
+                    myTask = ++currentGeneration;
+                    initialSnapshot = new UpdatePolicy.Snapshot(
+                        UpdatePolicy.State.INSTALLING, manifest,
+                        cached.length(), cached.length(), "",
+                        "正在准备系统安装器…", false, false, cached.getAbsolutePath());
+                    this.snapshot = initialSnapshot;
+                } else {
+                    resumeApk = null;
+                    this.configuredMirrorPrefix = normMirror;
+                    myTask = ++currentGeneration;
+                    initialSnapshot = new UpdatePolicy.Snapshot(
+                        UpdatePolicy.State.DOWNLOADING, manifest, 0L, manifest.size,
+                        "", "正在连接下载服务器…", false, false, "");
+                    this.snapshot = initialSnapshot;
+                }
+            } else {
+                resumeApk = null;
+                this.configuredMirrorPrefix = normMirror;
+                myTask = ++currentGeneration;
+                initialSnapshot = new UpdatePolicy.Snapshot(
+                    UpdatePolicy.State.DOWNLOADING, manifest, 0L, manifest.size,
+                    "", "正在连接下载服务器…", false, false, "");
+                this.snapshot = initialSnapshot;
+            }
+        }
+        postIfGenerationCurrent(myTask, initialSnapshot);
 
-        publish(new UpdatePolicy.Snapshot(
-            UpdatePolicy.State.DOWNLOADING, manifest, 0L, manifest.size,
-            "", "正在连接下载服务器…", false, false, ""));
-
-        executor.execute(() -> runDownloadVerifyAndInstall(myTask, manifest, normMirror));
+        if (resumeApk != null) {
+            submitInstallSession(myTask, manifest, resumeApk);
+        } else {
+            executor.execute(() -> runDownloadVerifyAndInstall(myTask, manifest, normMirror));
+        }
     }
 
     void onHostResumed() {
-        if (disposed) {
+        final UpdatePolicy.Snapshot pre = snapshot;
+        if (disposed
+                || pre.state != UpdatePolicy.State.AWAITING_PERMISSION
+                || pre.manifest == null
+                || pre.pendingApkPath.isEmpty()
+                || !canRequestPackageInstalls()) {
             return;
         }
-        final UpdatePolicy.Snapshot cur = snapshot;
-        if (cur.state == UpdatePolicy.State.AWAITING_PERMISSION
-                && cur.manifest != null
-                && !cur.pendingApkPath.isEmpty()
-                && canRequestPackageInstalls()) {
-            final File apkFile = new File(cur.pendingApkPath);
-            if (apkFile.isFile() && apkFile.length() == cur.manifest.size) {
-                proceedToInstallSession(cur.manifest, apkFile);
-            } else {
-                publish(new UpdatePolicy.Snapshot(
-                    UpdatePolicy.State.AVAILABLE, cur.manifest, 0L, cur.manifest.size,
-                    "", "权限已开启，请重新点击「立即更新」", false, false, ""));
+        final long myTask;
+        final UpdatePolicy.ManifestInfo manifest;
+        final File apkFile;
+        final UpdatePolicy.Snapshot next;
+        synchronized (stateLock) {
+            if (disposed) {
+                return;
             }
+            final UpdatePolicy.Snapshot cur = snapshot;
+            if (cur.state != UpdatePolicy.State.AWAITING_PERMISSION
+                    || cur.manifest == null
+                    || cur.pendingApkPath.isEmpty()) {
+                return;
+            }
+            manifest = cur.manifest;
+            final File candidate = new File(cur.pendingApkPath);
+            myTask = ++currentGeneration;
+            if (candidate.isFile() && candidate.length() == manifest.size) {
+                apkFile = candidate;
+                next = new UpdatePolicy.Snapshot(
+                    UpdatePolicy.State.INSTALLING, manifest,
+                    candidate.length(), candidate.length(), "",
+                    "正在准备系统安装器…", false, false, candidate.getAbsolutePath());
+            } else {
+                apkFile = null;
+                next = new UpdatePolicy.Snapshot(
+                    UpdatePolicy.State.AVAILABLE, manifest, 0L, manifest.size,
+                    "", "权限已开启，请重新点击「立即更新」", false, false, "");
+            }
+            this.snapshot = next;
+        }
+        postIfGenerationCurrent(myTask, next);
+        if (apkFile != null) {
+            submitInstallSession(myTask, manifest, apkFile);
         }
     }
 
     void cancel() {
-        taskSeq.incrementAndGet();
-        cancelled.set(true);
-        final HttpURLConnection conn = activeConnection;
-        activeConnection = null;
+        final HttpURLConnection conn;
+        final long cancelGen;
+        final UpdatePolicy.Snapshot cancelSnap;
+        final boolean shouldNotify;
+        synchronized (stateLock) {
+            cancelGen = ++currentGeneration;
+            conn = activeConnection;
+            activeConnection = null;
+            if (disposed) {
+                cancelSnap = null;
+                shouldNotify = false;
+            } else {
+                final UpdatePolicy.Snapshot cur = snapshot;
+                if (cur.manifest != null && cur.manifest.hasUpdate) {
+                    cancelSnap = new UpdatePolicy.Snapshot(
+                        UpdatePolicy.State.AVAILABLE, cur.manifest, 0L, cur.manifest.size,
+                        "", "已取消下载", false, false, "");
+                } else {
+                    cancelSnap = UpdatePolicy.Snapshot.idle();
+                }
+                this.snapshot = cancelSnap;
+                shouldNotify = true;
+            }
+        }
         disconnectAsync(conn);
-        final UpdatePolicy.Snapshot cur = snapshot;
-        if (cur.manifest != null && cur.manifest.hasUpdate) {
-            publish(new UpdatePolicy.Snapshot(
-                UpdatePolicy.State.AVAILABLE, cur.manifest, 0L, cur.manifest.size,
-                "", "已取消下载", false, false, ""));
-        } else {
-            publish(UpdatePolicy.Snapshot.idle());
+        if (shouldNotify) {
+            postIfGenerationCurrent(cancelGen, cancelSnap);
         }
         cleanupCachedApksAsync();
     }
@@ -224,11 +329,13 @@ final class AppUpdater {
     }
 
     void dispose() {
-        disposed = true;
-        taskSeq.incrementAndGet();
-        cancelled.set(true);
-        final HttpURLConnection conn = activeConnection;
-        activeConnection = null;
+        final HttpURLConnection conn;
+        synchronized (stateLock) {
+            disposed = true;
+            currentGeneration++;
+            conn = activeConnection;
+            activeConnection = null;
+        }
         disconnectAsync(conn);
         if (activeInstanceRef.get() == this) {
             activeInstanceRef.clear();
@@ -251,45 +358,79 @@ final class AppUpdater {
     }
 
     private void onPendingUserAction() {
-        final UpdatePolicy.Snapshot cur = snapshot;
-        publish(new UpdatePolicy.Snapshot(
-            UpdatePolicy.State.INSTALLING, cur.manifest,
-            cur.totalBytes, cur.totalBytes, "",
-            "请在系统弹窗中确认安装更新", false, false, cur.pendingApkPath));
+        final long gen;
+        final UpdatePolicy.Snapshot next;
+        synchronized (stateLock) {
+            if (disposed) {
+                return;
+            }
+            final UpdatePolicy.Snapshot cur = snapshot;
+            if (cur.state != UpdatePolicy.State.INSTALLING) {
+                return;
+            }
+            gen = currentGeneration;
+            next = new UpdatePolicy.Snapshot(
+                UpdatePolicy.State.INSTALLING, cur.manifest,
+                cur.totalBytes, cur.totalBytes, "",
+                "请在系统弹窗中确认安装更新", false, false, cur.pendingApkPath);
+            this.snapshot = next;
+        }
+        postIfGenerationCurrent(gen, next);
     }
 
     private void onInstallCallback(int status, String systemMessage) {
-        final UpdatePolicy.Snapshot cur = snapshot;
+        final long gen;
+        final UpdatePolicy.Snapshot next;
+        synchronized (stateLock) {
+            if (disposed) {
+                return;
+            }
+            final UpdatePolicy.Snapshot cur = snapshot;
+            gen = ++currentGeneration;
+            if (status == PackageInstaller.STATUS_SUCCESS) {
+                next = new UpdatePolicy.Snapshot(
+                    UpdatePolicy.State.UP_TO_DATE, cur.manifest,
+                    0L, 0L, "", "更新安装完成", false, false, "");
+            } else {
+                final String errMsg = UpdatePolicy.mapPackageInstallerStatusMessage(status, systemMessage);
+                final boolean sigMismatch = UpdatePolicy.isSignatureMismatchError(errMsg);
+                next = new UpdatePolicy.Snapshot(
+                    UpdatePolicy.State.FAILED, cur.manifest,
+                    0L, cur.manifest != null ? cur.manifest.size : 0L,
+                    errMsg, "", false, sigMismatch, "");
+            }
+            this.snapshot = next;
+        }
         if (status == PackageInstaller.STATUS_SUCCESS) {
             cleanupCachedApksAsync();
-            publish(new UpdatePolicy.Snapshot(
-                UpdatePolicy.State.UP_TO_DATE, cur.manifest,
-                0L, 0L, "", "更新安装完成", false, false, ""));
-            return;
         }
-        final String errMsg = UpdatePolicy.mapPackageInstallerStatusMessage(status, systemMessage);
-        final boolean sigMismatch = UpdatePolicy.isSignatureMismatchError(errMsg);
-        publish(new UpdatePolicy.Snapshot(
-            UpdatePolicy.State.FAILED, cur.manifest,
-            0L, cur.manifest != null ? cur.manifest.size : 0L,
-            errMsg, "", false, sigMismatch, ""));
+        postIfGenerationCurrent(gen, next);
     }
 
     private boolean isTaskActive(long taskId) {
-        return !disposed && !cancelled.get() && taskSeq.get() == taskId;
+        synchronized (stateLock) {
+            return isTaskActiveLocked(taskId);
+        }
+    }
+
+    private boolean isTaskActiveLocked(long taskId) {
+        return !disposed && taskId > 0L && currentGeneration == taskId;
     }
 
     private void runCheckManifest(long taskId, String mirrorPrefix, boolean silent) {
+        if (!isTaskActive(taskId)) {
+            return;
+        }
         String rawJson;
         try {
             final String targetUrl = applyMirror(UpdatePolicy.MANIFEST_URL, mirrorPrefix);
-            rawJson = fetchManifestString(taskId, targetUrl, mirrorPrefix);
+            rawJson = manifestFetcher.fetch(taskId, targetUrl, mirrorPrefix);
         } catch (Exception err) {
             if (!isTaskActive(taskId)) {
                 return;
             }
             final String msg = formatNetworkError("检查更新失败", err);
-            publishCheckFailure(msg, silent);
+            publishCheckFailure(taskId, msg, silent);
             return;
         }
         if (!isTaskActive(taskId)) {
@@ -301,7 +442,10 @@ final class AppUpdater {
             verifiedJson = NativeBridge.parseAndVerifyUpdateManifest(
                 rawJson, currentVersionName, UpdatePolicy.PLATFORM_KEY);
         } catch (Throwable err) {
-            publishCheckFailure("本地签名校验组件异常：" + err.getMessage(), silent);
+            publishCheckFailure(taskId, "本地签名校验组件异常：" + err.getMessage(), silent);
+            return;
+        }
+        if (!isTaskActive(taskId)) {
             return;
         }
 
@@ -309,7 +453,7 @@ final class AppUpdater {
             final JSONObject obj = new JSONObject(verifiedJson != null ? verifiedJson : "{}");
             if (!obj.optBoolean("ok", false)) {
                 final String err = obj.optString("error", "更新清单校验失败");
-                publishCheckFailure(err, silent);
+                publishCheckFailure(taskId, err, silent);
                 return;
             }
             final UpdatePolicy.ManifestInfo info = new UpdatePolicy.ManifestInfo(
@@ -326,35 +470,35 @@ final class AppUpdater {
                 obj.optBoolean("hasArtifact", false));
 
             if (!info.hasUpdate) {
-                publish(new UpdatePolicy.Snapshot(
+                publishForTask(taskId, new UpdatePolicy.Snapshot(
                     UpdatePolicy.State.UP_TO_DATE, info, 0L, 0L,
                     "", "当前已是最新版本（v" + currentVersionName + "）",
                     silent, false, ""));
                 return;
             }
             if (!info.hasArtifact) {
-                publish(new UpdatePolicy.Snapshot(
+                publishForTask(taskId, new UpdatePolicy.Snapshot(
                     UpdatePolicy.State.AVAILABLE, info, 0L, 0L,
                     "", "发现新版本 v" + info.version + "（该版本暂未发布 Android 安装包，可前往 Releases 查看）",
                     silent, false, ""));
                 return;
             }
-            publish(new UpdatePolicy.Snapshot(
+            publishForTask(taskId, new UpdatePolicy.Snapshot(
                 UpdatePolicy.State.AVAILABLE, info, 0L, info.size,
                 "", "发现新版本 v" + info.version,
                 silent, false, ""));
         } catch (Exception err) {
-            publishCheckFailure("解析更新清单结果失败", silent);
+            publishCheckFailure(taskId, "解析更新清单结果失败", silent);
         }
     }
 
-    private void publishCheckFailure(String errorMessage, boolean silent) {
+    private void publishCheckFailure(long taskId, String errorMessage, boolean silent) {
         if (silent) {
-            publish(new UpdatePolicy.Snapshot(
+            publishForTask(taskId, new UpdatePolicy.Snapshot(
                 UpdatePolicy.State.IDLE, null, 0L, 0L,
                 "", "自动检查暂未连上，可稍后手动重试", true, false, ""));
         } else {
-            publish(new UpdatePolicy.Snapshot(
+            publishForTask(taskId, new UpdatePolicy.Snapshot(
                 UpdatePolicy.State.FAILED, null, 0L, 0L,
                 errorMessage, "", false, false, ""));
         }
@@ -363,14 +507,17 @@ final class AppUpdater {
     private void runDownloadVerifyAndInstall(long taskId,
                                              UpdatePolicy.ManifestInfo manifest,
                                              String mirrorPrefix) {
+        if (!isTaskActive(taskId)) {
+            return;
+        }
         if (!UpdatePolicy.isAllowedArtifactUrl(manifest.artifactUrl)) {
-            publish(new UpdatePolicy.Snapshot(
+            publishForTask(taskId, new UpdatePolicy.Snapshot(
                 UpdatePolicy.State.FAILED, manifest, 0L, manifest.size,
                 "安装包下载地址未通过官方白名单校验", "", false, false, ""));
             return;
         }
         if (manifest.size <= 0L || manifest.size > UpdatePolicy.MAX_APK_BYTES) {
-            publish(new UpdatePolicy.Snapshot(
+            publishForTask(taskId, new UpdatePolicy.Snapshot(
                 UpdatePolicy.State.FAILED, manifest, 0L, manifest.size,
                 "安装包大小异常，已中止下载", "", false, false, ""));
             return;
@@ -378,7 +525,7 @@ final class AppUpdater {
 
         final File updatesDir = new File(appContext.getCacheDir(), UPDATES_SUBDIR);
         if (!updatesDir.exists() && !updatesDir.mkdirs()) {
-            publish(new UpdatePolicy.Snapshot(
+            publishForTask(taskId, new UpdatePolicy.Snapshot(
                 UpdatePolicy.State.FAILED, manifest, 0L, manifest.size,
                 "无法创建更新缓存目录", "", false, false, ""));
             return;
@@ -392,32 +539,36 @@ final class AppUpdater {
             final String downloadUrl = applyMirror(manifest.artifactUrl, mirrorPrefix);
             downloadFile(taskId, downloadUrl, mirrorPrefix, manifest, partFile);
         } catch (Exception err) {
-            deleteQuietly(partFile);
             if (!isTaskActive(taskId)) {
                 return;
             }
-            publish(new UpdatePolicy.Snapshot(
+            deleteQuietly(partFile);
+            publishForTask(taskId, new UpdatePolicy.Snapshot(
                 UpdatePolicy.State.FAILED, manifest, 0L, manifest.size,
                 formatNetworkError("下载安装包失败", err), "", false, false, ""));
             return;
         }
 
         if (!isTaskActive(taskId)) {
-            deleteQuietly(partFile);
             return;
         }
 
         if (!partFile.renameTo(apkFile)) {
+            if (!isTaskActive(taskId)) {
+                return;
+            }
             deleteQuietly(partFile);
-            publish(new UpdatePolicy.Snapshot(
+            publishForTask(taskId, new UpdatePolicy.Snapshot(
                 UpdatePolicy.State.FAILED, manifest, 0L, manifest.size,
                 "保存安装包缓存失败", "", false, false, ""));
             return;
         }
 
-        publish(new UpdatePolicy.Snapshot(
+        if (!publishForTask(taskId, new UpdatePolicy.Snapshot(
             UpdatePolicy.State.VERIFYING, manifest, manifest.size, manifest.size,
-            "", "正在校验 SHA-256 与 Ed25519 签名…", false, false, ""));
+            "", "正在校验 SHA-256 与 Ed25519 签名…", false, false, ""))) {
+            return;
+        }
 
         final String cryptoError;
         try {
@@ -429,38 +580,43 @@ final class AppUpdater {
                 manifest.size,
                 manifest.signature);
         } catch (Throwable err) {
+            if (!isTaskActive(taskId)) {
+                return;
+            }
             deleteQuietly(apkFile);
-            publish(new UpdatePolicy.Snapshot(
+            publishForTask(taskId, new UpdatePolicy.Snapshot(
                 UpdatePolicy.State.FAILED, manifest, 0L, manifest.size,
                 "签名校验失败：" + err.getMessage(), "", false, false, ""));
             return;
         }
 
+        if (!isTaskActive(taskId)) {
+            return;
+        }
+
         if (cryptoError != null && !cryptoError.isEmpty()) {
             deleteQuietly(apkFile);
-            publish(new UpdatePolicy.Snapshot(
+            publishForTask(taskId, new UpdatePolicy.Snapshot(
                 UpdatePolicy.State.FAILED, manifest, 0L, manifest.size,
                 cryptoError, "", false, false, ""));
             return;
         }
 
+        final String archiveError = verifyApkArchiveMetadata(apkFile);
         if (!isTaskActive(taskId)) {
-            deleteQuietly(apkFile);
             return;
         }
-
-        final String archiveError = verifyApkArchiveMetadata(apkFile);
         if (!archiveError.isEmpty()) {
             deleteQuietly(apkFile);
             final boolean sigMismatch = UpdatePolicy.isSignatureMismatchError(archiveError);
-            publish(new UpdatePolicy.Snapshot(
+            publishForTask(taskId, new UpdatePolicy.Snapshot(
                 UpdatePolicy.State.FAILED, manifest, 0L, manifest.size,
                 archiveError, "", false, sigMismatch, ""));
             return;
         }
 
         if (!canRequestPackageInstalls()) {
-            publish(new UpdatePolicy.Snapshot(
+            publishForTask(taskId, new UpdatePolicy.Snapshot(
                 UpdatePolicy.State.AWAITING_PERMISSION, manifest,
                 manifest.size, manifest.size, "",
                 "安装包已通过签名校验，请先允许「桌伴副屏」安装未知应用",
@@ -468,22 +624,33 @@ final class AppUpdater {
             return;
         }
 
-        proceedToInstallSession(manifest, apkFile);
+        proceedToInstallSession(taskId, manifest, apkFile);
     }
 
-    private void proceedToInstallSession(UpdatePolicy.ManifestInfo manifest, File apkFile) {
-        if (disposed || apkFile == null || !apkFile.isFile()) {
-            publish(new UpdatePolicy.Snapshot(
+    private void proceedToInstallSession(long taskId, UpdatePolicy.ManifestInfo manifest, File apkFile) {
+        if (!isTaskActive(taskId)) {
+            return;
+        }
+        if (apkFile == null || !apkFile.isFile()) {
+            publishForTask(taskId, new UpdatePolicy.Snapshot(
                 UpdatePolicy.State.FAILED, manifest, 0L, manifest != null ? manifest.size : 0L,
                 "更新安装包不存在，请重新下载", "", false, false, ""));
             return;
         }
-        publish(new UpdatePolicy.Snapshot(
+        if (!publishForTask(taskId, new UpdatePolicy.Snapshot(
             UpdatePolicy.State.INSTALLING, manifest,
             apkFile.length(), apkFile.length(), "",
-            "正在准备系统安装器…", false, false, apkFile.getAbsolutePath()));
+            "正在准备系统安装器…", false, false, apkFile.getAbsolutePath()))) {
+            return;
+        }
+        submitInstallSession(taskId, manifest, apkFile);
+    }
 
+    private void submitInstallSession(long taskId, UpdatePolicy.ManifestInfo manifest, File apkFile) {
         executor.execute(() -> {
+            if (!isTaskActive(taskId)) {
+                return;
+            }
             PackageInstaller.Session session = null;
             int sessionId = -1;
             try {
@@ -497,13 +664,19 @@ final class AppUpdater {
                         manifest.sha256,
                         manifest.size,
                         manifest.signature);
+                    if (!isTaskActive(taskId)) {
+                        return;
+                    }
                     if (reverifyErr != null && !reverifyErr.isEmpty()) {
                         deleteQuietly(apkFile);
-                        publish(new UpdatePolicy.Snapshot(
+                        publishForTask(taskId, new UpdatePolicy.Snapshot(
                             UpdatePolicy.State.FAILED, manifest, 0L, manifest.size,
                             reverifyErr, "", false, false, ""));
                         return;
                     }
+                }
+                if (!isTaskActive(taskId)) {
+                    return;
                 }
                 final PackageInstaller installer = appContext.getPackageManager().getPackageInstaller();
                 final PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
@@ -518,11 +691,24 @@ final class AppUpdater {
                      OutputStream out = session.openWrite("deskmate-update.apk", 0L, apkFile.length())) {
                     int n;
                     while ((n = in.read(buf)) >= 0) {
+                        if (!isTaskActive(taskId)) {
+                            session.abandon();
+                            session.close();
+                            session = null;
+                            return;
+                        }
                         if (n > 0) {
                             out.write(buf, 0, n);
                         }
                     }
                     session.fsync(out);
+                }
+
+                if (!isTaskActive(taskId)) {
+                    session.abandon();
+                    session.close();
+                    session = null;
+                    return;
                 }
 
                 final Intent callbackIntent = new Intent(appContext, UpdateInstallReceiver.class);
@@ -549,10 +735,13 @@ final class AppUpdater {
                     } catch (Throwable ignored) {
                     }
                 }
+                if (!isTaskActive(taskId)) {
+                    return;
+                }
                 final String msg = err.getMessage() != null && !err.getMessage().isEmpty()
                     ? ("无法启动安装器：" + err.getMessage())
                     : "无法启动系统安装器，请前往 Releases 手动安装";
-                publish(new UpdatePolicy.Snapshot(
+                publishForTask(taskId, new UpdatePolicy.Snapshot(
                     UpdatePolicy.State.FAILED, manifest, 0L,
                     manifest != null ? manifest.size : 0L,
                     msg, "", false, false, ""));
@@ -563,7 +752,13 @@ final class AppUpdater {
     private String fetchManifestString(long taskId, String startUrl, String mirrorPrefix)
             throws Exception {
         final HttpsURLConnection conn = openWithValidatedRedirects(taskId, startUrl, mirrorPrefix, false);
-        activeConnection = conn;
+        synchronized (stateLock) {
+            if (!isTaskActiveLocked(taskId)) {
+                conn.disconnect();
+                throw new IllegalStateException("已取消");
+            }
+            activeConnection = conn;
+        }
         try {
             final int code = conn.getResponseCode();
             if (code != HttpURLConnection.HTTP_OK) {
@@ -594,7 +789,11 @@ final class AppUpdater {
             }
             return new String(out.toByteArray(), StandardCharsets.UTF_8);
         } finally {
-            activeConnection = null;
+            synchronized (stateLock) {
+                if (activeConnection == conn) {
+                    activeConnection = null;
+                }
+            }
             conn.disconnect();
         }
     }
@@ -603,7 +802,13 @@ final class AppUpdater {
                               UpdatePolicy.ManifestInfo manifest, File destFile)
             throws Exception {
         final HttpsURLConnection conn = openWithValidatedRedirects(taskId, startUrl, mirrorPrefix, true);
-        activeConnection = conn;
+        synchronized (stateLock) {
+            if (!isTaskActiveLocked(taskId)) {
+                conn.disconnect();
+                throw new IllegalStateException("已取消");
+            }
+            activeConnection = conn;
+        }
         try {
             final int code = conn.getResponseCode();
             if (code != HttpURLConnection.HTTP_OK) {
@@ -634,7 +839,7 @@ final class AppUpdater {
                     final long now = android.os.SystemClock.uptimeMillis();
                     if (now - lastNotify >= PROGRESS_THROTTLE_MS || received == manifest.size) {
                         lastNotify = now;
-                        publish(new UpdatePolicy.Snapshot(
+                        publishForTask(taskId, new UpdatePolicy.Snapshot(
                             UpdatePolicy.State.DOWNLOADING, manifest,
                             received, manifest.size, "",
                             "正在下载安装包…", false, false, ""));
@@ -645,7 +850,11 @@ final class AppUpdater {
                 throw new IllegalStateException("下载不完整（" + received + " / " + manifest.size + " 字节）");
             }
         } finally {
-            activeConnection = null;
+            synchronized (stateLock) {
+                if (activeConnection == conn) {
+                    activeConnection = null;
+                }
+            }
             conn.disconnect();
         }
     }
@@ -778,11 +987,47 @@ final class AppUpdater {
         return UpdatePolicy.applyMirrorPrefix(url, mirrorPrefix);
     }
 
-    private void publish(UpdatePolicy.Snapshot next) {
-        this.snapshot = next;
+    /**
+     * Publishes a snapshot from an async task only if its generation token is
+     * still current both when enqueuing and at the exact main-thread commit point.
+     */
+    boolean publishForTask(long taskId, UpdatePolicy.Snapshot next) {
+        if (!isTaskActive(taskId)) {
+            return false;
+        }
         mainHandler.post(() -> {
-            if (!disposed && listener != null) {
-                listener.onUpdateSnapshot(next);
+            final Listener target;
+            synchronized (stateLock) {
+                if (!isTaskActiveLocked(taskId)) {
+                    return;
+                }
+                this.snapshot = next;
+                target = this.listener;
+            }
+            if (target != null) {
+                target.onUpdateSnapshot(next);
+            }
+        });
+        return true;
+    }
+
+    long currentTaskGeneration() {
+        synchronized (stateLock) {
+            return currentGeneration;
+        }
+    }
+
+    private void postIfGenerationCurrent(long gen, UpdatePolicy.Snapshot next) {
+        mainHandler.post(() -> {
+            final Listener target;
+            synchronized (stateLock) {
+                if (!isTaskActiveLocked(gen)) {
+                    return;
+                }
+                target = this.listener;
+            }
+            if (target != null) {
+                target.onUpdateSnapshot(next);
             }
         });
     }

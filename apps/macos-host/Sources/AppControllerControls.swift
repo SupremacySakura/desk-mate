@@ -1375,11 +1375,22 @@ extension AppController {
         syncWindow()
     }
 
-    func clearLanTrustedDevices() {
-        guard withBridge({ _ = dm_bridge_lan_clear_trusted_devices($0) }) != nil else { return }
+    @discardableResult
+    func clearLanTrustedDevices() -> Bool {
+        guard let status = withBridge({ dm_bridge_lan_clear_trusted_devices($0) }) else {
+            showClipboardToast("清除局域网信任设备失败：桥接尚未就绪，请重试", isWarning: true)
+            syncWindow()
+            return false
+        }
         refreshLanStatusFromBridge()
-        showClipboardToast("已清除全部局域网信任设备", isWarning: false)
+        if status == 0 {
+            showClipboardToast("已清除全部局域网信任设备", isWarning: false)
+            syncWindow()
+            return true
+        }
+        showClipboardToast("当前会话已断开信任，但写入磁盘失败，重启后可能恢复，请重试", isWarning: true)
         syncWindow()
+        return false
     }
 
     func applyUsbNetState(_ next: UsbNetHelperState) {

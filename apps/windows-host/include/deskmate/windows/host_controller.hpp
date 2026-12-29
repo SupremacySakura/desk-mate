@@ -71,6 +71,64 @@ struct HostSystemEventPolicy {
   return {false, false, true, true, true};
 }
 
+// Resolves screen_locked state when the system resumes from sleep.
+// Power resume itself must never clear a previously latched lock: only an
+// explicit WTS_SESSION_UNLOCK clears screen_locked_. If the host was not marked
+// locked yet but the OS reports the session is locked on wake (for example
+// "require sign-in on wakeup"), latch locked immediately.
+[[nodiscard]] constexpr bool resolve_screen_locked_on_resume(
+    bool was_locked, std::optional<bool> os_session_locked) noexcept {
+  if (was_locked) {
+    return true;
+  }
+  return os_session_locked.value_or(false);
+}
+
+// Queries the current Windows session lock state via WTSSessionInfoEx.
+// Returns true if locked, false if unlocked, or std::nullopt if unavailable or
+// indeterminate (including non-Windows builds).
+[[nodiscard]] std::optional<bool> query_windows_session_locked() noexcept;
+
+enum class ClipboardWriteResult : std::uint8_t {
+  Written = 0,
+  Skipped = 1,
+  Failed = 2,
+};
+
+struct ClipboardWriteOps {
+  std::function<bool(const std::string& utf8,
+                     std::vector<std::uint16_t>& out_utf16)>
+      convert_to_utf16;
+  std::function<std::uintptr_t(const std::vector<std::uint16_t>& utf16)>
+      prepare_global_mem;
+  std::function<void(std::uintptr_t mem)> free_global_mem;
+  std::function<std::uintptr_t()> create_owner_window;
+  std::function<void(std::uintptr_t owner_hwnd)> destroy_owner_window;
+  std::function<bool(std::uintptr_t owner_hwnd)> open_clipboard;
+  std::function<void()> before_empty_clipboard;
+  std::function<bool()> empty_clipboard;
+  std::function<bool(std::uintptr_t mem)> set_clipboard_data;
+  std::function<void()> close_clipboard;
+};
+
+struct ClipboardWriteOutcome {
+  bool ok{false};
+  const char* error_stage{nullptr};
+};
+
+// Executes the safe clipboard write transaction:
+// 1. Convert UTF-8 to UTF-16 and allocate/populate global memory before
+//    opening or emptying the clipboard so failures never destroy existing
+//    clipboard contents.
+// 2. Require a valid non-null owner window handle for OpenClipboard so
+//    EmptyClipboard assigns a real owner and SetClipboardData can succeed.
+// 3. Free the allocated memory on any failure before SetClipboardData takes
+//    ownership; never free it after SetClipboardData succeeds.
+// 4. Close the clipboard if and only if OpenClipboard succeeded, and destroy
+//    the temporary owner window afterwards.
+[[nodiscard]] ClipboardWriteOutcome execute_clipboard_write_transaction(
+    const std::string& utf8, const ClipboardWriteOps& ops);
+
 struct UsbConflictPollInput {
   bool has_channels{false};
   bool port_busy_now{false};
@@ -125,7 +183,7 @@ class HostController {
   [[nodiscard]] bool should_capture_local_clipboard() const;
   void on_local_clipboard_text(const std::string& utf8);
   void notify_clipboard_too_large();
-  void handle_remote_clipboard_text(const std::string& utf8);
+  ClipboardWriteResult handle_remote_clipboard_text(const std::string& utf8);
   void set_audio_device_enabled(const std::string& device_id, bool enabled);
   void set_audio_mute_host(bool muted);
   void set_auto_switch_default_input_for_virtual_mic(bool enabled);
@@ -181,14 +239,16 @@ class HostController {
   void handle_session_ending();
   void handle_screen_lock_changed(bool locked);
   void handle_system_resume();
+  [[nodiscard]] bool is_screen_locked() const noexcept;
+  [[nodiscard]] bool is_system_sleeping() const noexcept;
   void notify_system_resume();
   void notify_window_shown();
 
   void set_lan_service_enabled(bool enabled);
   void set_lan_preferred_ip(const std::string& ip);
   void refresh_lan_pairing();
-  void revoke_lan_device(const std::string& fingerprint);
-  void clear_lan_trusted_devices();
+  bool revoke_lan_device(const std::string& fingerprint);
+  bool clear_lan_trusted_devices();
   void fix_lan_firewall_async();
 
   void bind_winusb_driver();
@@ -408,6 +468,7 @@ class HostController {
     std::atomic<bool> wakeup{false};
     std::atomic<bool> mic_enabled{false};
     std::atomic<bool> mic_muted{false};
+    std::atomic<std::uint64_t> mic_owner_gen{0};
     std::atomic<bool> mic_permission_denied{false};
     std::atomic<float> mic_rms_level{0.0F};
 
@@ -538,6 +599,7 @@ class HostController {
   void update_scheduler_loop();
   void wake_update_scheduler(bool request_immediate_check = false);
   void notify_update_ui_changed();
+  [[nodiscard]] std::optional<bool> query_session_locked_state() const;
   void show_clipboard_toast(std::string text, bool is_warning = false);
   [[nodiscard]] std::shared_ptr<LibusbAoaDiscovery> snapshot_discovery() const;
   void append_log(const std::string& line);
@@ -587,6 +649,7 @@ class HostController {
   std::uint64_t clipboard_toast_seq_{0};
   std::atomic<bool> screen_locked_{false};
   std::atomic<bool> system_sleeping_{false};
+  std::function<std::optional<bool>()> session_lock_query_;
   std::chrono::steady_clock::time_point sleep_started_at_{};
   std::set<std::string> audio_target_device_ids_;
   bool audio_mute_host_{false};

@@ -6217,7 +6217,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             "忘记设备并移除",
             "确定移除「" + host.hostName + "」的局域网信任记录吗？下次连接需重新配对。",
             "移除", true, () -> {
-                NativeBridge.forgetLanHost(lanTrustStorePath(), host.fingerprint);
+                final boolean persisted =
+                    NativeBridge.forgetLanHost(lanTrustStorePath(), host.fingerprint);
+                if (!LanClientPolicy.shouldFinalizeForgetLanHost(persisted)) {
+                    refreshLanHosts();
+                    showToast(LanClientPolicy.forgetLanHostResultMessage(host.hostName, false));
+                    return;
+                }
                 for (int i = lanTrustedHosts.size() - 1; i >= 0; i--) {
                     if (host.fingerprint.equals(lanTrustedHosts.get(i).fingerprint)) {
                         lanTrustedHosts.remove(i);
@@ -6230,7 +6236,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 prefs.edit().putString(KEY_RECENT_HOSTS, recentHostsJson).apply();
                 rebuildMergedLanHosts();
                 refreshLanHosts();
-                showToast("已遗忘「" + host.hostName + "」");
+                showToast(LanClientPolicy.forgetLanHostResultMessage(host.hostName, true));
             });
     }
 

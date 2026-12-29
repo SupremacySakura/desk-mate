@@ -1723,14 +1723,22 @@ int32_t dm_bridge_lan_revoke_device(DMBridge *bridge, const char *fingerprint) {
     return -1;
   }
   bool revoked = false;
+  std::string persist_error;
   {
     std::lock_guard lock(bridge->lan_mutex);
     deskmate::macos_bridge::ensure_lan_identity_and_pairing_locked(bridge);
     revoked = bridge->lan_identity_store.revoke_device(fingerprint);
+    if (!revoked) {
+      persist_error = bridge->lan_identity_store.last_error();
+    }
   }
-  if (revoked) {
-    deskmate::macos_bridge::disconnect_matching_lan_links(bridge, fingerprint);
+  if (!persist_error.empty()) {
+    bridge->log("[lan] failed to persist revoke_device for " +
+                std::string(fingerprint) + ": " + persist_error);
   }
+  // Always disconnect matching active LAN links for immediate session revocation,
+  // even when persisting the revocation to disk fails.
+  deskmate::macos_bridge::disconnect_matching_lan_links(bridge, fingerprint);
   return revoked ? 0 : -1;
 }
 
@@ -1739,10 +1747,18 @@ int32_t dm_bridge_lan_clear_trusted_devices(DMBridge *bridge) {
     return -1;
   }
   bool ok = false;
+  std::string persist_error;
   {
     std::lock_guard lock(bridge->lan_mutex);
     deskmate::macos_bridge::ensure_lan_identity_and_pairing_locked(bridge);
     ok = bridge->lan_identity_store.clear_trusted_devices();
+    if (!ok) {
+      persist_error = bridge->lan_identity_store.last_error();
+    }
+  }
+  if (!ok) {
+    bridge->log("[lan] failed to persist clear_trusted_devices: " +
+                (persist_error.empty() ? "unknown error" : persist_error));
   }
   deskmate::macos_bridge::disconnect_matching_lan_links(bridge, nullptr);
   return ok ? 0 : -1;

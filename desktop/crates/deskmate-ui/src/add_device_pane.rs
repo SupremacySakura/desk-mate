@@ -71,7 +71,7 @@ fn real_qr_canvas(payload: String, box_size: f32) -> impl IntoElement {
     .size(px(box_size))
 }
 
-pub type ExecCommandCallback = Rc<dyn Fn(&str, &str)>;
+pub type ExecCommandCallback = crate::main_window::BackendCommandCallback;
 
 /// Add Device pane separating **Wireless Pairing QR** vs **Official Download QR** (T14 / PRD 4.1).
 pub fn render_add_device_canvas(

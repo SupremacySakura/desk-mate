@@ -330,6 +330,14 @@ void stop_other_active_mic_links(DMBridge *bridge, std::uint64_t keep_link_id,
                                  std::uint32_t eff_rate,
                                  std::uint8_t eff_channels);
 void clear_mic_owner_if_matches(DMBridge *bridge, std::uint64_t link_id);
+void clear_virtual_mic_owner_and_silence_locked(DMBridge *bridge,
+                                                std::uint64_t cleared_gen);
+void activate_virtual_mic_owner_locked(DMBridge *bridge, std::uint64_t link_id,
+                                       std::uint64_t owner_gen);
+bool write_uplink_pcm_batch_if_owner(
+    const std::shared_ptr<DeviceLink> &link, std::uint64_t expected_gen,
+    const std::vector<deskmate::protocol::ReceivedAudioFrame> &uplink_batch,
+    bool *shm_ok_out = nullptr, std::string *shm_error_out = nullptr);
 void handle_mic_control_message_locked(
     const std::shared_ptr<DeviceLink> &link,
     const deskmate::protocol::MicControlMessage &mmsg);
@@ -590,6 +598,7 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::uint64_t cached_color_profile_revision{0};
   std::atomic<bool> mic_enabled{false};
   std::atomic<bool> mic_muted{false};
+  std::atomic<std::uint64_t> mic_owner_gen{0};
   std::atomic<bool> mic_permission_denied{false};
   std::atomic<bool> mic_aec_ns_enabled{false};
   std::atomic<float> mic_rms_level{0.0F};
@@ -824,6 +833,8 @@ struct DMBridge {
   std::mutex mic_owner_mutex;
   std::uint64_t mic_owner_gen{0};
   std::mutex virtual_mic_mutex;
+  std::uint64_t virtual_mic_owner_link_id{0};
+  std::uint64_t virtual_mic_owner_gen{0};
   deskmate::macos_mic::SharedMicRing virtual_mic_shm;
   std::string virtual_mic_shm_path_override;
   std::string legacy_mic_shm_path_override;
@@ -885,6 +896,7 @@ inline char *copy_json_to_c_string(const std::ostringstream &json) {
 inline void store_link_mic_off_fields(DeviceLink &link) {
   link.mic_enabled.store(false, std::memory_order_release);
   link.mic_muted.store(false, std::memory_order_release);
+  link.mic_owner_gen.store(0ULL, std::memory_order_release);
   link.mic_aec_ns_enabled.store(false, std::memory_order_release);
   link.mic_rms_level.store(0.0F, std::memory_order_release);
   link.mic_last_frame_ns.store(0ULL, std::memory_order_release);

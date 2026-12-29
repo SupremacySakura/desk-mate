@@ -99,3 +99,140 @@ fn spsc_concurrent_producer_consumer_preserves_packet_integrity() {
     producer.join().unwrap();
     consumer.join().unwrap();
 }
+
+#[test]
+fn clear_epoch_rejects_pre_clear_stale_packet_even_after_unmute() {
+    let ring = MicPcmRing::new();
+    let epoch0 = ring.epoch();
+    assert_eq!(ring.push_with_epoch(&[1, 2, 3, 4], 48_000, 1, 7, epoch0), 4);
+    ring.clear();
+    assert_eq!(ring.epoch(), epoch0 + 1);
+    assert!(ring.is_empty());
+
+    // Preempted producer from before clear() must be rejected.
+    assert_eq!(ring.push_with_epoch(&[9, 9, 9, 9], 48_000, 1, 7, epoch0), 0);
+    assert!(ring.is_empty());
+    assert!(ring.pop().is_none());
+
+    // Fresh producer using the current epoch succeeds.
+    let epoch1 = ring.epoch();
+    assert_eq!(ring.push_with_epoch(&[5, 6, 7, 8], 48_000, 1, 7, epoch1), 4);
+    let pkt = ring.pop().expect("fresh post-clear packet");
+    assert_eq!(&pkt.data[..pkt.len], &[5, 6, 7, 8]);
+    assert_eq!(pkt.epoch, epoch1);
+}
+
+#[test]
+fn concurrent_pop_and_clear_stress_has_zero_races_or_corrupt_packets() {
+    use std::sync::atomic::AtomicUsize;
+
+    let ring = Arc::new(MicPcmRing::new());
+    let done = Arc::new(AtomicBool::new(false));
+    let popped_total = Arc::new(AtomicUsize::new(0));
+    let clears_total = Arc::new(AtomicUsize::new(0));
+
+    let prod_ring = Arc::clone(&ring);
+    let prod_done = Arc::clone(&done);
+    let producer = thread::spawn(move || {
+        let mut seq: u32 = 1;
+        for _ in 0..20_000 {
+            let tag = (seq & 0x7f) as u8 | 0x80;
+            let mut payload = [tag; 16];
+            payload[0..4].copy_from_slice(&seq.to_le_bytes());
+            let ep = prod_ring.epoch();
+            let _ = prod_ring.push_with_epoch(&payload, 48_000, 1, 42, ep);
+            seq = seq.wrapping_add(1);
+        }
+        prod_done.store(true, Ordering::Release);
+    });
+
+    // Two concurrent consumers + one control thread calling clear() simultaneously.
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        let c_ring = Arc::clone(&ring);
+        let c_done = Arc::clone(&done);
+        let c_count = Arc::clone(&popped_total);
+        workers.push(thread::spawn(move || {
+            let mut last_seq: Option<u32> = None;
+            while !c_done.load(Ordering::Acquire) || !c_ring.is_empty() {
+                if let Some(pkt) = c_ring.pop() {
+                    assert_eq!(pkt.len, 16);
+                    assert_eq!(pkt.callback_token, 42);
+                    let seq = u32::from_le_bytes(pkt.data[0..4].try_into().unwrap());
+                    let expected_tag = (seq & 0x7f) as u8 | 0x80;
+                    assert!(
+                        pkt.data[4..16].iter().all(|&b| b == expected_tag),
+                        "corrupt packet payload detected for seq={seq}"
+                    );
+                    if let Some(prev) = last_seq {
+                        assert!(
+                            seq > prev,
+                            "read-index rollback detected: prev={prev} seq={seq}"
+                        );
+                    }
+                    last_seq = Some(seq);
+                    c_count.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    thread::yield_now();
+                }
+            }
+        }));
+    }
+
+    let clr_ring = Arc::clone(&ring);
+    let clr_done = Arc::clone(&done);
+    let clr_count = Arc::clone(&clears_total);
+    let clearer = thread::spawn(move || {
+        while !clr_done.load(Ordering::Acquire) {
+            clr_ring.clear();
+            clr_count.fetch_add(1, Ordering::Relaxed);
+            thread::yield_now();
+        }
+    });
+
+    producer.join().unwrap();
+    clearer.join().unwrap();
+    for w in workers {
+        w.join().unwrap();
+    }
+    assert!(clears_total.load(Ordering::Acquire) > 0);
+    // Final clear leaves ring empty and no stale packets reappear.
+    ring.clear();
+    assert!(ring.is_empty());
+    assert!(ring.pop().is_none());
+}
+
+#[test]
+fn concurrent_multi_producer_drop_on_contention_preserves_packet_integrity() {
+    let ring = Arc::new(MicPcmRing::new());
+    let done = Arc::new(AtomicBool::new(false));
+    let mut producers = Vec::new();
+    for pid in 1u8..=4u8 {
+        let p_ring = Arc::clone(&ring);
+        producers.push(thread::spawn(move || {
+            let payload = [pid; 64];
+            for _ in 0..5_000 {
+                let _ = p_ring.push(&payload, 48_000, 1, u64::from(pid));
+            }
+        }));
+    }
+    let c_ring = Arc::clone(&ring);
+    let c_done = Arc::clone(&done);
+    let consumer = thread::spawn(move || {
+        while !c_done.load(Ordering::Acquire) || !c_ring.is_empty() {
+            if let Some(pkt) = c_ring.pop() {
+                assert_eq!(pkt.len, 64);
+                let pid = pkt.callback_token as u8;
+                assert!((1..=4).contains(&pid));
+                assert!(pkt.data[..pkt.len].iter().all(|&b| b == pid));
+            } else {
+                thread::yield_now();
+            }
+        }
+    });
+    for p in producers {
+        p.join().unwrap();
+    }
+    done.store(true, Ordering::Release);
+    consumer.join().unwrap();
+}

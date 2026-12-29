@@ -524,14 +524,14 @@ DmHostStatus dispatch_host_controller_command(
     if (std::strcmp(command_id, "lan.revoke_device") == 0) {
         std::string fp;
         if (!json_get_string(args, "fingerprint", &fp)) return DM_HOST_ERR_INVALID_ARG;
-        controller.revoke_lan_device(fp);
+        const bool ok = controller.revoke_lan_device(fp);
         mark_dirty();
-        return DM_HOST_OK;
+        return ok ? DM_HOST_OK : DM_HOST_ERR_INTERNAL;
     }
     if (std::strcmp(command_id, "lan.clear_trusted") == 0) {
-        controller.clear_lan_trusted_devices();
+        const bool ok = controller.clear_lan_trusted_devices();
         mark_dirty();
-        return DM_HOST_OK;
+        return ok ? DM_HOST_OK : DM_HOST_ERR_INTERNAL;
     }
     if (std::strcmp(command_id, "lan.fix_firewall") == 0 ||
         std::strcmp(command_id, "windows.fix_firewall") == 0) {

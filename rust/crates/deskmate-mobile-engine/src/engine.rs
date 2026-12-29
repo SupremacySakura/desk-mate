@@ -7,7 +7,7 @@ use deskmate_protocol::io::{ByteIo, MonotonicClock};
 use deskmate_protocol::lifecycle::SurfaceOwner;
 use deskmate_protocol::protocol::{
     encode_touch_bar_action, encode_touch_bar_subscribe, host_os_name, trackpad_backend_name,
-    ColorProfileMode, ControlOpcode, DynamicRangeMode, InputEvent, MicControlCommand,
+    ColorProfileMode, ControlOpcode, DynamicRangeMode, InputEvent, InputKind, MicControlCommand,
     MicControlMessage, PenInputEvent, PixelFormat, StreamProfile, StreamQualityPreset,
     TouchBarActionKind, TouchBarActionMessage, TouchBarSubscribeMessage, VideoEncoder, WorkMode,
     K_COLOR_PROFILE_FLAG_FALLBACK_8BIT, K_FLAG_KEY_FRAME, K_FLAG_RECOVERY_IDR,
@@ -555,6 +555,23 @@ where
         self.input.push_input(event)
     }
 
+    pub fn send_input_frame(&mut self, events: &[InputEvent]) -> usize {
+        if events.is_empty() {
+            return 0;
+        }
+        if events.iter().all(|e| e.timestamp_us != 0) {
+            return self.input.push_input_frame(events);
+        }
+        let now_us = self.now_us();
+        let mut stamped = events.to_vec();
+        for event in &mut stamped {
+            if event.timestamp_us == 0 {
+                event.timestamp_us = now_us;
+            }
+        }
+        self.input.push_input_frame(&stamped)
+    }
+
     pub fn send_pen_input(&mut self, mut event: PenInputEvent) -> bool {
         if event.timestamp_us == 0 {
             event.timestamp_us = self.now_us();
@@ -968,7 +985,30 @@ where
                     }
                 }
             }
-            if self.input.has_pending() {
+            let mut defer_input_drain = false;
+            if self.input.take_input_resync_pending() {
+                let resync = InputEvent {
+                    kind: InputKind::TouchCancel,
+                    pointer_id: 0,
+                    flags: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    dx: 0.0,
+                    dy: 0.0,
+                    keycode: 0,
+                    timestamp_us: self.now_us(),
+                };
+                if self.session.send_input(&resync) == SessionCommandStatus::Ok {
+                    self.input_events_sent = self.input_events_sent.saturating_add(1);
+                    // Avoid overflowing DeviceSession's 256-packet outbound queue and
+                    // silently evicting the TouchCancel resync before it hits the wire.
+                    defer_input_drain = self.input.input_queue_len() + self.input.text_queue_len()
+                        >= crate::engine_state::MAX_QUEUED_INPUT;
+                } else {
+                    self.input.record_rejected();
+                }
+            }
+            if !defer_input_drain && self.input.has_pending() {
                 for item in self.input.drain_ordered() {
                     match item {
                         OrderedInputItem::Input(ev) => {

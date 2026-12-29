@@ -128,6 +128,10 @@ struct HostControllerDisplayTestAccess {
     return controller.vdd_;
   }
 
+  static VirtualMicOutput& virtual_mic(HostController& controller) {
+    return controller.virtual_mic_;
+  }
+
   static void set_manual_selection(HostController& controller,
                                    const MonitorInfo& monitor) {
     controller.auto_virtual_display_ = false;
@@ -163,6 +167,25 @@ struct HostControllerDisplayTestAccess {
 
   static std::mutex& mutex(HostController& controller) {
     return controller.mutex_;
+  }
+
+  static void set_session_lock_query(
+      HostController& controller,
+      std::function<std::optional<bool>()> query_fn) {
+    controller.session_lock_query_ = std::move(query_fn);
+  }
+
+  static void set_lan_trust_store(
+      HostController& controller,
+      std::unique_ptr<deskmate::platform::LanIdentityStore> store) {
+    std::lock_guard lock(controller.lan_mutex_);
+    controller.lan_trust_store_ = std::move(store);
+  }
+
+  static deskmate::platform::LanIdentityStore* lan_trust_store(
+      HostController& controller) {
+    std::lock_guard lock(controller.lan_mutex_);
+    return controller.lan_trust_store_.get();
   }
 };
 #endif
@@ -17795,6 +17818,694 @@ void test_w4a_updater_url_allowlist_and_download_limit() {
         kMaxUpdateArtifactBytes);
 }
 
+void test_p0_04_resume_preserves_screen_lock_state() {
+  using namespace deskmate::windows;
+
+  // Pure policy matrix: resume must never clear a previously latched lock.
+  CHECK(resolve_screen_locked_on_resume(true, true));
+  CHECK(resolve_screen_locked_on_resume(true, false));
+  CHECK(resolve_screen_locked_on_resume(true, std::nullopt));
+  // If unlocked before sleep, stay unlocked unless OS reports locked on wake.
+  CHECK(!resolve_screen_locked_on_resume(false, false));
+  CHECK(!resolve_screen_locked_on_resume(false, std::nullopt));
+  CHECK(resolve_screen_locked_on_resume(false, true));
+
+#ifndef _WIN32
+  HostController controller;
+  HostControllerDisplayTestAccess::Operations ops;
+  ops.enumerate = []() { return std::vector<MonitorInfo>{}; };
+  VirtualDisplayManagerTestAccess::DriverHooks driver;
+  HostControllerDisplayTestAccess::setup(controller, std::move(ops), driver);
+
+  // Scenario 1: Lock -> Suspend -> Resume (OS reports locked)
+  // screen_locked_ must remain true, blocking clipboard and Touch Bar actions,
+  // while system_sleeping_ is cleared.
+  HostControllerDisplayTestAccess::set_session_lock_query(
+      controller, []() -> std::optional<bool> { return true; });
+  CHECK(!controller.is_screen_locked());
+  CHECK(!controller.is_system_sleeping());
+
+  controller.handle_screen_lock_changed(true);
+  CHECK(controller.is_screen_locked());
+
+  controller.handle_host_event(deskmate::protocol::HostEvent::WillSleep);
+  CHECK(controller.is_system_sleeping());
+  CHECK(controller.is_screen_locked());
+
+  controller.handle_system_resume();
+  CHECK(!controller.is_system_sleeping());
+  CHECK(controller.is_screen_locked());
+
+  // Reverse clipboard reception must remain blocked while locked after resume.
+  CHECK(controller.handle_remote_clipboard_text("secret-while-locked") ==
+        ClipboardWriteResult::Skipped);
+  // Touch Bar reverse actions must remain blocked while locked after resume.
+  TouchBarLinkPolicy locked_tb_policy{};
+  locked_tb_policy.allow_input = true;
+  locked_tb_policy.allow_clipboard_write = true;
+  locked_tb_policy.screen_locked = controller.is_screen_locked();
+  CHECK(!is_touchbar_action_allowed(
+      deskmate::protocol::TouchBarActionKind::CopyTextToClipboard,
+      locked_tb_policy));
+  CHECK(!is_touchbar_action_allowed(
+      deskmate::protocol::TouchBarActionKind::MediaPlayPause,
+      locked_tb_policy));
+
+  // Scenario 2: Resume when OS session lock query is indeterminate (nullopt)
+  // after a prior lock must still stay locked until explicit unlock.
+  HostControllerDisplayTestAccess::set_session_lock_query(
+      controller, []() -> std::optional<bool> { return std::nullopt; });
+  controller.handle_host_event(deskmate::protocol::HostEvent::WillSleep);
+  controller.handle_system_resume();
+  CHECK(!controller.is_system_sleeping());
+  CHECK(controller.is_screen_locked());
+
+  // Scenario 3: Resume when OS query momentarily reports unlocked before
+  // WTS_SESSION_UNLOCK arrives must still stay locked until explicit unlock.
+  HostControllerDisplayTestAccess::set_session_lock_query(
+      controller, []() -> std::optional<bool> { return false; });
+  controller.handle_host_event(deskmate::protocol::HostEvent::WillSleep);
+  controller.handle_system_resume();
+  CHECK(!controller.is_system_sleeping());
+  CHECK(controller.is_screen_locked());
+
+  // Explicit WTS_SESSION_UNLOCK clears screen_locked_ and re-enables actions.
+  controller.handle_screen_lock_changed(false);
+  CHECK(!controller.is_screen_locked());
+  CHECK(controller.handle_remote_clipboard_text("allowed-after-unlock") ==
+        ClipboardWriteResult::Written);
+  TouchBarLinkPolicy unlocked_tb_policy = locked_tb_policy;
+  unlocked_tb_policy.screen_locked = controller.is_screen_locked();
+  CHECK(is_touchbar_action_allowed(
+      deskmate::protocol::TouchBarActionKind::CopyTextToClipboard,
+      unlocked_tb_policy));
+  CHECK(is_touchbar_action_allowed(
+      deskmate::protocol::TouchBarActionKind::MediaPlayPause,
+      unlocked_tb_policy));
+
+  // Scenario 4: Suspend without lock -> Resume (OS unlocked) works normally.
+  HostControllerDisplayTestAccess::set_session_lock_query(
+      controller, []() -> std::optional<bool> { return false; });
+  controller.handle_host_event(deskmate::protocol::HostEvent::WillSleep);
+  CHECK(controller.is_system_sleeping());
+  CHECK(!controller.is_screen_locked());
+  controller.handle_system_resume();
+  CHECK(!controller.is_system_sleeping());
+  CHECK(!controller.is_screen_locked());
+  CHECK(controller.handle_remote_clipboard_text("normal-resume") ==
+        ClipboardWriteResult::Written);
+
+  // Scenario 5: Suspend without prior lock event -> Resume when OS reports
+  // locked (e.g. "require sign-in on wakeup") must latch screen_locked_.
+  HostControllerDisplayTestAccess::set_session_lock_query(
+      controller, []() -> std::optional<bool> { return true; });
+  controller.handle_host_event(deskmate::protocol::HostEvent::WillSleep);
+  CHECK(!controller.is_screen_locked());
+  controller.handle_system_resume();
+  CHECK(!controller.is_system_sleeping());
+  CHECK(controller.is_screen_locked());
+  CHECK(controller.handle_remote_clipboard_text("blocked-by-os-lock") ==
+        ClipboardWriteResult::Skipped);
+  controller.handle_screen_lock_changed(false);
+  CHECK(!controller.is_screen_locked());
+#endif
+}
+
+void test_p1_07_clipboard_write_transaction_safety() {
+  using namespace deskmate::windows;
+
+  struct FakeClipboardState {
+    std::string contents{"previous-user-text"};
+    std::vector<std::string> trace;
+    std::uintptr_t last_open_hwnd{0};
+    std::uintptr_t last_set_mem{0};
+    std::uintptr_t last_free_mem{0};
+    std::uintptr_t last_destroy_hwnd{0};
+    int alloc_count{0};
+    int free_count{0};
+    int create_owner_count{0};
+    int destroy_owner_count{0};
+    int open_count{0};
+    int close_count{0};
+    int empty_count{0};
+    int set_count{0};
+    bool fail_convert{false};
+    bool fail_alloc{false};
+    bool fail_create_owner{false};
+    bool fail_open{false};
+    bool fail_empty{false};
+    bool fail_set{false};
+
+    ClipboardWriteOps make_ops() {
+      ClipboardWriteOps ops;
+      ops.convert_to_utf16 = [this](const std::string& utf8,
+                                    std::vector<std::uint16_t>& out) {
+        trace.push_back("convert");
+        if (fail_convert) {
+          return false;
+        }
+        for (unsigned char c : utf8) {
+          out.push_back(static_cast<std::uint16_t>(c));
+        }
+        out.push_back(0);
+        return true;
+      };
+      ops.prepare_global_mem = [this](const std::vector<std::uint16_t>&) {
+        trace.push_back("alloc");
+        ++alloc_count;
+        if (fail_alloc) {
+          return std::uintptr_t{0};
+        }
+        return std::uintptr_t{0xBEEF};
+      };
+      ops.free_global_mem = [this](std::uintptr_t mem) {
+        last_free_mem = mem;
+        trace.push_back("free");
+        ++free_count;
+      };
+      ops.create_owner_window = [this]() {
+        trace.push_back("create_owner");
+        ++create_owner_count;
+        if (fail_create_owner) {
+          return std::uintptr_t{0};
+        }
+        return std::uintptr_t{0xCAFE};
+      };
+      ops.destroy_owner_window = [this](std::uintptr_t hwnd) {
+        last_destroy_hwnd = hwnd;
+        trace.push_back("destroy_owner");
+        ++destroy_owner_count;
+      };
+      ops.open_clipboard = [this](std::uintptr_t hwnd) {
+        trace.push_back("open");
+        last_open_hwnd = hwnd;
+        ++open_count;
+        if (fail_open) {
+          return false;
+        }
+        return hwnd != 0;
+      };
+      ops.before_empty_clipboard = [this]() {
+        trace.push_back("before_empty");
+      };
+      ops.empty_clipboard = [this]() {
+        trace.push_back("empty");
+        ++empty_count;
+        if (fail_empty) {
+          return false;
+        }
+        contents.clear();
+        return true;
+      };
+      ops.set_clipboard_data = [this](std::uintptr_t mem) {
+        last_set_mem = mem;
+        trace.push_back("set");
+        ++set_count;
+        if (fail_set) {
+          return false;
+        }
+        contents = "new-remote-text";
+        return true;
+      };
+      ops.close_clipboard = [this]() {
+        trace.push_back("close");
+        ++close_count;
+      };
+      return ops;
+    }
+  };
+
+  // Happy path: convert & alloc happen before open/empty, valid non-null owner
+  // window is passed to OpenClipboard, memory is NOT freed once SetClipboardData
+  // takes ownership, and CloseClipboard runs before DestroyWindow.
+  {
+    FakeClipboardState st;
+    const auto res =
+        execute_clipboard_write_transaction("new-remote-text", st.make_ops());
+    CHECK(res.ok);
+    CHECK(res.error_stage == nullptr);
+    CHECK(st.contents == "new-remote-text");
+    CHECK(st.last_open_hwnd == 0xCAFE);
+    CHECK(st.last_set_mem == 0xBEEF);
+    CHECK(st.last_destroy_hwnd == 0xCAFE);
+    CHECK(st.free_count == 0);
+    CHECK(st.open_count == 1);
+    CHECK(st.close_count == 1);
+    CHECK(st.create_owner_count == 1);
+    CHECK(st.destroy_owner_count == 1);
+    const std::vector<std::string> expected{
+        "convert", "alloc", "create_owner", "open",
+        "before_empty", "empty", "set", "close", "destroy_owner"};
+    CHECK(st.trace == expected);
+  }
+
+  // Conversion failure: clipboard is never opened or emptied.
+  {
+    FakeClipboardState st;
+    st.fail_convert = true;
+    const auto res =
+        execute_clipboard_write_transaction("bad", st.make_ops());
+    CHECK(!res.ok);
+    CHECK(std::string_view(res.error_stage) == "convert_utf16");
+    CHECK(st.contents == "previous-user-text");
+    CHECK(st.alloc_count == 0);
+    CHECK(st.open_count == 0);
+    CHECK(st.empty_count == 0);
+    CHECK(st.close_count == 0);
+  }
+
+  // GlobalAlloc failure: clipboard is never opened or emptied; previous
+  // clipboard content stays completely intact.
+  {
+    FakeClipboardState st;
+    st.fail_alloc = true;
+    const auto res =
+        execute_clipboard_write_transaction("hello", st.make_ops());
+    CHECK(!res.ok);
+    CHECK(std::string_view(res.error_stage) == "alloc_global_mem");
+    CHECK(st.contents == "previous-user-text");
+    CHECK(st.open_count == 0);
+    CHECK(st.empty_count == 0);
+    CHECK(st.close_count == 0);
+    CHECK(st.free_count == 0);
+  }
+
+  // Owner window creation failure: frees pre-allocated memory, never opens or
+  // empties clipboard.
+  {
+    FakeClipboardState st;
+    st.fail_create_owner = true;
+    const auto res =
+        execute_clipboard_write_transaction("hello", st.make_ops());
+    CHECK(!res.ok);
+    CHECK(std::string_view(res.error_stage) == "create_owner_window");
+    CHECK(st.contents == "previous-user-text");
+    CHECK(st.free_count == 1);
+    CHECK(st.open_count == 0);
+    CHECK(st.empty_count == 0);
+    CHECK(st.destroy_owner_count == 0);
+  }
+
+  // OpenClipboard failure: destroys owner, frees memory, never calls
+  // EmptyClipboard or CloseClipboard.
+  {
+    FakeClipboardState st;
+    st.fail_open = true;
+    const auto res =
+        execute_clipboard_write_transaction("hello", st.make_ops());
+    CHECK(!res.ok);
+    CHECK(std::string_view(res.error_stage) == "open_clipboard");
+    CHECK(st.contents == "previous-user-text");
+    CHECK(st.empty_count == 0);
+    CHECK(st.close_count == 0);
+    CHECK(st.destroy_owner_count == 1);
+    CHECK(st.free_count == 1);
+  }
+
+  // EmptyClipboard failure: closes clipboard, destroys owner, frees memory.
+  {
+    FakeClipboardState st;
+    st.fail_empty = true;
+    const auto res =
+        execute_clipboard_write_transaction("hello", st.make_ops());
+    CHECK(!res.ok);
+    CHECK(std::string_view(res.error_stage) == "empty_clipboard");
+    CHECK(st.contents == "previous-user-text");
+    CHECK(st.set_count == 0);
+    CHECK(st.close_count == 1);
+    CHECK(st.destroy_owner_count == 1);
+    CHECK(st.free_count == 1);
+  }
+
+  // SetClipboardData failure: closes clipboard, destroys owner, frees memory,
+  // and reports failure to caller.
+  {
+    FakeClipboardState st;
+    st.fail_set = true;
+    const auto res =
+        execute_clipboard_write_transaction("hello", st.make_ops());
+    CHECK(!res.ok);
+    CHECK(std::string_view(res.error_stage) == "set_clipboard_data");
+    CHECK(st.close_count == 1);
+    CHECK(st.destroy_owner_count == 1);
+    CHECK(st.free_count == 1);
+    CHECK(st.last_set_mem == 0xBEEF);
+    CHECK(st.last_free_mem == 0xBEEF);
+    CHECK(st.last_destroy_hwnd == 0xCAFE);
+    const std::vector<std::string> expected{
+        "convert", "alloc", "create_owner", "open", "before_empty",
+        "empty", "set", "close", "destroy_owner", "free"};
+    CHECK(st.trace == expected);
+  }
+
+  // HostController validation & result propagation checks.
+  const auto tmp_settings =
+      std::filesystem::temp_directory_path() /
+      ("deskmate-win-p1-07-" +
+       std::to_string(
+           std::chrono::steady_clock::now().time_since_epoch().count()) +
+       ".json");
+  HostController controller({}, tmp_settings.string());
+  CHECK(controller.handle_remote_clipboard_text("") ==
+        ClipboardWriteResult::Skipped);
+  CHECK(controller.handle_remote_clipboard_text(std::string("\xFF\xFE")) ==
+        ClipboardWriteResult::Skipped);
+  controller.handle_screen_lock_changed(true);
+  CHECK(controller.handle_remote_clipboard_text("locked-text") ==
+        ClipboardWriteResult::Skipped);
+  controller.handle_screen_lock_changed(false);
+  controller.set_clipboard_sync_enabled(false);
+  CHECK(controller.handle_remote_clipboard_text("disabled-text") ==
+        ClipboardWriteResult::Skipped);
+  controller.set_clipboard_sync_enabled(true);
+#ifndef _WIN32
+  CHECK(controller.handle_remote_clipboard_text("valid-text") ==
+        ClipboardWriteResult::Written);
+#endif
+  std::error_code ec;
+  std::filesystem::remove(tmp_settings, ec);
+}
+
+void test_p0_05_lan_trust_revocation_persist_failure() {
+  using namespace deskmate::windows;
+  namespace fs = std::filesystem;
+
+  const auto stamp =
+      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+  const auto tmp_settings =
+      fs::temp_directory_path() / ("deskmate-win-p0-05-" + stamp + ".json");
+  HostController controller({}, tmp_settings.string());
+
+  // Unloaded trust store and empty fingerprint must report false.
+  CHECK(!controller.revoke_lan_device(""));
+  CHECK(!controller.revoke_lan_device("deadbeef"));
+  CHECK(!controller.clear_lan_trusted_devices());
+
+  std::error_code ec;
+#ifndef _WIN32
+  const fs::path dir =
+      fs::temp_directory_path() / ("deskmate-win-p0-05-lan-" + stamp);
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir, ec);
+  const fs::path trust_file = dir / "lan_trust.json";
+  const fs::path backup_file = dir / "lan_trust.json.bak";
+  {
+    std::ofstream out(trust_file);
+    out << "{\n"
+        << "  \"version\": 2,\n"
+        << "  \"host_ed25519_seed\": \"" << std::string(64, '2') << "\",\n"
+        << "  \"trusted_devices\": [\n"
+        << "    {\n"
+        << "      \"fingerprint\": \"placeholder\",\n"
+        << "      \"ed25519_public\": \"" << std::string(64, '5') << "\",\n"
+        << "      \"device_name\": \"WinTest Tablet\",\n"
+        << "      \"platform\": 2,\n"
+        << "      \"last_seen_epoch_s\": 1700000001\n"
+        << "    }\n"
+        << "  ]\n"
+        << "}\n";
+  }
+
+  auto store = std::make_unique<deskmate::platform::LanIdentityStore>();
+  CHECK(store->load_or_create(trust_file.string()));
+  CHECK(store->trusted_count() == 1);
+  const std::string fp = store->trusted_devices()[0].fingerprint;
+  CHECK(!fp.empty());
+  HostControllerDisplayTestAccess::set_lan_trust_store(controller,
+                                                       std::move(store));
+
+  auto ch = std::make_shared<HostControllerDisplayTestAccess::Channel>();
+  ch->link_id = 7001;
+  ch->is_lan = true;
+  ch->lan_fingerprint = fp;
+  HostControllerDisplayTestAccess::add(controller, ch);
+
+  // Replace trust file with directory so atomic rename fails deterministically.
+  fs::rename(trust_file, backup_file, ec);
+  CHECK(!ec);
+  fs::create_directory(trust_file, ec);
+  CHECK(!ec);
+
+  CHECK(!controller.revoke_lan_device(fp));
+  CHECK(ch->disconnect_requested.load(std::memory_order_acquire));
+  CHECK(HostControllerDisplayTestAccess::lan_trust_store(controller)
+            ->trusted_count() == 0);
+  // Retry while still unwritable must keep returning false.
+  CHECK(!controller.revoke_lan_device(fp));
+
+  // Restore trust file and verify retry persists cleanly and returns true.
+  fs::remove(trust_file, ec);
+  fs::rename(backup_file, trust_file, ec);
+  CHECK(!ec);
+  CHECK(controller.revoke_lan_device(fp));
+
+  // Clear trusted devices must also disconnect active LAN links and fail on save error.
+  ch->disconnect_requested.store(false, std::memory_order_release);
+  fs::rename(trust_file, backup_file, ec);
+  fs::create_directory(trust_file, ec);
+  CHECK(!controller.clear_lan_trusted_devices());
+  CHECK(ch->disconnect_requested.load(std::memory_order_acquire));
+
+  fs::remove(trust_file, ec);
+  fs::rename(backup_file, trust_file, ec);
+  CHECK(controller.clear_lan_trusted_devices());
+
+  fs::remove_all(dir, ec);
+#endif
+
+  std::filesystem::remove(tmp_settings, ec);
+}
+
+void test_p1_06_dual_device_mic_preemption_no_stale_pcm() {
+  using namespace deskmate::windows;
+  using namespace deskmate::protocol;
+
+  auto make_pcm_bytes = [](std::int16_t val, std::size_t frames) {
+    std::vector<std::uint8_t> out(frames * sizeof(std::int16_t));
+    for (std::size_t i = 0; i < frames; ++i) {
+      std::memcpy(out.data() + i * sizeof(std::int16_t), &val, sizeof(val));
+    }
+    return out;
+  };
+  auto near_f = [](float a, float b) { return std::fabs(a - b) < 1e-4F; };
+
+  constexpr std::int16_t kSigA = 10000;
+  constexpr std::int16_t kSigB = -10000;
+  constexpr std::int16_t kSigNewA = 20000;
+  const float f_sig_a = static_cast<float>(kSigA) / 32768.0F;
+  const float f_sig_b = static_cast<float>(kSigB) / 32768.0F;
+  const float f_sig_new_a = static_cast<float>(kSigNewA) / 32768.0F;
+  const auto pcm_a = make_pcm_bytes(kSigA, 128);
+  const auto pcm_b = make_pcm_bytes(kSigB, 128);
+  const auto pcm_new_a = make_pcm_bytes(kSigNewA, 128);
+
+  // Part 1: Cross-platform VirtualMicOutput atomic owner/gen + clear + ABA.
+  {
+    VirtualMicOutput vm;
+    float rms = -1.0F;
+
+    // Without owner, writes are rejected.
+    CHECK(!vm.write_pcm_s16_if_owner(1, 1, pcm_a.data(), pcm_a.size(), 1, false,
+                                     &rms));
+    CHECK(rms == -1.0F);
+    CHECK(vm.available_frames() == 0);
+
+    // Owner A (gen 1) writes PCM signature +10000.
+    vm.set_owner_and_clear(1, 1);
+    CHECK(vm.write_pcm_s16_if_owner(1, 1, pcm_a.data(), pcm_a.size(), 1, false,
+                                    &rms));
+    CHECK(rms > 0.0F);
+    CHECK(vm.available_frames() == 128);
+
+    // Preempt to B (gen 2): residual samples from A must be cleared atomically.
+    vm.set_owner_and_clear(2, 2);
+    CHECK(vm.available_frames() == 0);
+
+    // Stale A (gen 1) write must be dropped without mutating buffer or rms.
+    rms = -1.0F;
+    CHECK(!vm.write_pcm_s16_if_owner(1, 1, pcm_a.data(), pcm_a.size(), 1, false,
+                                     &rms));
+    CHECK(rms == -1.0F);
+    CHECK(vm.available_frames() == 0);
+
+    // B writes -10000; only B's signature is present.
+    CHECK(vm.write_pcm_s16_if_owner(2, 2, pcm_b.data(), pcm_b.size(), 1, false,
+                                    &rms));
+    std::vector<float> out(128, 0.0F);
+    CHECK(vm.pop_frames_for_test(out.data(), out.size(), 1) == 128);
+    for (float s : out) {
+      CHECK(!near_f(s, f_sig_a));
+      CHECK(near_f(s, f_sig_b));
+    }
+
+    // ABA: A (gen 1) -> B (gen 2) -> A (gen 3); stale gen 1 must be rejected.
+    vm.set_owner_and_clear(1, 3);
+    CHECK(vm.available_frames() == 0);
+    rms = -1.0F;
+    CHECK(!vm.write_pcm_s16_if_owner(1, 1, pcm_a.data(), pcm_a.size(), 1, false,
+                                     &rms));
+    CHECK(rms == -1.0F);
+    CHECK(vm.available_frames() == 0);
+    CHECK(vm.write_pcm_s16_if_owner(1, 3, pcm_new_a.data(), pcm_new_a.size(), 1,
+                                    false, &rms));
+    CHECK(vm.pop_frames_for_test(out.data(), out.size(), 1) == 128);
+    for (float s : out) {
+      CHECK(!near_f(s, f_sig_a));
+      CHECK(near_f(s, f_sig_new_a));
+    }
+
+    // Mute clears residual audio and prevents pre-mute unmuted writes from
+    // injecting non-zero audio.
+    CHECK(vm.write_pcm_s16_if_owner(1, 3, pcm_new_a.data(), pcm_new_a.size(), 1,
+                                    false, &rms));
+    CHECK(vm.set_owner_muted(1, 3, true, /*clear_ring=*/true));
+    CHECK(vm.available_frames() == 0);
+    CHECK(vm.write_pcm_s16_if_owner(1, 3, pcm_new_a.data(), pcm_new_a.size(), 1,
+                                    false, &rms));
+    CHECK(rms == 0.0F);
+    CHECK(vm.pop_frames_for_test(out.data(), out.size(), 1) == 128);
+    for (float s : out) {
+      CHECK(s == 0.0F);
+    }
+
+    // Stale clear from wrong owner/gen must not affect current owner.
+    CHECK(!vm.clear_owner_if_matches(1, 1));
+    CHECK(!vm.clear_owner_if_matches(2, 3));
+    CHECK(vm.clear_owner_if_matches(1, 3));
+    CHECK(!vm.write_pcm_s16_if_owner(1, 3, pcm_new_a.data(), pcm_new_a.size(),
+                                     1, false, &rms));
+  }
+
+#ifndef _WIN32
+  // Part 2: Full HostController dual-device concurrent preemption stress test.
+  {
+    struct NoopMicSession final : public LinkSession {
+      explicit NoopMicSession(std::uint64_t id) : id_(id) {
+        identity_.serial = "p1-06-mic-" + std::to_string(id);
+      }
+      std::uint64_t id() const override { return id_; }
+      const deskmate::platform::AoaIdentity& identity() const override {
+        return identity_;
+      }
+      SessionState state() const override { return SessionState::Streaming; }
+      std::string negotiated_summary() const override { return {}; }
+      LinkStats stats() const override { return {}; }
+      void submit_video(std::vector<std::uint8_t>, std::uint64_t, bool) override {}
+      std::vector<InputEvent> take_input() override { return {}; }
+      std::uint32_t take_keyframe_request() override { return 0; }
+      bool capture_requested() const override { return true; }
+      bool input_requested() const override { return true; }
+      std::optional<StreamProfile> negotiated_profile() const override {
+        return std::nullopt;
+      }
+      WorkMode work_mode() const override { return WorkMode::ExtendedDisplay; }
+      void pump() override {}
+      void stop() override {}
+      bool send_mic_control(MicControlMessage) override { return true; }
+      std::uint64_t id_{0};
+      deskmate::platform::AoaIdentity identity_;
+    };
+
+    HostController controller;
+    auto& vm = HostControllerDisplayTestAccess::virtual_mic(controller);
+    auto ch_a = std::make_shared<HostControllerDisplayTestAccess::Channel>();
+    ch_a->link_id = 501;
+    ch_a->session = std::make_shared<NoopMicSession>(ch_a->link_id);
+    auto ch_b = std::make_shared<HostControllerDisplayTestAccess::Channel>();
+    ch_b->link_id = 502;
+    ch_b->session = std::make_shared<NoopMicSession>(ch_b->link_id);
+    HostControllerDisplayTestAccess::add(controller, ch_a);
+    HostControllerDisplayTestAccess::add(controller, ch_b);
+
+    MicControlMessage ack{};
+    ack.command = MicControlCommand::StatusReport;
+    ack.flags = kMicControlFlagAck;
+    ack.channels = kDefaultMicChannels;
+    ack.sample_rate_hz = kDefaultMicSampleRateHz;
+
+    const auto acq_a1 =
+        HostControllerDisplayTestAccess::acquire_mic(controller, ch_a, ack);
+    CHECK(acq_a1.acquired);
+    CHECK(ch_a->mic_owner_gen.load(std::memory_order_acquire) ==
+          acq_a1.generation);
+
+    // Concurrent writers for A and B racing with A -> B -> A -> B preemption.
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> gen_a{acq_a1.generation};
+    std::atomic<std::uint64_t> gen_b{0};
+    std::atomic<std::uint64_t> stale_samples{0};
+
+    std::thread writer_a([&]() {
+      while (!stop.load(std::memory_order_acquire)) {
+        const std::uint64_t g = gen_a.load(std::memory_order_acquire);
+        if (g != 0) {
+          float rms = 0.0F;
+          (void)vm.write_pcm_s16_if_owner(ch_a->link_id, g, pcm_a.data(),
+                                          pcm_a.size(), 1, false, &rms);
+        }
+      }
+    });
+    std::thread writer_b([&]() {
+      while (!stop.load(std::memory_order_acquire)) {
+        const std::uint64_t g = gen_b.load(std::memory_order_acquire);
+        if (g != 0) {
+          float rms = 0.0F;
+          (void)vm.write_pcm_s16_if_owner(ch_b->link_id, g, pcm_b.data(),
+                                          pcm_b.size(), 1, false, &rms);
+        }
+      }
+    });
+
+    for (int i = 0; i < 400; ++i) {
+      if (i % 2 == 0) {
+        gen_b.store(0, std::memory_order_release);
+        const auto res =
+            HostControllerDisplayTestAccess::acquire_mic(controller, ch_b, ack);
+        CHECK(res.acquired);
+        CHECK(vm.available_frames() == 0);
+        // Stale gen from A must fail immediately after B takes ownership.
+        if (vm.write_pcm_s16_if_owner(ch_a->link_id, acq_a1.generation,
+                                      pcm_a.data(), pcm_a.size(), 1, false,
+                                      nullptr)) {
+          stale_samples.fetch_add(1, std::memory_order_relaxed);
+        }
+        gen_b.store(res.generation, std::memory_order_release);
+      } else {
+        gen_a.store(0, std::memory_order_release);
+        const auto res =
+            HostControllerDisplayTestAccess::acquire_mic(controller, ch_a, ack);
+        CHECK(res.acquired);
+        CHECK(vm.available_frames() == 0);
+        // ABA: A's original gen_a1 must STILL be rejected even though A owns!
+        if (vm.write_pcm_s16_if_owner(ch_a->link_id, acq_a1.generation,
+                                      pcm_a.data(), pcm_a.size(), 1, false,
+                                      nullptr)) {
+          stale_samples.fetch_add(1, std::memory_order_relaxed);
+        }
+        gen_a.store(res.generation, std::memory_order_release);
+      }
+      std::this_thread::yield();
+    }
+
+    const std::uint64_t final_active =
+        HostControllerDisplayTestAccess::active_mic_link_id(controller);
+    HostControllerDisplayTestAccess::release_mic(
+        controller, final_active == ch_a->link_id ? ch_a : ch_b);
+    gen_a.store(0, std::memory_order_release);
+    gen_b.store(0, std::memory_order_release);
+    stop.store(true, std::memory_order_release);
+    writer_a.join();
+    writer_b.join();
+
+    CHECK(stale_samples.load() == 0);
+    CHECK(vm.available_frames() == 0);
+    CHECK(HostControllerDisplayTestAccess::active_mic_link_id(controller) == 0);
+    CHECK(ch_a->mic_owner_gen.load(std::memory_order_acquire) == 0);
+    CHECK(ch_b->mic_owner_gen.load(std::memory_order_acquire) == 0);
+  }
+#endif
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
   if (argc == 2 && std::string_view(argv[1]) == "--strict-dxgi-probe") {
@@ -17951,6 +18662,10 @@ int main(int argc, char** argv) {
   test_w3a_mft_reaper_bounds_retries_and_exposes_stats();
   test_cr2_mft_reaper_reaps_abandoned_without_new_task();
   test_w4a_updater_url_allowlist_and_download_limit();
+  test_p0_04_resume_preserves_screen_lock_state();
+  test_p1_07_clipboard_write_transaction_safety();
+  test_p0_05_lan_trust_revocation_persist_failure();
+  test_p1_06_dual_device_mic_preemption_no_stale_pcm();
 
   if (failures != 0) {
     return 1;

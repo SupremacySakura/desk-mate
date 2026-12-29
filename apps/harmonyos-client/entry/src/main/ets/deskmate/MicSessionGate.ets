@@ -47,6 +47,10 @@ export class MicSessionGate {
 
   public onHostStop(): void {
     this.invalidatePendingPermission();
+    // Clear handled markers so a subsequent host Start cleanly restarts
+    // capture even if the generation tuple is unchanged.
+    this.lastRequestedSessionGen = 0;
+    this.lastRequestedRequestGen = 0;
   }
 
   public beginPermissionRequestIfNeeded(
@@ -60,6 +64,8 @@ export class MicSessionGate {
     if (!connected || !streaming || !micRequested || !this.appInForeground) {
       if (!micRequested || !connected || !streaming) {
         this.invalidatePendingPermission();
+        this.lastRequestedSessionGen = 0;
+        this.lastRequestedRequestGen = 0;
       }
       return undefined;
     }

@@ -111,3 +111,24 @@ for test_file in "${TEST_FILES[@]}"; do
   echo "==> java dev.deskmate.client.$class_name"
   (cd "$ROOT" && "$JDK_HOME/bin/java" -cp "$TMP_CLASSES" "dev.deskmate.client.$class_name")
 done
+
+# Isolated AppUpdater race/cancellation regression test compiled against the
+# real AppUpdater.java + UpdatePolicy.java using minimal Android stubs.
+TMP_UPDATER_CLASSES="$(mktemp -d)"
+trap 'rm -rf "$TMP_CLASSES" "$TMP_UPDATER_CLASSES"' EXIT
+
+UPDATER_STUBS=()
+while IFS= read -r stub; do
+  UPDATER_STUBS+=("$stub")
+done < <(find "$TEST_DIR/stubs_updater" -name '*.java' -type f | sort)
+
+echo "==> javac AppUpdaterRaceTest (real AppUpdater.java with stubs_updater)"
+"$JDK_HOME/bin/javac" --release 17 -Werror -Xlint:all \
+  -d "$TMP_UPDATER_CLASSES" \
+  "${UPDATER_STUBS[@]}" \
+  "$JAVA_SRC/UpdatePolicy.java" \
+  "$JAVA_SRC/AppUpdater.java" \
+  "$TEST_DIR/updater/AppUpdaterRaceTest.java"
+
+echo "==> java dev.deskmate.client.AppUpdaterRaceTest"
+(cd "$ROOT" && "$JDK_HOME/bin/java" -cp "$TMP_UPDATER_CLASSES" dev.deskmate.client.AppUpdaterRaceTest)

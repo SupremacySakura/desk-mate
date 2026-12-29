@@ -491,7 +491,74 @@ float VirtualMicOutput::write_pcm_s16(const std::uint8_t* pcm_bytes,
   return ring_.push_pcm_s16(pcm_bytes, byte_count, channels, muted);
 }
 
-void VirtualMicOutput::silence() noexcept { ring_.clear(); }
+void VirtualMicOutput::set_owner_and_clear(std::uint64_t link_id,
+                                           std::uint64_t generation) noexcept {
+  std::lock_guard lock(owner_mutex_);
+  ring_.clear();
+  owner_link_id_ = link_id;
+  owner_gen_ = generation;
+  owner_muted_ = false;
+}
+
+void VirtualMicOutput::clear_owner_and_silence() noexcept {
+  std::lock_guard lock(owner_mutex_);
+  owner_link_id_ = 0;
+  owner_gen_ = 0;
+  owner_muted_ = false;
+  ring_.clear();
+}
+
+bool VirtualMicOutput::clear_owner_if_matches(
+    std::uint64_t link_id, std::uint64_t generation) noexcept {
+  std::lock_guard lock(owner_mutex_);
+  if (link_id == 0 || owner_link_id_ != link_id ||
+      (generation != 0 && owner_gen_ != generation)) {
+    return false;
+  }
+  owner_link_id_ = 0;
+  owner_gen_ = 0;
+  owner_muted_ = false;
+  ring_.clear();
+  return true;
+}
+
+bool VirtualMicOutput::set_owner_muted(std::uint64_t link_id,
+                                       std::uint64_t generation, bool muted,
+                                       bool clear_ring) noexcept {
+  std::lock_guard lock(owner_mutex_);
+  if (link_id == 0 || generation == 0 || owner_link_id_ != link_id ||
+      owner_gen_ != generation) {
+    return false;
+  }
+  owner_muted_ = muted;
+  if (clear_ring) {
+    ring_.clear();
+  }
+  return true;
+}
+
+bool VirtualMicOutput::write_pcm_s16_if_owner(
+    std::uint64_t link_id, std::uint64_t generation,
+    const std::uint8_t* pcm_bytes, std::size_t byte_count,
+    std::uint8_t channels, bool muted, float* rms_out) noexcept {
+  std::lock_guard lock(owner_mutex_);
+  if (link_id == 0 || generation == 0 || owner_link_id_ != link_id ||
+      owner_gen_ != generation) {
+    return false;
+  }
+  const bool eff_muted = muted || owner_muted_;
+  const float rms =
+      ring_.push_pcm_s16(pcm_bytes, byte_count, channels, eff_muted);
+  if (rms_out != nullptr) {
+    *rms_out = rms;
+  }
+  return true;
+}
+
+void VirtualMicOutput::silence() noexcept {
+  std::lock_guard lock(owner_mutex_);
+  ring_.clear();
+}
 
 std::string VirtualMicOutput::active_device_name() const {
   std::lock_guard lock(info_mutex_);
@@ -567,7 +634,7 @@ bool VirtualMicOutput::start(std::string* error_out) {
     return false;
   }
 
-  ring_.clear();
+  clear_owner_and_silence();
   stop_requested_.store(false, std::memory_order_release);
   running_.store(true, std::memory_order_release);
   worker_ = std::thread([this]() { worker_loop(); });
@@ -588,7 +655,7 @@ void VirtualMicOutput::stop() {
       CloseHandle(static_cast<HANDLE>(stop_event_));
       stop_event_ = nullptr;
     }
-    ring_.clear();
+    clear_owner_and_silence();
     running_.store(false, std::memory_order_release);
   }
   force_restore_default_input();
@@ -847,7 +914,7 @@ VirtualMicStatus VirtualMicOutput::probe_vbcable() {
 bool VirtualMicOutput::start(std::string* error_out) {
   std::lock_guard lock(lifecycle_mutex_);
   (void)error_out;
-  ring_.clear();
+  clear_owner_and_silence();
   running_.store(true, std::memory_order_release);
   return true;
 }
@@ -855,7 +922,7 @@ bool VirtualMicOutput::start(std::string* error_out) {
 void VirtualMicOutput::stop() {
   {
     std::lock_guard lock(lifecycle_mutex_);
-    ring_.clear();
+    clear_owner_and_silence();
     running_.store(false, std::memory_order_release);
   }
   force_restore_default_input();

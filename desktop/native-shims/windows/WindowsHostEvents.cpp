@@ -127,6 +127,9 @@ WindowsHostEvents::WindowsHostEvents(windows::HostController& controller) {
     }
     const bool clipboard = AddClipboardFormatListener(hwnd) != FALSE;
     const bool session = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != FALSE;
+    if (session && windows::query_windows_session_locked().value_or(false)) {
+      controller.handle_screen_lock_changed(true);
+    }
     ready.set_value(hwnd);
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

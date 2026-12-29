@@ -111,8 +111,30 @@ class VirtualMicOutput {
 
   float write_pcm_s16(const std::uint8_t* pcm_bytes, std::size_t byte_count,
                       std::uint8_t channels, bool muted) noexcept;
+  void set_owner_and_clear(std::uint64_t link_id,
+                           std::uint64_t generation) noexcept;
+  void clear_owner_and_silence() noexcept;
+  bool clear_owner_if_matches(std::uint64_t link_id,
+                              std::uint64_t generation) noexcept;
+  bool set_owner_muted(std::uint64_t link_id, std::uint64_t generation,
+                       bool muted, bool clear_ring = false) noexcept;
+  /// Atomically validates `(link_id, generation)` against the active owner
+  /// under `owner_mutex_` before writing PCM into the ring buffer. Returns
+  /// false without modifying the ring buffer or `*rms_out` if ownership changed.
+  bool write_pcm_s16_if_owner(std::uint64_t link_id, std::uint64_t generation,
+                              const std::uint8_t* pcm_bytes,
+                              std::size_t byte_count, std::uint8_t channels,
+                              bool muted, float* rms_out = nullptr) noexcept;
   void silence() noexcept;
   std::string active_device_name() const;
+  /// Test/diagnostic helper to inspect buffered frames safely.
+  std::size_t pop_frames_for_test(float* out, std::size_t frame_count,
+                                  std::uint16_t out_channels) noexcept {
+    return ring_.pop_frames(out, frame_count, out_channels);
+  }
+  std::size_t available_frames() const noexcept {
+    return ring_.available_frames();
+  }
 
   /// Synchronizes the Windows default recording device with the virtual mic
   /// lifecycle when `auto_switch_enabled` is true. Safe no-op on non-Windows
@@ -134,6 +156,12 @@ class VirtualMicOutput {
 #ifdef _WIN32
   void* stop_event_{nullptr};  // HANDLE on Windows
 #endif
+  // Lock ordering: lifecycle_mutex_ -> owner_mutex_ -> ring_.mutex_.
+  // Never acquire lifecycle_mutex_ or owner_mutex_ from worker_loop/pop_frames.
+  mutable std::mutex owner_mutex_;
+  std::uint64_t owner_link_id_{0};
+  std::uint64_t owner_gen_{0};
+  bool owner_muted_{false};
   VirtualMicRingBuffer ring_;
 
   mutable std::mutex info_mutex_;

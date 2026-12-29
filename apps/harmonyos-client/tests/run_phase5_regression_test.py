@@ -126,10 +126,44 @@ def main() -> int:
         "pub extern \"C\" fn dm_ohos_runtime_v1() -> *const MobileRuntimeApi",
         "pub unsafe extern \"C\" fn dm_ohos_rt_start_usb",
         "pub unsafe extern \"C\" fn dm_ohos_rt_start_lan_json",
+        "pub unsafe extern \"C\" fn dm_ohos_string_free",
+        "pub unsafe extern \"C\" fn dm_ohos_lan_discover_json_owned",
+        "pub unsafe extern \"C\" fn dm_ohos_lan_probe_json_owned",
+        "dm_ohos_rt_take_clipboard_text_owned",
+        "rt.peek_clipboard_text_len()",
         "rt.build_session_config(base_device_config())",
         "rt.start_lan_with_config(options, config)",
     ):
         check(token in bridge_rs, f"ohos-ffi runtime_bridge.rs missing production Rust runtime binding: {token}")
+
+    ohos_header = read("rust/crates/deskmate-ohos-ffi/include/deskmate_ohos_runtime.h")
+    for token in (
+        "typedef struct DmOhosOwnedString",
+        "void dm_ohos_string_free(DmOhosOwnedString value);",
+        "dm_ohos_rt_snapshot_json_owned",
+        "dm_ohos_rt_touchbar_state_json_owned",
+        "dm_ohos_rt_take_clipboard_text_owned",
+        "dm_ohos_lan_discover_json_owned",
+        "dm_ohos_lan_probe_json_owned",
+        "dm_ohos_lan_trusted_hosts_json_owned",
+        "dm_ohos_lan_parse_pairing_uri_owned",
+    ):
+        check(token in ohos_header, f"deskmate_ohos_runtime.h missing single-call owned-string declaration: {token}")
+
+    check("ReadRustUtf8" not in napi_src,
+          "napi_init.cpp must not use double-call ReadRustUtf8 on side-effectful/dynamic FFI endpoints")
+    for token in (
+        "RustOwnedStringGuard",
+        "dm_ohos_string_free",
+        "dm_ohos_rt_snapshot_json_owned",
+        "dm_ohos_rt_touchbar_state_json_owned",
+        "dm_ohos_rt_take_clipboard_text_owned",
+        "dm_ohos_lan_discover_json_owned",
+        "dm_ohos_lan_probe_json_owned",
+        "dm_ohos_lan_trusted_hosts_json_owned",
+        "dm_ohos_lan_parse_pairing_uri_owned",
+    ):
+        check(token in napi_src, f"napi_init.cpp must use single-call owned-string ABI: missing {token}")
 
     # Window lifetime safety now lives in the Rust VideoDecoder leased-window refs and runtime surface detach ack
     vdec_rs = read("rust/crates/deskmate-ohos-ffi/src/video_decoder.rs")

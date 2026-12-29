@@ -546,16 +546,25 @@ void HostController::refresh_lan_pairing() {
   }
 }
 
-void HostController::revoke_lan_device(const std::string& fingerprint) {
+bool HostController::revoke_lan_device(const std::string& fingerprint) {
   if (fingerprint.empty()) {
-    return;
+    return false;
   }
+  bool revoked = false;
+  std::string persist_error;
   {
     std::lock_guard llock(lan_mutex_);
     if (lan_trust_store_ != nullptr) {
-      (void)lan_trust_store_->revoke_device(fingerprint);
+      revoked = lan_trust_store_->revoke_device(fingerprint);
+      if (!revoked) {
+        persist_error = lan_trust_store_->last_error();
+      }
+    } else {
+      persist_error = "LAN trust store not loaded";
     }
   }
+  // Always disconnect matching active LAN links for immediate session revocation,
+  // even if persisting the revocation to disk fails.
   std::vector<std::shared_ptr<LinkChannel>> to_disconnect;
   {
     std::lock_guard lock(mutex_);
@@ -570,15 +579,28 @@ void HostController::revoke_lan_device(const std::string& fingerprint) {
     ch->disconnect_requested.store(true, std::memory_order_release);
     wake_channel(ch);
   }
+  if (!persist_error.empty()) {
+    append_log("[lan] 撤销设备信任写入磁盘失败 (fp=" + fingerprint +
+               "): " + persist_error);
+  }
+  return revoked;
 }
 
-void HostController::clear_lan_trusted_devices() {
+bool HostController::clear_lan_trusted_devices() {
+  bool ok = false;
+  std::string persist_error;
   {
     std::lock_guard llock(lan_mutex_);
     if (lan_trust_store_ != nullptr) {
-      (void)lan_trust_store_->clear_trusted_devices();
+      ok = lan_trust_store_->clear_trusted_devices();
+      if (!ok) {
+        persist_error = lan_trust_store_->last_error();
+      }
+    } else {
+      persist_error = "LAN trust store not loaded";
     }
   }
+  // Always disconnect active LAN links immediately, even if disk write fails.
   std::vector<std::shared_ptr<LinkChannel>> to_disconnect;
   {
     std::lock_guard lock(mutex_);
@@ -593,6 +615,11 @@ void HostController::clear_lan_trusted_devices() {
     ch->disconnect_requested.store(true, std::memory_order_release);
     wake_channel(ch);
   }
+  if (!ok) {
+    append_log("[lan] 清空局域网信任设备写入磁盘失败: " +
+               (persist_error.empty() ? "unknown error" : persist_error));
+  }
+  return ok;
 }
 
 void HostController::register_win_mdns(std::uint16_t tcp_port,

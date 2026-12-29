@@ -4,7 +4,7 @@
 //! transport/recovery tracking.
 
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use deskmate_protocol::protocol::{
@@ -55,6 +55,7 @@ pub struct OrderedInputQueue {
     pen_queue: VecDeque<PenInputEvent>,
     next_seq: u64,
     input_rejected: u64,
+    input_resync_pending: bool,
     touch_enabled: bool,
     touches: TouchTracker,
 }
@@ -90,6 +91,9 @@ fn find_input_frame_end(queue: &VecDeque<(u64, InputEvent)>, start: usize) -> us
     }
     let mut idx = start;
     while idx < queue.len() {
+        if (queue[idx].1.flags & K_INPUT_FLAG_MULTI_TOUCH_FRAME) == 0 {
+            return idx;
+        }
         if (queue[idx].1.flags & K_INPUT_FLAG_FRAME_COMMIT) != 0 {
             return idx + 1;
         }
@@ -117,6 +121,7 @@ impl OrderedInputQueue {
             pen_queue: VecDeque::new(),
             next_seq: 0,
             input_rejected: 0,
+            input_resync_pending: false,
             touch_enabled: false,
             touches: TouchTracker::new(10),
         }
@@ -147,17 +152,28 @@ impl OrderedInputQueue {
         self.input_rejected = self.input_rejected.saturating_add(1);
     }
 
-    fn evict_input_range(&mut self, start: usize, end: usize) {
+    pub fn take_input_resync_pending(&mut self) -> bool {
+        std::mem::replace(&mut self.input_resync_pending, false)
+    }
+
+    fn evict_input_range(&mut self, start: usize, end: usize, non_coalescable: bool) {
         let count = end.saturating_sub(start);
         self.input_queue.drain(start..end);
         self.input_rejected = self.input_rejected.saturating_add(count as u64);
+        if non_coalescable && count > 0 {
+            self.input_resync_pending = true;
+        }
     }
 
     pub fn push_input(&mut self, event: InputEvent) -> bool {
         self.push_input_frame(std::slice::from_ref(&event)) == 1
     }
 
-    fn push_input_frame(&mut self, frame: &[InputEvent]) -> usize {
+    /// Atomically enqueues a whole input frame (e.g. multi-touch contact group).
+    /// Either every event in `frame` is enqueued together (evicting whole older
+    /// frames if needed for non-coalescable input), or the entire frame is
+    /// rejected without splitting. Returns `frame.len()` on accept or `0` on drop.
+    pub fn push_input_frame(&mut self, frame: &[InputEvent]) -> usize {
         if frame.is_empty() {
             return 0;
         }
@@ -176,7 +192,7 @@ impl OrderedInputQueue {
             while pos < self.input_queue.len() {
                 let end = find_input_frame_end(&self.input_queue, pos);
                 if frame_is_coalescable(&self.input_queue, pos, end) {
-                    self.evict_input_range(pos, end);
+                    self.evict_input_range(pos, end, false);
                     evicted = true;
                     break;
                 }
@@ -190,7 +206,7 @@ impl OrderedInputQueue {
             while pos < self.input_queue.len() {
                 let end = find_input_frame_end(&self.input_queue, pos);
                 if !frame_has_terminal_touch(&self.input_queue, pos, end) {
-                    self.evict_input_range(pos, end);
+                    self.evict_input_range(pos, end, true);
                     evicted = true;
                     break;
                 }
@@ -204,7 +220,7 @@ impl OrderedInputQueue {
                 break;
             }
             let first_end = find_input_frame_end(&self.input_queue, 0);
-            self.evict_input_range(0, first_end);
+            self.evict_input_range(0, first_end, true);
         }
 
         for event in frame {
@@ -306,6 +322,7 @@ impl OrderedInputQueue {
         self.pen_queue.clear();
         self.touches.reset();
         self.next_seq = 0;
+        self.input_resync_pending = false;
     }
 
     #[must_use]
@@ -736,6 +753,7 @@ pub struct MicOrchestrator {
     capture_active: bool,
     active_session_gen: u64,
     active_request_gen: u64,
+    stop_epoch: AtomicU64,
 }
 
 impl Default for MicOrchestrator {
@@ -756,7 +774,13 @@ impl MicOrchestrator {
             capture_active: false,
             active_session_gen: 0,
             active_request_gen: 0,
+            stop_epoch: AtomicU64::new(0),
         }
+    }
+
+    #[must_use]
+    pub fn stop_epoch(&self) -> u64 {
+        self.stop_epoch.load(Ordering::Acquire)
     }
 
     pub fn attach_hooks(&mut self, hooks: MicCaptureHooks) {
@@ -859,8 +883,12 @@ impl MicOrchestrator {
             .store(false, Ordering::Release);
         state.muted = true;
         state.rt.muted.store(true, Ordering::Release);
+        state.rt.ring.clear();
         state.uplink_queue.clear();
         self.ctx.has_pending_uplink.store(false, Ordering::Release);
+        if was_standby && !state.requested {
+            self.stop_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         if was_standby && is_streaming {
             enqueue_mic_control_message_locked(
                 &mut state,
@@ -969,10 +997,12 @@ impl MicOrchestrator {
             self.capture_active = false;
             self.active_session_gen = 0;
             self.active_request_gen = 0;
+            state.rt.ring.clear();
             state.uplink_queue.clear();
             self.ctx.has_pending_uplink.store(false, Ordering::Release);
             state.request_gen = state.request_gen.wrapping_add(1);
             state.control_seq = state.control_seq.wrapping_add(1);
+            self.stop_epoch.fetch_add(1, Ordering::AcqRel);
         }
         enqueue_mic_control_message_locked(&mut state, &self.ctx.has_pending_control, msg);
     }
@@ -1052,12 +1082,19 @@ impl MicOrchestrator {
                     self.capture_active = false;
                     self.active_session_gen = 0;
                     self.active_request_gen = 0;
+                    self.driver_flags
+                        .vibe_standby
+                        .store(false, Ordering::Release);
+                    self.driver_flags.host_ack.store(false, Ordering::Release);
+                    self.driver_flags.set_rms_level(0.0);
                     state.muted = true;
                     state.rt.muted.store(true, Ordering::Release);
+                    state.rt.ring.clear();
                     state.uplink_queue.clear();
                     self.ctx.has_pending_uplink.store(false, Ordering::Release);
                     state.request_gen = state.request_gen.wrapping_add(1);
                     state.control_seq = state.control_seq.wrapping_add(1);
+                    self.stop_epoch.fetch_add(1, Ordering::AcqRel);
                     needs_cleanup = state.active || state.capturer.is_some();
                 }
                 MicControlCommand::Mute => {
@@ -1081,6 +1118,7 @@ impl MicOrchestrator {
                         self.capture_active = false;
                         self.active_session_gen = 0;
                         self.active_request_gen = 0;
+                        self.stop_epoch.fetch_add(1, Ordering::AcqRel);
                         needs_cleanup = state.active || state.capturer.is_some();
                     } else if (msg.flags & K_MIC_CONTROL_FLAG_ACK) != 0 {
                         self.driver_flags.host_ack.store(true, Ordering::Release);
@@ -1167,6 +1205,7 @@ impl MicOrchestrator {
             .vibe_standby
             .store(false, Ordering::Release);
         self.driver_flags.set_rms_level(0.0);
+        self.stop_epoch.fetch_add(1, Ordering::AcqRel);
         self.ctx.has_pending_control.store(false, Ordering::Release);
         self.ctx.has_pending_uplink.store(false, Ordering::Release);
     }
@@ -1344,5 +1383,109 @@ mod tests {
         assert_eq!(q.input_rejected(), 4);
         assert_eq!(q.input_queue.len(), 0);
         assert_eq!(q.pen_queue.len(), MAX_QUEUED_PEN_INPUT);
+    }
+
+    #[test]
+    fn mic_orchestrator_bumps_stop_epoch_and_clears_standby_on_stop_and_driver_unavailable() {
+        let mut mic = MicOrchestrator::new();
+        mic.set_session_gen(7);
+        assert_eq!(mic.stop_epoch(), 0);
+
+        // Enter Vibe hot standby and receive host ACK.
+        assert!(mic.request_hot_standby(true, true));
+        mic.handle_inbound_control(MicControlMessage {
+            command: MicControlCommand::StatusReport,
+            flags: K_MIC_CONTROL_FLAG_ACK,
+            sample_rate_hz: K_DEFAULT_MIC_SAMPLE_RATE_HZ,
+            channels: K_DEFAULT_MIC_CHANNELS,
+        });
+        let tel = mic.telemetry();
+        assert!(tel.hot_standby);
+        assert!(tel.host_ack);
+        assert!(tel.muted);
+        assert!(!tel.requested);
+        assert_eq!(mic.stop_epoch(), 0);
+
+        // Host Stop clears standby/ack/rms and advances stop_epoch.
+        mic.set_rms_level(0.75);
+        mic.handle_inbound_control(MicControlMessage {
+            command: MicControlCommand::Stop,
+            flags: 0,
+            sample_rate_hz: 0,
+            channels: 0,
+        });
+        let tel = mic.telemetry();
+        assert!(!tel.hot_standby);
+        assert!(!tel.host_ack);
+        assert!(!tel.requested);
+        assert!(tel.muted);
+        assert_eq!(tel.rms_level, 0.0);
+        assert_eq!(mic.stop_epoch(), 1);
+
+        // Re-entering standby and exiting bumps stop_epoch again.
+        assert!(mic.request_hot_standby(true, true));
+        assert!(mic.request_hot_standby(false, true));
+        assert!(!mic.telemetry().hot_standby);
+        assert_eq!(mic.stop_epoch(), 2);
+
+        // DriverUnavailable clears standby and bumps stop_epoch.
+        assert!(mic.request_hot_standby(true, true));
+        mic.handle_inbound_control(MicControlMessage {
+            command: MicControlCommand::StatusReport,
+            flags: K_MIC_CONTROL_FLAG_DRIVER_UNAVAILABLE,
+            sample_rate_hz: 0,
+            channels: 0,
+        });
+        let tel = mic.telemetry();
+        assert!(tel.driver_unavailable);
+        assert!(!tel.hot_standby);
+        assert!(!tel.requested);
+        assert_eq!(mic.stop_epoch(), 3);
+
+        // Teardown bumps stop_epoch as well.
+        mic.reset_for_teardown();
+        assert_eq!(mic.stop_epoch(), 4);
+    }
+
+    #[test]
+    fn mic_orchestrator_stop_then_start_allows_fresh_gate_and_uplink() {
+        let mut mic = MicOrchestrator::new();
+        mic.set_session_gen(3);
+
+        // First Start -> gate -> uplink allowed.
+        mic.handle_inbound_control(MicControlMessage {
+            command: MicControlCommand::Start,
+            flags: 0,
+            sample_rate_hz: K_DEFAULT_MIC_SAMPLE_RATE_HZ,
+            channels: K_DEFAULT_MIC_CHANNELS,
+        });
+        let req1 = mic.telemetry().request_gen;
+        assert!(mic.set_capture_gate(true, 3, req1, true));
+        assert!(mic.enqueue_uplink_pcm(&[1, 2, 3, 4], K_DEFAULT_MIC_SAMPLE_RATE_HZ, 1, 0));
+
+        // Stop clears requested/gate and bumps stop_epoch + request_gen.
+        mic.handle_inbound_control(MicControlMessage {
+            command: MicControlCommand::Stop,
+            flags: 0,
+            sample_rate_hz: 0,
+            channels: 0,
+        });
+        assert!(!mic.telemetry().requested);
+        assert!(!mic.telemetry().capture_active);
+        assert!(!mic.enqueue_uplink_pcm(&[5, 6, 7, 8], K_DEFAULT_MIC_SAMPLE_RATE_HZ, 1, 0));
+        assert_eq!(mic.stop_epoch(), 1);
+
+        // Second Start gets a fresh request_gen and works again cleanly.
+        mic.handle_inbound_control(MicControlMessage {
+            command: MicControlCommand::Start,
+            flags: 0,
+            sample_rate_hz: K_DEFAULT_MIC_SAMPLE_RATE_HZ,
+            channels: K_DEFAULT_MIC_CHANNELS,
+        });
+        let req2 = mic.telemetry().request_gen;
+        assert!(req2 > req1);
+        assert!(mic.set_capture_gate(true, 3, req2, true));
+        assert!(mic.enqueue_uplink_pcm(&[9, 10, 11, 12], K_DEFAULT_MIC_SAMPLE_RATE_HZ, 1, 0));
+        assert_eq!(mic.drain_outbound_uplink(false).len(), 1);
     }
 }

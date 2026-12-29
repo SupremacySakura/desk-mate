@@ -647,9 +647,14 @@ fn open_or_focus_main_window(cx: &mut App) {
                                 if !unsupported {
                                     eprintln!("{err}");
                                 }
-                                return;
+                                return false;
                             }
                             eprintln!("{err}");
+                            // `lan.clear_trusted` updates toast and retry state synchronously
+                            // from the returned boolean so the user gets immediate feedback.
+                            if cmd == "lan.clear_trusted" {
+                                return false;
+                            }
                             let message = match cmd {
                                 "touch.set_mode" => "设置触控模式失败",
                                 "touch.set_gesture_mode" => "设置多指手势失败",
@@ -669,7 +674,9 @@ fn open_or_focus_main_window(cx: &mut App) {
                                     });
                                 })
                                 .detach();
+                            return false;
                         }
+                        true
                     }),
                     on_apply_layout: Rc::new(move |topo| {
                         let placements: Vec<DisplayPlacement> = topo

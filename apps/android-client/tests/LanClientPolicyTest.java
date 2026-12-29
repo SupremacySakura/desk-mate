@@ -461,5 +461,20 @@ public final class LanClientPolicyTest {
             "disconnected link must not use in-place reconnect");
         check(!LanClientPolicy.shouldUseInPlaceUsbReconnect(false, true, false, "streaming"),
             "unstarted engine must not use in-place reconnect");
+
+        // 6. Forget LAN host persistence failure gating & user messages (P0 #05).
+        check(!LanClientPolicy.shouldFinalizeForgetLanHost(false),
+            "forgetLanHost must not finalize UI removal when disk persistence fails");
+        check(LanClientPolicy.shouldFinalizeForgetLanHost(true),
+            "forgetLanHost finalizes UI removal only when disk persistence succeeds");
+        final String failMsg = LanClientPolicy.forgetLanHostResultMessage("Office-Mac", false);
+        check(failMsg.contains("移除失败") && failMsg.contains("重试") && !failMsg.contains("已遗忘"),
+            "forgetLanHost failure message reports failure and retry hint");
+        final String okMsg = LanClientPolicy.forgetLanHostResultMessage("Office-Mac", true);
+        check("已遗忘「Office-Mac」".equals(okMsg),
+            "forgetLanHost success message confirms removal");
+        final String fallbackOkMsg = LanClientPolicy.forgetLanHostResultMessage("  ", true);
+        check("已遗忘「该设备」".equals(fallbackOkMsg),
+            "forgetLanHost success message falls back cleanly for blank host name");
     }
 }

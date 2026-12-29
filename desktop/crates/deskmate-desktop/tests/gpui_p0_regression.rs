@@ -18,6 +18,7 @@ fn make_callbacks(commands: Rc<RefCell<Vec<(String, String)>>>) -> MainWindowCal
         on_hide_to_tray: Rc::new(|_, _| {}),
         on_exec_command: Rc::new(move |cmd, args| {
             commands.borrow_mut().push((cmd.to_string(), args.to_string()));
+            true
         }),
         on_apply_layout: Rc::new(|_| {}),
     }
@@ -332,6 +333,67 @@ fn main() {
                     "window 2 StudioMainWindow leaked after remove_window()"
                 );
                 println!("test p0_02_window_close_reopen_no_leak_bounded_notifies ({count} notifies) ... ok");
+            }
+
+            // ================================================================
+            // Test 4: P0-05 lan.clear_trusted failure preserves retry state
+            // ================================================================
+            {
+                use deskmate_ui::settings_pane::{
+                    apply_clear_lan_trusted_result, should_show_clear_lan_trusted_button,
+                    LAN_CLEAR_TRUSTED_PERSIST_FAILED_TOAST, LAN_CLEAR_TRUSTED_SUCCESS_TOAST,
+                };
+                use std::cell::Cell;
+
+                let state = cx.update(|cx| {
+                    cx.new(|_| {
+                        let mut s = AppState::new_demo(vec![]);
+                        s.lan_trusted_count = 2;
+                        s
+                    })
+                });
+                let persist_failed = Rc::new(Cell::new(false));
+                let fail_flag = Rc::clone(&persist_failed);
+                let cmd_calls = Rc::new(RefCell::new(Vec::new()));
+                let calls_cb = Rc::clone(&cmd_calls);
+                let next_ok = Rc::new(Cell::new(false));
+                let ok_cb = Rc::clone(&next_ok);
+                let exec_cb: deskmate_ui::main_window::BackendCommandCallback =
+                    Rc::new(move |cmd, args| {
+                        calls_cb.borrow_mut().push((cmd.to_string(), args.to_string()));
+                        ok_cb.get()
+                    });
+
+                let ok1 = exec_cb("lan.clear_trusted", "{}");
+                cx.update(|cx| {
+                    state.update(cx, |s, _| {
+                        apply_clear_lan_trusted_result(s, &fail_flag, ok1);
+                    });
+                });
+                assert!(persist_failed.get());
+                let (cnt1, toast1) = state.read_with(cx, |s, _| {
+                    (s.lan_trusted_count, s.toast_message.clone())
+                });
+                assert_eq!(cnt1, 2);
+                assert_eq!(toast1.as_deref(), Some(LAN_CLEAR_TRUSTED_PERSIST_FAILED_TOAST));
+                assert!(should_show_clear_lan_trusted_button(0, persist_failed.get()));
+
+                next_ok.set(true);
+                let ok2 = exec_cb("lan.clear_trusted", "{}");
+                cx.update(|cx| {
+                    state.update(cx, |s, _| {
+                        apply_clear_lan_trusted_result(s, &fail_flag, ok2);
+                    });
+                });
+                assert!(!persist_failed.get());
+                let (cnt2, toast2) = state.read_with(cx, |s, _| {
+                    (s.lan_trusted_count, s.toast_message.clone())
+                });
+                assert_eq!(cnt2, 0);
+                assert_eq!(toast2.as_deref(), Some(LAN_CLEAR_TRUSTED_SUCCESS_TOAST));
+                assert!(!should_show_clear_lan_trusted_button(0, persist_failed.get()));
+                assert_eq!(cmd_calls.borrow().len(), 2);
+                println!("test p0_05_lan_clear_trusted_failure_and_retry ... ok");
             }
 
             std::process::exit(0);

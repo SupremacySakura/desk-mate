@@ -1395,6 +1395,8 @@ struct NativeMicState<M> {
     callback_token: Arc<AtomicU64>,
     local_muted: Arc<AtomicBool>,
     aec_enabled: AtomicBool,
+    hot_standby_requested: AtomicBool,
+    last_engine_stop_epoch: AtomicU64,
     permission_denied: AtomicBool,
     last_auto_reopen_ns: AtomicU64,
     sample_rate_hz: AtomicU32,
@@ -1411,6 +1413,8 @@ impl<M: NativeMicCapturer> NativeMicState<M> {
             callback_token: Arc::new(AtomicU64::new(0)),
             local_muted: Arc::new(AtomicBool::new(true)),
             aec_enabled: AtomicBool::new(true),
+            hot_standby_requested: AtomicBool::new(false),
+            last_engine_stop_epoch: AtomicU64::new(0),
             permission_denied: AtomicBool::new(false),
             last_auto_reopen_ns: AtomicU64::new(0),
             sample_rate_hz: AtomicU32::new(48_000),
@@ -1612,6 +1616,9 @@ where
                 .unwrap_or_else(|e| e.into_inner());
             clip.clear();
         }
+        self.mic
+            .hot_standby_requested
+            .store(false, Ordering::Release);
         self.mic.ring.clear();
         {
             let mut touch = self.touch.lock().unwrap_or_else(|e| e.into_inner());
@@ -2719,6 +2726,13 @@ where
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .background = is_bg;
+            if is_bg {
+                self.shared
+                    .mic
+                    .hot_standby_requested
+                    .store(false, Ordering::Release);
+                self.stop_native_mic_nonblocking();
+            }
             self.shared
                 .enqueue_command(RuntimeCommand::SetBackground(is_bg));
         }
@@ -2898,6 +2912,16 @@ where
             .unwrap_or_default()
     }
 
+    #[must_use]
+    pub fn peek_clipboard_text_len(&self) -> usize {
+        self.shared
+            .clipboard_inbound
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .front()
+            .map_or(0, String::len)
+    }
+
     // --- Mic Uplink & Native Mic Orchestration ---
 
     pub fn set_mic_capture_gate(
@@ -2917,8 +2941,20 @@ where
 
     pub fn request_mic_hot_standby(&self, enabled: bool) -> bool {
         self.shared
+            .mic
+            .hot_standby_requested
+            .store(enabled, Ordering::Release);
+        self.shared
             .enqueue_command(RuntimeCommand::RequestMicHotStandby(enabled));
         true
+    }
+
+    #[must_use]
+    pub fn is_mic_hot_standby_requested(&self) -> bool {
+        self.shared
+            .mic
+            .hot_standby_requested
+            .load(Ordering::Acquire)
     }
 
     pub fn set_mic_muted(&self, muted: bool) -> bool {
@@ -3045,10 +3081,15 @@ where
 
     pub fn set_native_mic_local_muted(&self, muted: bool) {
         let mic = &self.shared.mic;
-        mic.local_muted.store(muted, Ordering::Release);
         if muted {
+            mic.local_muted.store(true, Ordering::Release);
             mic.ring.clear();
             mic.set_rms(0.0);
+        } else {
+            // Bump ring epoch before unmuting so any pre-mute callback preempted
+            // prior to muting cannot leak stale audio once unmuted.
+            mic.ring.clear();
+            mic.local_muted.store(false, Ordering::Release);
         }
         if let Ok(capturer) = mic.capturer.try_lock() {
             capturer.set_muted(mic.local_muted.load(Ordering::Acquire));
@@ -3132,6 +3173,11 @@ where
             .permission_denied
             .store(true, Ordering::Release);
         self.shared
+            .mic
+            .hot_standby_requested
+            .store(false, Ordering::Release);
+        self.stop_native_mic_nonblocking();
+        self.shared
             .enqueue_command(RuntimeCommand::ReportMicPermissionDenied);
     }
 
@@ -3214,6 +3260,63 @@ fn input_kind_from_u8(kind: u8) -> Option<InputKind> {
     }
 }
 
+fn flush_staged_input_frame<I, D, O>(
+    frame: &mut Vec<InputEvent>,
+    engine: &mut MobileEngine<I, SystemMonotonicClock, D, O>,
+) where
+    I: ByteIo,
+    D: VideoDecoderBackend,
+    O: AudioOutputBackend,
+{
+    if frame.is_empty() {
+        return;
+    }
+    engine.send_input_frame(frame);
+    frame.clear();
+}
+
+/// Drains a command batch into `engine`, keeping every `K_INPUT_FLAG_MULTI_TOUCH_FRAME`
+/// contact group intact via `MobileEngine::send_input_frame` so the second-level
+/// engine queue can never accept half a multi-touch frame.
+fn apply_pending_commands_to_engine<I, D, O, V, A, M>(
+    pending: Vec<QueuedCommand>,
+    session_epoch: u64,
+    engine: &mut MobileEngine<I, SystemMonotonicClock, D, O>,
+    shared: &RuntimeShared<V, A, M>,
+) where
+    I: ByteIo,
+    D: VideoDecoderBackend,
+    O: AudioOutputBackend,
+    V: VideoDecoderBackend + Send + 'static,
+    A: AudioOutputBackend + Send + 'static,
+    M: NativeMicCapturer + Send + 'static,
+{
+    let mut input_frame: Vec<InputEvent> = Vec::new();
+    for entry in pending {
+        if entry.command.is_transient() && entry.session_epoch != session_epoch {
+            continue;
+        }
+        match entry.command {
+            RuntimeCommand::SendInput(ev) => {
+                if (ev.flags & K_INPUT_FLAG_MULTI_TOUCH_FRAME) != 0 {
+                    input_frame.push(ev);
+                    if (ev.flags & K_INPUT_FLAG_FRAME_COMMIT) != 0 {
+                        flush_staged_input_frame(&mut input_frame, engine);
+                    }
+                } else {
+                    flush_staged_input_frame(&mut input_frame, engine);
+                    engine.send_input(ev);
+                }
+            }
+            other => {
+                flush_staged_input_frame(&mut input_frame, engine);
+                apply_command_to_engine(other, engine, shared);
+            }
+        }
+    }
+    flush_staged_input_frame(&mut input_frame, engine);
+}
+
 fn apply_command_to_engine<I, D, O, V, A, M>(
     cmd: RuntimeCommand,
     engine: &mut MobileEngine<I, SystemMonotonicClock, D, O>,
@@ -3274,6 +3377,21 @@ fn apply_command_to_engine<I, D, O, V, A, M>(
         }
         RuntimeCommand::SetBackground(bg) => {
             engine.set_background(bg);
+            // Guard against a stale queued SetBackground(true) killing a mic
+            // restarted after a newer foreground transition.
+            if bg
+                && shared
+                    .prefs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .background
+            {
+                shared
+                    .mic
+                    .hot_standby_requested
+                    .store(false, Ordering::Release);
+                shared.stop_native_mic();
+            }
         }
         RuntimeCommand::SetViewport(w, h) => {
             engine.set_viewport(w, h);
@@ -3316,7 +3434,18 @@ fn apply_command_to_engine<I, D, O, V, A, M>(
             engine.set_mic_capture_gate(active, session_gen, request_gen);
         }
         RuntimeCommand::RequestMicHotStandby(enabled) => {
-            engine.request_mic_hot_standby(enabled);
+            if !enabled {
+                let was_standby = engine.mic().telemetry().hot_standby;
+                engine.request_mic_hot_standby(false);
+                if !shared.mic.hot_standby_requested.load(Ordering::Acquire)
+                    && was_standby
+                    && !engine.mic().telemetry().requested
+                {
+                    shared.stop_native_mic();
+                }
+            } else {
+                engine.request_mic_hot_standby(true);
+            }
         }
         RuntimeCommand::SetMicMuted(muted) => {
             engine.set_mic_muted(muted);
@@ -3338,7 +3467,15 @@ fn apply_command_to_engine<I, D, O, V, A, M>(
             engine.send_mic_control(command, flags, sample_rate_hz, channels);
         }
         RuntimeCommand::ReportMicPermissionDenied => {
-            shared.mic.permission_denied.store(true, Ordering::Release);
+            // Only stop if no newer start_native_mic() cleared permission_denied
+            // while this command was in flight.
+            if shared.mic.permission_denied.load(Ordering::Acquire) {
+                shared
+                    .mic
+                    .hot_standby_requested
+                    .store(false, Ordering::Release);
+                shared.stop_native_mic();
+            }
             let _ = engine.send_mic_control(
                 MicControlCommand::StatusReport as u8,
                 K_MIC_CONTROL_FLAG_PERMISSION_DENIED,
@@ -3566,6 +3703,7 @@ fn mirror_engine_snapshot<I, D, O, V, A, M>(
             touch.display_refresh_hz(),
         )
     };
+    reconcile_native_mic_with_engine(engine, shared);
     let (mic_active, mic_aec, mic_rms) = (
         shared.mic.running.load(Ordering::Acquire),
         shared.mic.aec_enabled.load(Ordering::Acquire),
@@ -3783,6 +3921,14 @@ where
 {
     let rate = sample_rate_hz.max(8_000);
     let ch = channels.clamp(1, 2);
+    if shared
+        .prefs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .background
+    {
+        return false;
+    }
     let mut capturer = shared
         .mic
         .capturer
@@ -3820,6 +3966,7 @@ where
     let local_muted = Arc::clone(&mic.local_muted);
     let rms_bits = Arc::clone(&mic.rms_bits);
     let cb: PcmCallback = Arc::new(move |pcm: &[u8], sr: u32, c: u8| {
+        let start_epoch = ring.epoch();
         if !running.load(Ordering::Acquire)
             || callback_token.load(Ordering::Acquire) != cb_token
             || local_muted.load(Ordering::Acquire)
@@ -3838,12 +3985,15 @@ where
         if !running.load(Ordering::Acquire)
             || callback_token.load(Ordering::Acquire) != cb_token
             || local_muted.load(Ordering::Acquire)
+            || ring.epoch() != start_epoch
         {
             return;
         }
         rms_bits.store(clamped.to_bits(), Ordering::Release);
-        let _ = ring.push(pcm, sr, c, cb_token);
-        shared.wake.signal();
+        let pushed = ring.push_with_epoch(pcm, sr, c, cb_token, start_epoch);
+        if pushed > 0 {
+            shared.wake.signal();
+        }
     });
 
     let ok = capturer.open_mic(rate, ch, aec_ns_enabled, cb);
@@ -3910,6 +4060,53 @@ where
     start_native_mic_inner(shared, rate, ch, aec, None, Some(observed_token))
 }
 
+fn reconcile_native_mic_with_engine<I, D, O, V, A, M>(
+    engine: &MobileEngine<I, SystemMonotonicClock, D, O>,
+    shared: &RuntimeShared<V, A, M>,
+) where
+    I: ByteIo,
+    D: VideoDecoderBackend,
+    O: AudioOutputBackend,
+    V: VideoDecoderBackend + Send + 'static,
+    A: AudioOutputBackend + Send + 'static,
+    M: NativeMicCapturer + Send + 'static,
+{
+    let mic = &shared.mic;
+    let tel = engine.mic().telemetry();
+    let engine_stop_epoch = engine.mic().stop_epoch();
+    let prev_stop_epoch = mic
+        .last_engine_stop_epoch
+        .swap(engine_stop_epoch, Ordering::AcqRel);
+    let stop_epoch_changed = engine_stop_epoch != prev_stop_epoch;
+    let is_bg = shared
+        .prefs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .background;
+    let session_state = engine.session().state();
+    let session_ended = matches!(
+        session_state,
+        SessionState::Idle | SessionState::Stopped | SessionState::Failed
+    );
+    let should_stop = is_bg
+        || tel.driver_unavailable
+        || session_ended
+        || (stop_epoch_changed && !tel.requested && !tel.hot_standby);
+    if should_stop {
+        if !tel.hot_standby
+            && (stop_epoch_changed || is_bg || tel.driver_unavailable || session_ended)
+        {
+            mic.hot_standby_requested.store(false, Ordering::Release);
+        }
+        if mic.running.load(Ordering::Acquire) {
+            shared.stop_native_mic();
+        } else if !mic.ring.is_empty() {
+            mic.ring.clear();
+            mic.set_rms(0.0);
+        }
+    }
+}
+
 fn drain_native_mic<I, D, O, V, A, M>(
     engine: &mut MobileEngine<I, SystemMonotonicClock, D, O>,
     shared: &Arc<RuntimeShared<V, A, M>>,
@@ -3921,11 +4118,27 @@ fn drain_native_mic<I, D, O, V, A, M>(
     A: AudioOutputBackend + Send + 'static,
     M: NativeMicCapturer + Send + 'static,
 {
+    reconcile_native_mic_with_engine(engine, shared);
     if engine.session().state() == SessionState::Streaming {
         let _ = maybe_reopen_native_mic(shared);
     }
-    let ring = Arc::clone(&shared.mic.ring);
+    let mic = &shared.mic;
+    if !mic.running.load(Ordering::Acquire) || mic.local_muted.load(Ordering::Acquire) {
+        if !mic.ring.is_empty() {
+            mic.ring.clear();
+        }
+        return;
+    }
+    let active_token = mic.callback_token.load(Ordering::Acquire);
+    let ring = Arc::clone(&mic.ring);
     while let Some(packet) = ring.pop() {
+        if !mic.running.load(Ordering::Acquire)
+            || mic.local_muted.load(Ordering::Acquire)
+            || mic.callback_token.load(Ordering::Acquire) != active_token
+            || packet.callback_token != active_token
+        {
+            continue;
+        }
         let _ = engine.send_uplink_mic_pcm(
             &packet.data[..packet.len],
             packet.sample_rate_hz,
@@ -4162,12 +4375,7 @@ fn usb_worker_main<V, A, M>(
                     timestamp_us: resync_ts_us,
                 });
             }
-            for entry in pending {
-                if entry.command.is_transient() && entry.session_epoch != session_epoch {
-                    continue;
-                }
-                apply_command_to_engine(entry.command, &mut engine, &shared);
-            }
+            apply_pending_commands_to_engine(pending, session_epoch, &mut engine, &shared);
 
             drain_native_mic(&mut engine, &shared);
 
@@ -4936,78 +5144,77 @@ fn lan_worker_main<V, A, M>(
                     let _ = session.send_pen_input(&pen);
                 }
             }
-            for entry in pending {
-                if entry.command.is_transient() && entry.session_epoch != session_epoch {
-                    continue;
-                }
-                let cmd = entry.command;
-                if let Some(engine) = session.mobile_engine() {
-                    apply_command_to_engine(cmd, engine, &shared);
-                    continue;
-                }
-                match cmd {
-                    RuntimeCommand::SetSurface(surface, detach_seq) => {
-                        let dec_arc = {
-                            let backends =
-                                shared.backends.lock().unwrap_or_else(|e| e.into_inner());
-                            Arc::clone(&backends.decoder)
-                        };
-                        let mut dec = dec_arc.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = unsafe { dec.set_surface(surface.address as *mut c_void) };
-                        drop(dec);
-                        if surface.address == 0 {
-                            shared.ack_surface_detach(detach_seq);
-                        }
+            if let Some(engine) = session.mobile_engine() {
+                apply_pending_commands_to_engine(pending, session_epoch, engine, &shared);
+            } else {
+                for entry in pending {
+                    if entry.command.is_transient() && entry.session_epoch != session_epoch {
+                        continue;
                     }
-                    RuntimeCommand::SetAudioPlaybackEnabled(enabled) => {
-                        if !enabled {
-                            let aud_arc = {
+                    match entry.command {
+                        RuntimeCommand::SetSurface(surface, detach_seq) => {
+                            let dec_arc = {
                                 let backends =
                                     shared.backends.lock().unwrap_or_else(|e| e.into_inner());
-                                Arc::clone(&backends.audio)
+                                Arc::clone(&backends.decoder)
                             };
-                            let mut aud = aud_arc.lock().unwrap_or_else(|e| e.into_inner());
-                            aud.reset_buffer();
+                            let mut dec = dec_arc.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = unsafe { dec.set_surface(surface.address as *mut c_void) };
+                            drop(dec);
+                            if surface.address == 0 {
+                                shared.ack_surface_detach(detach_seq);
+                            }
                         }
+                        RuntimeCommand::SetAudioPlaybackEnabled(enabled) => {
+                            if !enabled {
+                                let aud_arc = {
+                                    let backends =
+                                        shared.backends.lock().unwrap_or_else(|e| e.into_inner());
+                                    Arc::clone(&backends.audio)
+                                };
+                                let mut aud = aud_arc.lock().unwrap_or_else(|e| e.into_inner());
+                                aud.reset_buffer();
+                            }
+                        }
+                        RuntimeCommand::SendInput(ev) => {
+                            let _ = session.send_input(&ev);
+                        }
+                        RuntimeCommand::SendPenInput(pen) => {
+                            let _ = session.send_pen_input(&pen);
+                        }
+                        RuntimeCommand::SendTextInput(text) => {
+                            let _ = session.send_text_input(&text);
+                        }
+                        RuntimeCommand::SendClipboardText(text) => {
+                            let _ = session.send_clipboard_text(&text);
+                        }
+                        RuntimeCommand::RequestIdr => {
+                            let _ = session.request_idr();
+                        }
+                        RuntimeCommand::SetWorkMode(mode) => {
+                            let _ = session.set_work_mode(mode);
+                        }
+                        RuntimeCommand::SetStreamQuality(preset, max_mbps) => {
+                            let _ = session.set_stream_quality(preset, max_mbps);
+                        }
+                        RuntimeCommand::SetColorProfile(mode) => {
+                            let dr = shared
+                                .prefs
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .dynamic_range_mode;
+                            let _ = session.set_color_profile(mode, dr);
+                        }
+                        RuntimeCommand::SetDynamicRangeMode(dr) => {
+                            let mode = shared
+                                .prefs
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .color_profile_mode;
+                            let _ = session.set_color_profile(mode, dr);
+                        }
+                        _ => {}
                     }
-                    RuntimeCommand::SendInput(ev) => {
-                        let _ = session.send_input(&ev);
-                    }
-                    RuntimeCommand::SendPenInput(pen) => {
-                        let _ = session.send_pen_input(&pen);
-                    }
-                    RuntimeCommand::SendTextInput(text) => {
-                        let _ = session.send_text_input(&text);
-                    }
-                    RuntimeCommand::SendClipboardText(text) => {
-                        let _ = session.send_clipboard_text(&text);
-                    }
-                    RuntimeCommand::RequestIdr => {
-                        let _ = session.request_idr();
-                    }
-                    RuntimeCommand::SetWorkMode(mode) => {
-                        let _ = session.set_work_mode(mode);
-                    }
-                    RuntimeCommand::SetStreamQuality(preset, max_mbps) => {
-                        let _ = session.set_stream_quality(preset, max_mbps);
-                    }
-                    RuntimeCommand::SetColorProfile(mode) => {
-                        let dr = shared
-                            .prefs
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .dynamic_range_mode;
-                        let _ = session.set_color_profile(mode, dr);
-                    }
-                    RuntimeCommand::SetDynamicRangeMode(dr) => {
-                        let mode = shared
-                            .prefs
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .color_profile_mode;
-                        let _ = session.set_color_profile(mode, dr);
-                    }
-                    _ => {}
                 }
             }
 
@@ -7922,5 +8129,477 @@ mod tests {
         needs_reopen.store(true, Ordering::Release);
         assert!(!maybe_reopen_native_mic(&rt.shared));
         assert_eq!(open_calls.load(Ordering::Acquire), 2);
+    }
+
+    #[derive(Clone, Default)]
+    struct CountingMic {
+        open_calls: Arc<std::sync::atomic::AtomicUsize>,
+        close_calls: Arc<std::sync::atomic::AtomicUsize>,
+        fail_open: Arc<AtomicBool>,
+        last_muted: Arc<AtomicBool>,
+        callbacks: Arc<Mutex<Vec<PcmCallback>>>,
+    }
+
+    impl NativeMicCapturer for CountingMic {
+        fn open_mic(
+            &mut self,
+            _sample_rate_hz: u32,
+            _channels: u8,
+            _aec_ns_enabled: bool,
+            callback: PcmCallback,
+        ) -> bool {
+            self.open_calls.fetch_add(1, Ordering::AcqRel);
+            if self.fail_open.load(Ordering::Acquire) {
+                return false;
+            }
+            self.callbacks.lock().unwrap().push(callback);
+            true
+        }
+
+        fn close_mic(&mut self) {
+            self.close_calls.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn set_muted(&self, muted: bool) {
+            self.last_muted.store(muted, Ordering::Release);
+        }
+
+        fn state(&self) -> crate::mic_abi::MicState {
+            crate::mic_abi::MicState::default()
+        }
+    }
+
+    #[test]
+    fn set_native_mic_aec_enabled_reopens_only_when_value_changes() {
+        let mic = CountingMic::default();
+        let opens = Arc::clone(&mic.open_calls);
+        let closes = Arc::clone(&mic.close_calls);
+        let fail_open = Arc::clone(&mic.fail_open);
+        let last_muted = Arc::clone(&mic.last_muted);
+        let rt = MobileSessionRuntime::new(TestDecoder::default(), TestAudio, mic);
+
+        // Stopped: toggling AEC updates preference without opening/closing capturer.
+        assert!(rt.set_native_mic_aec_enabled(false));
+        assert!(rt.set_native_mic_aec_enabled(true));
+        assert_eq!(opens.load(Ordering::Acquire), 0);
+        assert_eq!(closes.load(Ordering::Acquire), 0);
+
+        // Start running with AEC=true, muted=true -> 1 close (pre-open cleanup) + 1 open.
+        assert!(rt.start_native_mic(48_000, 1, true, true));
+        assert_eq!(opens.load(Ordering::Acquire), 1);
+        assert_eq!(closes.load(Ordering::Acquire), 1);
+
+        // No-op toggle (true -> true): must NOT reopen or close capturer.
+        assert!(rt.set_native_mic_aec_enabled(true));
+        assert_eq!(opens.load(Ordering::Acquire), 1);
+        assert_eq!(closes.load(Ordering::Acquire), 1);
+
+        // Actual change (true -> false): exactly 1 close + 1 open, preserving muted state.
+        assert!(rt.set_native_mic_aec_enabled(false));
+        assert_eq!(opens.load(Ordering::Acquire), 2);
+        assert_eq!(closes.load(Ordering::Acquire), 2);
+        assert!(rt.is_native_mic_local_muted());
+        assert!(last_muted.load(Ordering::Acquire));
+
+        // Failure on reopen propagates false.
+        fail_open.store(true, Ordering::Release);
+        assert!(!rt.set_native_mic_aec_enabled(true));
+        assert_eq!(opens.load(Ordering::Acquire), 3);
+        assert_eq!(closes.load(Ordering::Acquire), 3);
+        assert!(!rt.is_native_mic_running());
+    }
+
+    #[test]
+    fn background_lifecycle_stops_native_mic_and_blocks_restart_until_foreground() {
+        let mic = CountingMic::default();
+        let closes = Arc::clone(&mic.close_calls);
+        let rt = MobileSessionRuntime::new(TestDecoder::default(), TestAudio, mic);
+
+        assert!(rt.start_native_mic(48_000, 1, true, false));
+        assert!(rt.is_native_mic_running());
+        let closes_before_bg = closes.load(Ordering::Acquire);
+
+        rt.note_lifecycle("background");
+        assert!(!rt.is_native_mic_running());
+        assert!(!rt.shared.snapshot.lock().unwrap().mic_active);
+        assert!(closes.load(Ordering::Acquire) > closes_before_bg);
+
+        // Starting capture while truly backgrounded must be rejected.
+        assert!(!rt.start_native_mic(48_000, 1, true, false));
+        assert!(!rt.is_native_mic_running());
+
+        // Returning to foreground allows clean restart.
+        rt.note_lifecycle("foreground");
+        assert!(rt.start_native_mic(48_000, 1, true, false));
+        assert!(rt.is_native_mic_running());
+        rt.stop_native_mic();
+    }
+
+    #[test]
+    fn mute_then_unmute_drops_pre_mute_pushed_packets_via_epoch() {
+        let mic = CountingMic::default();
+        let callbacks = Arc::clone(&mic.callbacks);
+        let rt = MobileSessionRuntime::new(TestDecoder::default(), TestAudio, mic);
+
+        assert!(rt.start_native_mic(48_000, 1, true, false));
+        let cb = callbacks.lock().unwrap()[0].clone();
+        let loud_pcm: Vec<u8> = [12_000i16; 8]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let token = rt.shared.mic.callback_token.load(Ordering::Acquire);
+        let pre_mute_epoch = rt.shared.mic.ring.epoch();
+
+        // Simulate a callback captured before mute pushing right after clear/unmute.
+        rt.set_native_mic_local_muted(true);
+        assert_eq!(
+            rt.shared
+                .mic
+                .ring
+                .push_with_epoch(&loud_pcm, 48_000, 1, token, pre_mute_epoch),
+            0
+        );
+        rt.set_native_mic_local_muted(false);
+        assert_eq!(
+            rt.shared
+                .mic
+                .ring
+                .push_with_epoch(&loud_pcm, 48_000, 1, token, pre_mute_epoch),
+            0
+        );
+        assert!(rt.shared.mic.ring.is_empty());
+
+        // Post-unmute fresh callback is accepted normally.
+        cb(&loud_pcm, 48_000, 1);
+        assert!(rt.shared.mic.ring.pop().is_some());
+        rt.stop_native_mic();
+    }
+
+    #[test]
+    fn reconcile_stops_native_mic_on_host_stop_and_driver_unavailable_and_restarts_cleanly() {
+        use deskmate_protocol::protocol::{
+            MicControlCommand, MicControlMessage, K_MIC_CONTROL_FLAG_DRIVER_UNAVAILABLE,
+        };
+        struct DummyIo;
+        impl ByteIo for DummyIo {
+            fn read(&mut self, _buf: &mut [u8]) -> IoResult {
+                IoResult::would_block()
+            }
+            fn write(&mut self, data: &[u8]) -> IoResult {
+                IoResult::ok(data.len())
+            }
+        }
+        let mic = CountingMic::default();
+        let closes = Arc::clone(&mic.close_calls);
+        let rt = MobileSessionRuntime::new(TestDecoder::default(), TestAudio, mic);
+        let mut engine = MobileEngine::new(
+            DummyIo,
+            SystemMonotonicClock::default(),
+            DeviceSessionConfig::default(),
+            TestDecoder::default(),
+            TestAudio,
+            None,
+        );
+        engine.mic_mut().set_session_gen(1);
+
+        // Start host-requested capture.
+        engine.mic_mut().handle_inbound_control(MicControlMessage {
+            command: MicControlCommand::Start,
+            flags: 0,
+            sample_rate_hz: 48_000,
+            channels: 1,
+        });
+        assert!(rt.start_native_mic(48_000, 1, true, false));
+        let prev_epoch = engine.mic().stop_epoch();
+        engine.mic_mut().handle_inbound_control(MicControlMessage {
+            command: MicControlCommand::Stop,
+            flags: 0,
+            sample_rate_hz: 0,
+            channels: 0,
+        });
+        assert_eq!(engine.mic().stop_epoch(), prev_epoch + 1);
+        let closes_before_stop = closes.load(Ordering::Acquire);
+        reconcile_native_mic_with_engine(&engine, &rt.shared);
+        assert!(!rt.is_native_mic_running());
+        assert!(!rt.shared.snapshot.lock().unwrap().mic_active);
+        assert!(closes.load(Ordering::Acquire) > closes_before_stop);
+
+        // Verify hot_standby_requested clears on DriverUnavailable.
+        assert!(rt.request_mic_hot_standby(true));
+        assert!(rt.is_mic_hot_standby_requested());
+        engine.mic_mut().handle_inbound_control(MicControlMessage {
+            command: MicControlCommand::StatusReport,
+            flags: K_MIC_CONTROL_FLAG_DRIVER_UNAVAILABLE,
+            sample_rate_hz: 0,
+            channels: 0,
+        });
+        reconcile_native_mic_with_engine(&engine, &rt.shared);
+        assert!(!rt.is_mic_hot_standby_requested());
+        assert!(!rt.is_native_mic_running());
+
+        // Start after Stop works cleanly again.
+        assert!(rt.start_native_mic(48_000, 1, true, false));
+        assert!(rt.is_native_mic_running());
+        rt.stop_native_mic();
+    }
+
+    #[test]
+    fn runtime_to_engine_drain_preserves_multitouch_frames_at_255_plus_2_and_under_saturation() {
+        use deskmate_protocol::host_session::HostSession;
+        use deskmate_protocol::io::ManualClock;
+        use deskmate_protocol::protocol::{
+            CapabilitySet, DisplayResolution, PixelFormat, VideoEncoder,
+        };
+        use deskmate_protocol::session::{HostSessionConfig, NoopHostBoundary, SessionState};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[derive(Default)]
+        struct SharedPipe(VecDeque<u8>);
+
+        #[derive(Clone)]
+        struct TestPipeIo {
+            inbound: Rc<RefCell<SharedPipe>>,
+            outbound: Rc<RefCell<SharedPipe>>,
+        }
+
+        impl ByteIo for TestPipeIo {
+            fn read(&mut self, dst: &mut [u8]) -> IoResult {
+                let mut rx = self.inbound.borrow_mut();
+                if rx.0.is_empty() {
+                    return IoResult::would_block();
+                }
+                let n = dst.len().min(rx.0.len());
+                for slot in &mut dst[..n] {
+                    *slot = rx.0.pop_front().unwrap();
+                }
+                IoResult::ok(n)
+            }
+            fn write(&mut self, src: &[u8]) -> IoResult {
+                self.outbound.borrow_mut().0.extend(src);
+                IoResult::ok(src.len())
+            }
+        }
+
+        fn make_caps() -> CapabilitySet {
+            CapabilitySet {
+                encoders: vec![VideoEncoder::H264],
+                pixel_formats: vec![PixelFormat::Nv12],
+                resolutions: vec![DisplayResolution {
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                }],
+            }
+        }
+
+        fn assert_wire_frames_complete(events: &[InputEvent]) {
+            let mut in_mt = false;
+            let mut current_ts = 0u64;
+            for (idx, ev) in events.iter().enumerate() {
+                let mt = (ev.flags & K_INPUT_FLAG_MULTI_TOUCH_FRAME) != 0;
+                let commit = (ev.flags & K_INPUT_FLAG_FRAME_COMMIT) != 0;
+                if mt {
+                    if in_mt {
+                        assert_eq!(
+                            ev.timestamp_us, current_ts,
+                            "interleaved MT frame at {idx}: expected ts={current_ts}, got {}",
+                            ev.timestamp_us
+                        );
+                    } else {
+                        in_mt = true;
+                        current_ts = ev.timestamp_us;
+                    }
+                    if commit {
+                        in_mt = false;
+                    }
+                } else {
+                    assert!(
+                        !in_mt,
+                        "non-MT event {:?} split open MT frame ts={current_ts} at {idx}",
+                        ev.kind
+                    );
+                }
+            }
+            assert!(!in_mt, "wire stream ended inside MT frame ts={current_ts}");
+        }
+
+        let clock = Arc::new(ManualClock::new(1_000_000));
+        let h2d = Rc::new(RefCell::new(SharedPipe::default()));
+        let d2h = Rc::new(RefCell::new(SharedPipe::default()));
+        let mut host = HostSession::new(
+            TestPipeIo {
+                inbound: Rc::clone(&d2h),
+                outbound: Rc::clone(&h2d),
+            },
+            Arc::clone(&clock),
+            HostSessionConfig {
+                capabilities: make_caps(),
+                video_stream_id: 0x1122_3344,
+                ..HostSessionConfig::default()
+            },
+            NoopHostBoundary,
+        );
+        let mut engine = MobileEngine::new(
+            TestPipeIo {
+                inbound: h2d,
+                outbound: d2h,
+            },
+            SystemMonotonicClock::default(),
+            DeviceSessionConfig {
+                session_nonce: 0x9988_7766,
+                capabilities: make_caps(),
+                ..DeviceSessionConfig::default()
+            },
+            TestDecoder::default(),
+            TestAudio,
+            None,
+        );
+        unsafe {
+            engine.set_surface(0x1234usize as *mut c_void).unwrap();
+        }
+        host.start();
+        engine.start();
+        for _ in 0..8 {
+            engine.pump();
+            host.pump();
+            if host.state() == SessionState::Streaming
+                && engine.session().state() == SessionState::AwaitingFirstIdr
+            {
+                break;
+            }
+        }
+        assert_eq!(host.state(), SessionState::Streaming);
+        let _ = host.send_video_frame(&[0xde, 0xad, 0xbe, 0xef], 1_234, true);
+        host.pump();
+        engine.pump();
+        assert_eq!(engine.session().state(), SessionState::Streaming);
+
+        let rt = MobileSessionRuntime::new(
+            TestDecoder::default(),
+            TestAudio,
+            NoopMicCapturer::default(),
+        );
+        let epoch = rt.shared.session_epoch.load(Ordering::Acquire);
+
+        // 1) Exact 255 + 2 boundary via Runtime -> drain_all -> apply_pending_commands_to_engine.
+        for i in 0..255u64 {
+            assert!(rt.shared.sync_touch_events(vec![InputEvent {
+                kind: InputKind::TouchMove,
+                pointer_id: 0,
+                flags: 0,
+                x: i as f32,
+                y: 0.1,
+                dx: 0.0,
+                dy: 0.0,
+                keycode: 0,
+                timestamp_us: 10_000 + i,
+            }]));
+        }
+        assert!(rt.shared.sync_touch_events(vec![
+            InputEvent {
+                kind: InputKind::TouchMove,
+                pointer_id: 0,
+                flags: K_INPUT_FLAG_MULTI_TOUCH_FRAME,
+                x: 0.2,
+                y: 0.3,
+                dx: 0.0,
+                dy: 0.0,
+                keycode: 0,
+                timestamp_us: 55_555,
+            },
+            InputEvent {
+                kind: InputKind::TouchMove,
+                pointer_id: 1,
+                flags: K_INPUT_FLAG_MULTI_TOUCH_FRAME | K_INPUT_FLAG_FRAME_COMMIT,
+                x: 0.4,
+                y: 0.5,
+                dx: 0.0,
+                dy: 0.0,
+                keycode: 0,
+                timestamp_us: 55_555,
+            },
+        ]));
+        let (pending, _, _) = rt.shared.commands.lock().unwrap().drain_all();
+        apply_pending_commands_to_engine(pending, epoch, &mut engine, &rt.shared);
+        engine.pump();
+        host.pump();
+        let received = host.take_input_events();
+        assert_wire_frames_complete(&received);
+        assert_eq!(received.len(), 255);
+        assert!(received.iter().all(|e| e.timestamp_us != 55_555));
+
+        // 2) Sustained saturation stress: mix single Keys, 2-finger TouchMove frames,
+        //    and 2-finger TouchDown/TouchUp frames through Runtime -> Engine -> Host.
+        let mut all_wire_events = Vec::new();
+        for batch in 0..8u64 {
+            for i in 0..200u64 {
+                let ts = 100_000 + batch * 1000 + i;
+                if i % 7 == 0 {
+                    assert!(rt.send_input(InputKind::Key as u8, 0, 0, 0.0, 0.0, 0.0, 0.0, 0x04));
+                } else {
+                    let first_kind = match i % 5 {
+                        0 => InputKind::TouchDown,
+                        4 => InputKind::TouchUp,
+                        _ => InputKind::TouchMove,
+                    };
+                    let second_kind = if i % 5 == 4 {
+                        InputKind::TouchUp
+                    } else {
+                        InputKind::TouchMove
+                    };
+                    assert!(rt.shared.sync_touch_events(vec![
+                        InputEvent {
+                            kind: first_kind,
+                            pointer_id: 0,
+                            flags: K_INPUT_FLAG_MULTI_TOUCH_FRAME,
+                            x: 0.1,
+                            y: 0.2,
+                            dx: 0.0,
+                            dy: 0.0,
+                            keycode: 0,
+                            timestamp_us: ts,
+                        },
+                        InputEvent {
+                            kind: second_kind,
+                            pointer_id: 1,
+                            flags: K_INPUT_FLAG_MULTI_TOUCH_FRAME | K_INPUT_FLAG_FRAME_COMMIT,
+                            x: 0.3,
+                            y: 0.4,
+                            dx: 0.0,
+                            dy: 0.0,
+                            keycode: 0,
+                            timestamp_us: ts,
+                        },
+                    ]));
+                }
+            }
+            let (pending, resync, _) = rt.shared.commands.lock().unwrap().drain_all();
+            if resync {
+                engine.send_input(InputEvent {
+                    kind: InputKind::TouchCancel,
+                    pointer_id: 0,
+                    flags: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    dx: 0.0,
+                    dy: 0.0,
+                    keycode: 0,
+                    timestamp_us: 900_000 + batch,
+                });
+            }
+            apply_pending_commands_to_engine(pending, epoch, &mut engine, &rt.shared);
+            engine.pump();
+            host.pump();
+            let batch_events = host.take_input_events();
+            assert_wire_frames_complete(&batch_events);
+            all_wire_events.extend(batch_events);
+        }
+        assert!(
+            all_wire_events
+                .iter()
+                .any(|e| (e.flags & K_INPUT_FLAG_FRAME_COMMIT) != 0),
+            "expected committed MT frames to traverse wire protocol"
+        );
     }
 }

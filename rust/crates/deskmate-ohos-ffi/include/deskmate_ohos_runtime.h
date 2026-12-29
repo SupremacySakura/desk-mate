@@ -12,6 +12,16 @@ extern "C" {
 typedef void (*DmOhosClipboardCallbackFn)(void *user_data, const uint8_t *utf8,
                                           size_t len);
 
+/* Rust-owned UTF-8 buffer returned by single-call *_owned helpers.
+ * Free non-empty values via `dm_ohos_string_free`. */
+typedef struct DmOhosOwnedString {
+  char *ptr;
+  size_t len;
+  size_t cap;
+} DmOhosOwnedString;
+
+void dm_ohos_string_free(DmOhosOwnedString value);
+
 void *dm_ohos_runtime_create(void);
 void dm_ohos_runtime_destroy(void *handle);
 uint32_t dm_ohos_runtime_abi_version(void);
@@ -66,14 +76,18 @@ bool dm_ohos_rt_touchbar_action(const void *handle, uint8_t action_kind,
                                size_t payload_len);
 size_t dm_ohos_rt_touchbar_state_json(const void *handle, char *out_buf,
                                      size_t out_cap);
+DmOhosOwnedString dm_ohos_rt_touchbar_state_json_owned(const void *handle);
 
 int32_t dm_ohos_rt_send_clipboard_text(const void *handle, const uint8_t *utf8,
                                        size_t len);
 void dm_ohos_rt_set_clipboard_callback(const void *handle,
                                        DmOhosClipboardCallbackFn callback,
                                        void *user_data);
+/* Legacy buffer-fill helper: does NOT dequeue when out_buf == NULL or out_cap == 0.
+ * Prefer dm_ohos_rt_take_clipboard_text_owned for atomic single-call dequeue. */
 size_t dm_ohos_rt_take_clipboard_text(const void *handle, char *out_buf,
                                      size_t out_cap);
+DmOhosOwnedString dm_ohos_rt_take_clipboard_text_owned(const void *handle);
 
 bool dm_ohos_rt_start_mic_capture(const void *handle,
                                  uint64_t expected_session_gen,
@@ -86,17 +100,25 @@ float dm_ohos_rt_mic_rms_level(const void *handle);
 bool dm_ohos_rt_report_mic_permission_denied(const void *handle);
 
 size_t dm_ohos_rt_snapshot_json(const void *handle, char *out_buf, size_t out_cap);
+DmOhosOwnedString dm_ohos_rt_snapshot_json_owned(const void *handle);
 
 size_t dm_ohos_lan_discover_json(uint32_t timeout_ms,
                                  const char *extra_ifaces_json, char *out_buf,
                                  size_t out_cap);
+DmOhosOwnedString dm_ohos_lan_discover_json_owned(uint32_t timeout_ms,
+                                                  const char *extra_ifaces_json);
 size_t dm_ohos_lan_probe_json(const char *host_ip, uint16_t tcp_port,
                               uint32_t timeout_ms, char *out_buf, size_t out_cap);
+DmOhosOwnedString dm_ohos_lan_probe_json_owned(const char *host_ip,
+                                               uint16_t tcp_port,
+                                               uint32_t timeout_ms);
 size_t dm_ohos_lan_trusted_hosts_json(const char *trust_store_path, char *out_buf,
                                       size_t out_cap);
+DmOhosOwnedString dm_ohos_lan_trusted_hosts_json_owned(const char *trust_store_path);
 bool dm_ohos_lan_forget_host(const char *trust_store_path,
                             const char *fingerprint);
 size_t dm_ohos_lan_parse_pairing_uri(const char *uri, char *out_buf, size_t out_cap);
+DmOhosOwnedString dm_ohos_lan_parse_pairing_uri_owned(const char *uri);
 
 #ifdef __cplusplus
 }

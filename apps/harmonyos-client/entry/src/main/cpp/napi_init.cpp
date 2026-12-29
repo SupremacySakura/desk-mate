@@ -67,35 +67,41 @@ void *EnsureRuntime()
     return g_runtime;
 }
 
-// Invokes a Rust write_utf8_to_buf-style function into an exact std::string buffer.
-template <typename FillFn>
-std::string ReadRustUtf8(FillFn &&fill)
+// RAII guard for Rust-allocated UTF-8 strings returned by single-call *_owned helpers.
+struct RustOwnedStringGuard {
+    DmOhosOwnedString value;
+    ~RustOwnedStringGuard()
+    {
+        dm_ohos_string_free(value);
+    }
+};
+
+std::string ConsumeRustOwnedString(DmOhosOwnedString owned,
+                                   const char *fallback = "")
 {
-    const std::size_t len = fill(nullptr, 0);
-    std::vector<char> buf(len + 1, '\0');
-    const std::size_t written = fill(buf.data(), buf.size());
-    return std::string(buf.data(), std::min(written, buf.size() - 1));
+    RustOwnedStringGuard guard{owned};
+    if (owned.ptr == nullptr) {
+        return std::string(fallback);
+    }
+    return std::string(owned.ptr, owned.len);
 }
 
 std::string SnapshotJsonString()
 {
-    return ReadRustUtf8([](char *buf, std::size_t cap) {
-        return dm_ohos_rt_snapshot_json(EnsureRuntime(), buf, cap);
-    });
+    return ConsumeRustOwnedString(
+        dm_ohos_rt_snapshot_json_owned(EnsureRuntime()), "{}");
 }
 
 std::string TouchBarStateJsonString()
 {
-    return ReadRustUtf8([](char *buf, std::size_t cap) {
-        return dm_ohos_rt_touchbar_state_json(EnsureRuntime(), buf, cap);
-    });
+    return ConsumeRustOwnedString(
+        dm_ohos_rt_touchbar_state_json_owned(EnsureRuntime()), "{}");
 }
 
 std::string TakeClipboardTextString()
 {
-    return ReadRustUtf8([](char *buf, std::size_t cap) {
-        return dm_ohos_rt_take_clipboard_text(EnsureRuntime(), buf, cap);
-    });
+    return ConsumeRustOwnedString(
+        dm_ohos_rt_take_clipboard_text_owned(EnsureRuntime()), "");
 }
 
 std::mutex g_surface_mutex;
@@ -1431,11 +1437,10 @@ std::string DiscoverLanJsonString(std::int32_t timeout_ms,
                                   const std::string &extra_ifaces_json)
 {
     const auto clamped = static_cast<std::uint32_t>(std::clamp(timeout_ms, 0, 10000));
-    return ReadRustUtf8([&](char *buf, std::size_t cap) {
-        return dm_ohos_lan_discover_json(
-            clamped, extra_ifaces_json.empty() ? nullptr : extra_ifaces_json.c_str(),
-            buf, cap);
-    });
+    return ConsumeRustOwnedString(
+        dm_ohos_lan_discover_json_owned(
+            clamped, extra_ifaces_json.empty() ? nullptr : extra_ifaces_json.c_str()),
+        "[]");
 }
 
 void ReadLanDiscoverArgs(napi_env env, napi_callback_info info,
@@ -1537,13 +1542,12 @@ napi_value ProbeLanHostAsync(napi_env env, napi_callback_info info)
     }
     return RunJsonAsync(env, "ProbeLanHostAsync",
                         [target_ip, timeout_ms]() {
-                            return ReadRustUtf8([&](char *buf, std::size_t cap) {
-                                return dm_ohos_lan_probe_json(
+                            return ConsumeRustOwnedString(
+                                dm_ohos_lan_probe_json_owned(
                                     target_ip.c_str(), static_cast<std::uint16_t>(19820),
                                     static_cast<std::uint32_t>(
-                                        std::clamp(timeout_ms, 150, 3000)),
-                                    buf, cap);
-                            });
+                                        std::clamp(timeout_ms, 150, 3000))),
+                                "[]");
                         });
 }
 
@@ -1553,9 +1557,9 @@ napi_value GetLanTrustedHosts(napi_env env, napi_callback_info info)
     if (!ParseArgs<1>(env, info, store_path)) {
         return String(env, "[]");
     }
-    return String(env, ReadRustUtf8([&](char *buf, std::size_t cap) {
-        return dm_ohos_lan_trusted_hosts_json(store_path.c_str(), buf, cap);
-    }));
+    return String(env, ConsumeRustOwnedString(
+                           dm_ohos_lan_trusted_hosts_json_owned(store_path.c_str()),
+                           "[]"));
 }
 
 napi_value ForgetLanHost(napi_env env, napi_callback_info info)
@@ -1572,9 +1576,9 @@ napi_value ParseLanPairingUri(napi_env env, napi_callback_info info)
     if (!ParseArgs<1>(env, info, uri)) {
         return String(env, "{\"valid\":false,\"error\":\"invalid_arg\"}");
     }
-    return String(env, ReadRustUtf8([&](char *buf, std::size_t cap) {
-        return dm_ohos_lan_parse_pairing_uri(uri.c_str(), buf, cap);
-    }));
+    return String(env, ConsumeRustOwnedString(
+                           dm_ohos_lan_parse_pairing_uri_owned(uri.c_str()),
+                           "{\"valid\":false,\"error\":\"invalid_arg\"}"));
 }
 
 napi_value IsRustCoreAvailable(napi_env env, napi_callback_info)

@@ -583,7 +583,11 @@ private final class EmbeddedMacBackend {
             }
 
         case "lan.clear_trusted":
-            return execOnMain { $0.clearLanTrustedDevices() }
+            let ok = runOnMainSync { [weak self] () -> Bool in
+                guard let ctrl = self?.controller else { return false }
+                return ctrl.clearLanTrustedDevices()
+            }
+            return ok ? DmHostStatus(DM_HOST_OK) : DmHostStatus(DM_HOST_ERR_INTERNAL)
 
         case "usb_net.set_enabled":
             guard let enabled = parsed["enabled"] as? Bool else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }

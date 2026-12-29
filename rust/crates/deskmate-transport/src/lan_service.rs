@@ -8,7 +8,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -53,6 +53,8 @@ pub struct LanIdentityStore {
     host_public: [u8; ED25519_PUBLIC_KEY_SIZE],
     host_fingerprint: String,
     trusted_devices: Vec<TrustedLanDevice>,
+    revocation_persist_dirty: AtomicBool,
+    pending_revoked_fps: Mutex<Vec<String>>,
 }
 
 impl Drop for LanIdentityStore {
@@ -77,7 +79,18 @@ impl LanIdentityStore {
             host_public: [0u8; ED25519_PUBLIC_KEY_SIZE],
             host_fingerprint: String::new(),
             trusted_devices: Vec::new(),
+            revocation_persist_dirty: AtomicBool::new(false),
+            pending_revoked_fps: Mutex::new(Vec::new()),
         }
+    }
+
+    fn clear_pending_persist(&self) {
+        self.revocation_persist_dirty
+            .store(false, Ordering::Release);
+        self.pending_revoked_fps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Loads an existing identity/trust JSON file from `path`, or generates a
@@ -90,6 +103,7 @@ impl LanIdentityStore {
             self.parse_json(&content)?;
             self.path = path.to_string();
             self.loaded = true;
+            self.clear_pending_persist();
             return Ok(());
         }
         let mut seed = [0u8; ED25519_SEED_SIZE];
@@ -107,6 +121,7 @@ impl LanIdentityStore {
         self.parse_json(&content)?;
         self.path = path.to_string();
         self.loaded = true;
+        self.clear_pending_persist();
         Ok(())
     }
 
@@ -124,6 +139,7 @@ impl LanIdentityStore {
             self.parse_json(&content)?;
             self.path = path.to_string();
             self.loaded = true;
+            self.clear_pending_persist();
             return Ok(());
         }
         self.host_seed = fallback_seed;
@@ -132,6 +148,7 @@ impl LanIdentityStore {
         self.trusted_devices.clear();
         self.path = path.to_string();
         self.loaded = true;
+        self.clear_pending_persist();
         self.save()
     }
 
@@ -160,6 +177,9 @@ impl LanIdentityStore {
         let mut body = self.to_json().into_bytes();
         let result = write_private_file(&tmp, &target, &body);
         secure_zero(&mut body);
+        if result.is_ok() {
+            self.clear_pending_persist();
+        }
         result.map_err(|e| format!("failed to save identity store: {e}"))
     }
 
@@ -242,15 +262,43 @@ impl LanIdentityStore {
         let before = self.trusted_devices.len();
         self.trusted_devices
             .retain(|d| d.fingerprint != fingerprint);
-        if self.trusted_devices.len() == before {
+        let removed = self.trusted_devices.len() != before;
+        let matched_pending = {
+            let mut pending = self
+                .pending_revoked_fps
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let already_pending = pending.iter().any(|fp| fp == fingerprint);
+            if removed && !already_pending {
+                pending.push(fingerprint.to_string());
+            }
+            already_pending
+        };
+        if removed {
+            self.revocation_persist_dirty.store(true, Ordering::Release);
+        }
+        let dirty = self.revocation_persist_dirty.load(Ordering::Acquire);
+        if !removed && !matched_pending && !dirty {
             return Ok(false);
         }
         self.save()?;
-        Ok(true)
+        Ok(removed || matched_pending)
     }
 
     pub fn clear_trusted_devices(&mut self) -> Result<(), String> {
+        {
+            let mut pending = self
+                .pending_revoked_fps
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for dev in &self.trusted_devices {
+                if !pending.iter().any(|fp| fp == &dev.fingerprint) {
+                    pending.push(dev.fingerprint.clone());
+                }
+            }
+        }
         self.trusted_devices.clear();
+        self.revocation_persist_dirty.store(true, Ordering::Release);
         self.save()
     }
 
@@ -764,6 +812,89 @@ mod tests {
         let fp = reloaded.trusted_devices()[0].fingerprint.clone();
         assert!(reloaded.revoke_device(&fp).unwrap());
         assert!(!reloaded.is_trusted(&peer_pub));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revoke_and_clear_persist_failure_keeps_dirty_and_retries() {
+        let dir = std::env::temp_dir().join(format!(
+            "deskmate_lan_revoke_fail_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("identity.json");
+        let backup = dir.join("identity.json.bak");
+        let path_str = path.to_string_lossy().into_owned();
+
+        let mut store = LanIdentityStore::new();
+        store
+            .load_or_create_with_seed(&path_str, [0x41u8; 32])
+            .unwrap();
+
+        let mut peer_a_pub = [0u8; 32];
+        ed25519_derive_public_key(&[0x51u8; 32], &mut peer_a_pub);
+        let peer_a = LanPeerIdentity {
+            ed25519_public: peer_a_pub,
+            fingerprint: compute_device_fingerprint(&peer_a_pub),
+            device_name: "Tablet A".to_string(),
+            platform: ClientPlatform::Android,
+        };
+        let mut peer_b_pub = [0u8; 32];
+        ed25519_derive_public_key(&[0x61u8; 32], &mut peer_b_pub);
+        let peer_b = LanPeerIdentity {
+            ed25519_public: peer_b_pub,
+            fingerprint: compute_device_fingerprint(&peer_b_pub),
+            device_name: "Tablet B".to_string(),
+            platform: ClientPlatform::HarmonyOS,
+        };
+        store.trust_device(&peer_a, 1_700_000_001).unwrap();
+        store.trust_device(&peer_b, 1_700_000_002).unwrap();
+
+        // Replace target file with a directory so atomic rename reliably fails (even as root).
+        fs::rename(&path, &backup).unwrap();
+        fs::create_dir(&path).unwrap();
+
+        // 1. revoke_device removes from memory immediately but reports error on save failure.
+        assert!(store.revoke_device(&peer_a.fingerprint).is_err());
+        assert!(!store.is_trusted(&peer_a_pub));
+        assert!(store.is_trusted(&peer_b_pub));
+
+        // 2. Retrying revoke_device for the already-removed fp must retry save and still error.
+        assert!(store.revoke_device(&peer_a.fingerprint).is_err());
+        // 3. Even revoking an unrelated unknown fp must not return Ok(false) while dirty.
+        assert!(store.revoke_device("unknown-fp").is_err());
+
+        // Restore writable target file (still containing A and B from before failure).
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&backup, &path).unwrap();
+
+        // 4. Retrying revoke_device now persists the pending deletion and returns Ok(true).
+        assert!(store.revoke_device(&peer_a.fingerprint).unwrap());
+        let mut reloaded = LanIdentityStore::new();
+        reloaded
+            .load_or_create_with_seed(&path_str, [0x99u8; 32])
+            .unwrap();
+        assert!(!reloaded.is_trusted(&peer_a_pub));
+        assert!(reloaded.is_trusted(&peer_b_pub));
+
+        // 5. clear_trusted_devices failure keeps dirty state and succeeds on retry.
+        fs::rename(&path, &backup).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(store.clear_trusted_devices().is_err());
+        assert_eq!(store.trusted_count(), 0);
+        // Retrying revoke_device for B while clear is unsaved must also fail.
+        assert!(store.revoke_device(&peer_b.fingerprint).is_err());
+
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&backup, &path).unwrap();
+        assert!(store.clear_trusted_devices().is_ok());
+
+        let mut reloaded_after_clear = LanIdentityStore::new();
+        reloaded_after_clear
+            .load_or_create_with_seed(&path_str, [0x99u8; 32])
+            .unwrap();
+        assert_eq!(reloaded_after_clear.trusted_count(), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }
