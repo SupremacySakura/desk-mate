@@ -2765,6 +2765,9 @@ struct Index {
       }
       this.latestEngineJson = native.snapshotJson();
       const latest: EngineSnapshot | undefined = this.parseEngine();
+      if (latest === undefined) {
+        return;
+      }
       const eligible: boolean =
         this.vibeMicStandbyRequested &&
         this.appInForeground &&
@@ -2772,7 +2775,6 @@ struct Index {
         this.page === 'keyboard' &&
         this.keyboardLayoutMode === 'vibe' &&
         parseVibeCodingConfigJson(this.vibeConfigJson).phoneMicEnabled &&
-        latest !== undefined &&
         latest.session === 'streaming' &&
         latest.micDriverUnavailable !== true;
       if (!eligible) {
