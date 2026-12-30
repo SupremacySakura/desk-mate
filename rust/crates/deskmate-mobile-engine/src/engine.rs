@@ -732,16 +732,31 @@ where
         sample_rate_hz: u32,
         channels: u8,
     ) -> bool {
+        self.send_mic_control_for_request(command, flags, sample_rate_hz, channels, 0, 0)
+    }
+
+    pub fn send_mic_control_for_request(
+        &mut self,
+        command: u8,
+        flags: u8,
+        sample_rate_hz: u32,
+        channels: u8,
+        expected_session_gen: u64,
+        expected_request_gen: u64,
+    ) -> bool {
         let Some(command) = MicControlCommand::from_u8(command) else {
             return false;
         };
-        self.mic.enqueue_control(MicControlMessage {
-            command,
-            flags,
-            sample_rate_hz,
-            channels,
-        });
-        true
+        self.mic.enqueue_control_for_request(
+            MicControlMessage {
+                command,
+                flags,
+                sample_rate_hz,
+                channels,
+            },
+            expected_session_gen,
+            expected_request_gen,
+        )
     }
 
     // --- Hot-switch Stream Configuration ---

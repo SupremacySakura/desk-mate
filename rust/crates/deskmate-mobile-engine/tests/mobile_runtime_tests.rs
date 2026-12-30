@@ -442,6 +442,11 @@ fn usb_socketpair_loopback_full_session_and_snapshot_parity() {
         assert_eq!(aus.pcm.len(), 960);
     }
 
+    // P0-02 regression: redundant `stop_lan()` while USB is streaming (e.g. HarmonyOS
+    // USB-connected callback calling `stopLan()`) must be strictly idempotent and must
+    // NOT bump `session_epoch` or drop subsequent USB input/text/clipboard commands.
+    rt.stop_lan();
+
     // Exercise input, pen, text, touch, TouchBar, clipboard, prefs, mic.
     assert!(rt.send_input(InputKind::Key as u8, 0, 0, 0.0, 0.0, 0.0, 0.0, 0x04));
     assert!(rt.send_pen_input(PenPhase::Down as u8, 0, 0.25, 0.5, 0.7, 1.0, -1.0, 0.0));
@@ -461,10 +466,9 @@ fn usb_socketpair_loopback_full_session_and_snapshot_parity() {
     assert!(rt.request_mic_hot_standby(true));
     assert!(rt.set_mic_muted(false));
     assert!(rt.send_uplink_mic_pcm(&[1u8; 320], 48_000, 1, 0));
-    assert!(rt.send_mic_control(MicControlCommand::StatusReport as u8, 0, 48_000, 1));
-    rt.report_mic_permission_denied();
 
-    // Native mic start, inject PCM via callback, check RMS, stop.
+    // Native mic start, inject PCM via callback, check RMS, stop before
+    // enqueuing async stop commands (StatusReport(0) / permission denied).
     assert!(rt.start_native_mic(48_000, 1, true, false));
     assert!(rt.is_native_mic_running());
     assert!(rt.is_native_mic_aec_ns_enabled());
@@ -483,6 +487,9 @@ fn usb_socketpair_loopback_full_session_and_snapshot_parity() {
     assert!(!rt.is_native_mic_aec_ns_enabled());
     rt.stop_native_mic();
     assert!(!rt.is_native_mic_running());
+
+    assert!(rt.send_mic_control(MicControlCommand::StatusReport as u8, 0, 48_000, 1));
+    rt.report_mic_permission_denied();
 
     // Wait for host to receive input/text/clipboard.
     let deadline_rt = Instant::now() + Duration::from_secs(2);

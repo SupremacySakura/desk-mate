@@ -932,6 +932,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (lanNsdDiscovery != null && (page == UiModels.Page.HOME || page == UiModels.Page.PC_MODES)) {
             lanNsdDiscovery.start();
         }
+        boolean liveConnected = false;
         boolean liveStreaming = false;
         long liveSessionGen = 0L;
         long liveRequestGen = 0L;
@@ -942,6 +943,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (snap != null) {
                 engine = snap;
                 liveStreaming = "streaming".equals(snap.session);
+                liveConnected = liveStreaming
+                    || "paused".equals(snap.session)
+                    || "reconfiguring".equals(snap.session)
+                    || "awaiting_first_idr".equals(snap.session);
                 liveSessionGen = snap.micSessionGen;
                 liveRequestGen = snap.micRequestGen;
                 liveHostRequested = snap.micRequested;
@@ -949,9 +954,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
         }
         final boolean shouldResume = micGate.onForeground(
-            liveStreaming, liveSessionGen, liveRequestGen, liveHostRequested, liveRemoteMuted);
+            liveConnected, liveStreaming, liveSessionGen, liveRequestGen, liveHostRequested, liveRemoteMuted);
         if (shouldResume) {
-            startLocalMicWithPermission(liveSessionGen, liveRequestGen, liveRemoteMuted);
+            startLocalMicWithPermission(
+                liveSessionGen, liveRequestGen,
+                micGate.effectiveMuted(liveSessionGen, liveRequestGen, liveRemoteMuted));
         }
     }
 
@@ -4886,8 +4893,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (isFinishing() || isDestroyed() || appUpdater == null) {
                 return;
             }
-            // Only silently check on the idle Home page to avoid disturbing active sessions.
-            if (page == UiModels.Page.HOME && !isTransportConnected() && updateAutoCheck) {
+            // Only silently check on the idle Home page to avoid disturbing active sessions
+            // or cancelling a persisted PackageInstaller session awaiting user confirmation.
+            if (page == UiModels.Page.HOME
+                    && !isTransportConnected()
+                    && updateAutoCheck
+                    && !appUpdater.hasValidPersistedInstallSession()) {
                 appUpdater.checkForUpdates(updateMirrorPrefix, true);
             }
         }, 1500L);
@@ -5514,6 +5525,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             return;
         }
         final boolean streaming = "streaming".equals(snap.session);
+        final boolean sessionAlive = streaming
+            || "paused".equals(snap.session)
+            || "reconfiguring".equals(snap.session)
+            || "awaiting_first_idr".equals(snap.session);
+        final boolean connected = isTransportConnected() && sessionAlive;
         if (nativeHandle != 0L && NativeBridge.nativeMicNeedsReopen(nativeHandle)) {
             if (vibeMicStandbyActive) {
                 vibeMicStandbyActive = false;
@@ -5566,7 +5582,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
         }
         final MicSessionGate.HostSyncResult res = micGate.onHostSnapshot(
-            streaming, snap.micSessionGen, snap.micRequestGen,
+            connected, streaming, snap.micSessionGen, snap.micRequestGen,
             snap.micRequested, snap.micRemoteMuted, snap.micControlSeq);
         if (res.action == MicSessionGate.HostAction.STOP_AND_CLEAR) {
             pendingMicPermissionToken = null;
@@ -5588,14 +5604,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 NativeBridge.sendMicControl(nativeHandle, 5, 0x00, 48000, 1);
             }
         } else if (res.action == MicSessionGate.HostAction.UPDATE_MUTE) {
-            micMuted = res.remoteMuted;
+            micMuted = res.effectiveMuted;
             if (nativeHandle != 0L) {
                 NativeBridge.setNativeMicLocalMuted(nativeHandle, micMuted);
             }
-            micGate.setLocalMuted(micMuted);
             updateDisplayHudState();
         } else if (res.action == MicSessionGate.HostAction.START_OR_REQUEST_PERMISSION) {
-            startLocalMicWithPermission(res.sessionGen, res.hostRequestGen, res.remoteMuted);
+            startLocalMicWithPermission(res.sessionGen, res.hostRequestGen, res.effectiveMuted);
         }
         if (snap.audioActive && micActive && !micMuted && !micHeadphoneHintShown) {
             micHeadphoneHintShown = true;
@@ -5631,15 +5646,27 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     "streaming".equals(live.session), live.micSessionGen, live.micRequestGen, live.micRequested)) {
             return;
         }
+        final boolean effectiveMuted = micGate.effectiveMuted(sessionGen, hostRequestGen, initialMuted);
         NativeBridge.setMicCaptureGate(nativeHandle, true, sessionGen, hostRequestGen);
         final boolean startedOk = NativeBridge.startNativeMicCapture(
             nativeHandle, MIC_SAMPLE_RATE_HZ, MIC_CHANNELS,
-            micNoiseSuppression, initialMuted);
+            micNoiseSuppression, effectiveMuted);
         if (!startedOk) {
-            NativeBridge.setMicCaptureGate(nativeHandle, false, 0L, 0L);
             micGate.onCaptureStopped();
-            NativeBridge.sendMicControl(nativeHandle, 5, 0x04, MIC_SAMPLE_RATE_HZ, MIC_CHANNELS);
-            showToast("麦克风启动失败，请检查系统录音权限");
+            final UiModels.EngineSnapshot afterFail =
+                UiModels.parseEngine(NativeBridge.snapshot(nativeHandle));
+            final boolean stillCurrent = afterFail != null
+                && "streaming".equals(afterFail.session)
+                && afterFail.micRequested
+                && afterFail.micSessionGen == sessionGen
+                && afterFail.micRequestGen == hostRequestGen;
+            if (stillCurrent) {
+                NativeBridge.setMicCaptureGate(nativeHandle, false, 0L, 0L);
+                if (NativeBridge.reportMicPermissionDeniedForRequest(
+                        nativeHandle, sessionGen, hostRequestGen)) {
+                    showToast("麦克风启动失败，请检查系统录音权限");
+                }
+            }
             return;
         }
         final UiModels.EngineSnapshot after = UiModels.parseEngine(NativeBridge.snapshot(nativeHandle));
@@ -5653,9 +5680,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             return;
         }
         micActive = true;
-        micMuted = initialMuted;
+        micMuted = effectiveMuted;
         NativeBridge.setNativeMicLocalMuted(nativeHandle, micMuted);
-        micGate.onCaptureStarted(sessionGen, hostRequestGen, initialMuted);
+        micGate.onCaptureStarted(sessionGen, hostRequestGen, effectiveMuted);
         final boolean aecActive = NativeBridge.isNativeMicAecNsEnabled(nativeHandle);
         final int flags = 0x01 | ((micNoiseSuppression && aecActive) ? 0x02 : 0x00);
         NativeBridge.sendMicControl(nativeHandle, 5, flags, MIC_SAMPLE_RATE_HZ, MIC_CHANNELS);
@@ -5672,8 +5699,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             NativeBridge.stopNativeMicCapture(handle);
         }
         micActive = false;
-        micMuted = false;
         micGate.onCaptureStopped();
+        micMuted = micGate.isLocalMuted();
         if (handle != 0L) {
             NativeBridge.setMicCaptureGate(handle, false, 0L, 0L);
             if (notifyHostStopped) {
@@ -5800,13 +5827,21 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             final MicSessionGate.PermissionDecision decision = micGate.onPermissionResult(
                 token, granted, liveStreaming, liveSessionGen, liveRequestGen, liveHostRequested);
             if (decision == MicSessionGate.PermissionDecision.START_CAPTURE && token != null) {
-                startLocalMicNow(token.sessionGen, token.hostRequestGen, liveRemoteMuted);
+                startLocalMicNow(
+                    token.sessionGen, token.hostRequestGen,
+                    micGate.effectiveMuted(token.sessionGen, token.hostRequestGen, liveRemoteMuted));
             } else if (decision == MicSessionGate.PermissionDecision.REPORT_DENIED) {
                 stopLocalMicCapture(false);
+                boolean reported = true;
                 if (nativeHandle != 0L) {
-                    NativeBridge.sendMicControl(nativeHandle, 5, 0x04, 48000, 1);
+                    reported = token != null
+                        ? NativeBridge.reportMicPermissionDeniedForRequest(
+                            nativeHandle, token.sessionGen, token.hostRequestGen)
+                        : NativeBridge.sendMicControl(nativeHandle, 5, 0x04, 48000, 1);
                 }
-                showToast("未授予麦克风权限，无法开启平板麦克风");
+                if (reported) {
+                    showToast("未授予麦克风权限，无法开启平板麦克风");
+                }
                 updateDisplayHudState();
             } else {
                 if (micActive || isLocalMicCapturerRunning()) {

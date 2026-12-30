@@ -396,6 +396,119 @@ fn main() {
                 println!("test p0_05_lan_clear_trusted_failure_and_retry ... ok");
             }
 
+            // ================================================================
+            // Test 6: P1-06 usb_net config persistence retry flow
+            // ================================================================
+            {
+                use deskmate_app::HostStateSnapshot;
+                use deskmate_ui::settings_pane::{
+                    should_show_usb_net_persist_retry, usb_net_persist_error_message,
+                };
+
+                let cmds = Rc::new(RefCell::new(Vec::new()));
+                let state = cx.update(|cx| {
+                    cx.new(|_| {
+                        let mut s = AppState::new_demo(vec![]);
+                        s.nav_mode = NavMode::Settings;
+                        s.settings_section = SettingsSection::Connection;
+                        s.host_platform = "macos".to_string();
+                        s
+                    })
+                });
+                let unpersisted = HostStateSnapshot::from_json(
+                    r#"{
+                        "schema_version": 2,
+                        "revision": 10,
+                        "platform": "macos",
+                        "status": { "guidance": "打开设备上的桌伴副屏" },
+                        "usb_net": {
+                            "supported": true,
+                            "installed": true,
+                            "enabled": true,
+                            "routing_mode": "direct_only",
+                            "config_persisted": false,
+                            "config_persist_error": "EACCES"
+                        }
+                    }"#,
+                )
+                .expect("parse unpersisted usb_net snapshot");
+                cx.update(|cx| {
+                    state.update(cx, |s, cx| {
+                        s.apply_host_snapshot(&unpersisted);
+                        cx.notify();
+                    });
+                });
+
+                let (installed, persisted, err_text) = state.read_with(cx, |s, _| {
+                    (
+                        s.usb_net_installed,
+                        s.usb_net_config_persisted,
+                        s.usb_net_config_persist_error.clone(),
+                    )
+                });
+                assert!(installed);
+                assert!(!persisted);
+                assert_eq!(err_text, "EACCES");
+                assert!(should_show_usb_net_persist_retry(installed, persisted));
+                assert!(usb_net_persist_error_message(&err_text).contains("EACCES"));
+
+                let (win, _weak) = open_hidden_main_window(state.clone(), cmds.clone(), cx).await;
+                yield_frames(cx, 2).await;
+
+                // Verify the command callback contract for usb_net.retry_persist.
+                let cb = make_callbacks(cmds.clone());
+                assert!((cb.on_exec_command)("usb_net.retry_persist", "{}"));
+                assert!(
+                    cmds.borrow()
+                        .iter()
+                        .any(|(cmd, args)| cmd == "usb_net.retry_persist" && args == "{}"),
+                    "expected usb_net.retry_persist command call, got: {:?}",
+                    *cmds.borrow()
+                );
+
+                // Applying a persisted snapshot clears the retry state cleanly.
+                let persisted_snap = HostStateSnapshot::from_json(
+                    r#"{
+                        "schema_version": 2,
+                        "revision": 11,
+                        "platform": "macos",
+                        "status": { "guidance": "打开设备上的桌伴副屏" },
+                        "usb_net": {
+                            "supported": true,
+                            "installed": true,
+                            "enabled": true,
+                            "routing_mode": "direct_only",
+                            "config_persisted": true,
+                            "config_persist_error": ""
+                        }
+                    }"#,
+                )
+                .expect("parse persisted usb_net snapshot");
+                cx.update(|cx| {
+                    state.update(cx, |s, cx| {
+                        s.apply_host_snapshot(&persisted_snap);
+                        cx.notify();
+                    });
+                });
+                yield_frames(cx, 2).await;
+
+                let (installed2, persisted2, err_text2) = state.read_with(cx, |s, _| {
+                    (
+                        s.usb_net_installed,
+                        s.usb_net_config_persisted,
+                        s.usb_net_config_persist_error.clone(),
+                    )
+                });
+                assert!(installed2);
+                assert!(persisted2);
+                assert!(err_text2.is_empty());
+                assert!(!should_show_usb_net_persist_retry(installed2, persisted2));
+
+                let _ = win.update(cx, |_, window, _| window.remove_window());
+                yield_frames(cx, 2).await;
+                println!("test p1_06_usb_net_config_persist_retry_flow ... ok");
+            }
+
             std::process::exit(0);
         })
         .detach();

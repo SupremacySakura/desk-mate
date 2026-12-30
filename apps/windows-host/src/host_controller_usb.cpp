@@ -1532,7 +1532,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
           if (handle_remote_clipboard_text(clip.text) ==
               ClipboardWriteResult::Failed) {
             append_log("[link " + std::to_string(ch->link_id) +
-                       "] 写入远端剪贴板失败，已保留本地剪贴板内容");
+                       "] 写入远端剪贴板失败，详见 [clipboard] 日志");
           }
         }
       }
@@ -1574,7 +1574,10 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
             reply.flags = deskmate::protocol::kMicControlFlagDriverUnavailable;
             reply.channels = eff_ch;
             reply.sample_rate_hz = eff_rate;
-            (void)ch->session->send_mic_control(reply);
+            if (!ch->session->send_mic_control(reply)) {
+              append_log("[link " + std::to_string(ch->link_id) +
+                         "] 发送麦克风驱动不可用状态报告失败");
+            }
             append_log("[link " + std::to_string(ch->link_id) +
                        "] 设备端请求开启麦克风，但未检测到 VB-Cable 驱动");
             continue;
@@ -1595,14 +1598,27 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
               acq.preempted->wakeup = true;
             }
             wake_channel(acq.preempted);
+            if (acq.preempted_stop_deferred) {
+              append_log("[link " + std::to_string(acq.preempted->link_id) +
+                         "] 已被抢占并停止本地采集；会话暂未就绪，将在恢复传输后补发停止指令");
+            }
           }
           if (!acq.acquired) {
+            if (acq.send_failed) {
+              append_log("[link " + std::to_string(ch->link_id) +
+                         "] 设备端请求开启麦克风，发送 Ack 失败: " +
+                         acq.start_error);
+              continue;
+            }
             deskmate::protocol::MicControlMessage reply{};
             reply.command = deskmate::protocol::MicControlCommand::StatusReport;
             reply.flags = deskmate::protocol::kMicControlFlagDriverUnavailable;
             reply.channels = eff_ch;
             reply.sample_rate_hz = eff_rate;
-            (void)ch->session->send_mic_control(reply);
+            if (!ch->session->send_mic_control(reply)) {
+              append_log("[link " + std::to_string(ch->link_id) +
+                         "] 发送麦克风驱动不可用状态报告失败");
+            }
             append_log("[link " + std::to_string(ch->link_id) +
                        "] 设备端请求开启麦克风，启动 VB-Cable 失败: " +
                        acq.start_error);
@@ -1652,6 +1668,17 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
           append_log("[link " + std::to_string(ch->link_id) +
                      "] 设备端回报麦克风已停止，已复位本地开关");
         }
+      }
+
+      if (cur_session_state == deskmate::protocol::SessionState::Streaming &&
+          flush_pending_mic_stop_for_channel(ch)) {
+        {
+          std::lock_guard wlock(ch->wake_mutex);
+          ch->wakeup = true;
+        }
+        signal_channel(ch);
+        append_log("[link " + std::to_string(ch->link_id) +
+                   "] 已补发挂起的麦克风停止指令");
       }
 
       const std::uint64_t expected_mic_gen =

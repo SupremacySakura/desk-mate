@@ -69,10 +69,13 @@ export class MicSessionGate {
       }
       return undefined;
     }
-    if (micActive) {
+    if (sessionGen <= 0 || requestGen <= 0) {
       return undefined;
     }
-    if (sessionGen <= 0 || requestGen <= 0) {
+    const isSameGeneration: boolean =
+      this.lastRequestedSessionGen === sessionGen &&
+      this.lastRequestedRequestGen === requestGen;
+    if (micActive && isSameGeneration) {
       return undefined;
     }
     if (this.permissionRequestInFlight &&
@@ -80,8 +83,7 @@ export class MicSessionGate {
         this.activeRequestGen === requestGen) {
       return undefined;
     }
-    if (this.lastRequestedSessionGen === sessionGen &&
-        this.lastRequestedRequestGen === requestGen) {
+    if (isSameGeneration) {
       return undefined;
     }
     this.nextLocalToken += 1;

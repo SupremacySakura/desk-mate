@@ -122,12 +122,13 @@ while IFS= read -r stub; do
   UPDATER_STUBS+=("$stub")
 done < <(find "$TEST_DIR/stubs_updater" -name '*.java' -type f | sort)
 
-echo "==> javac AppUpdaterRaceTest (real AppUpdater.java with stubs_updater)"
+echo "==> javac AppUpdaterRaceTest (real AppUpdater.java + UpdateInstallReceiver.java with stubs_updater)"
 "$JDK_HOME/bin/javac" --release 17 -Werror -Xlint:all \
   -d "$TMP_UPDATER_CLASSES" \
   "${UPDATER_STUBS[@]}" \
   "$JAVA_SRC/UpdatePolicy.java" \
   "$JAVA_SRC/AppUpdater.java" \
+  "$JAVA_SRC/UpdateInstallReceiver.java" \
   "$TEST_DIR/updater/AppUpdaterRaceTest.java"
 
 echo "==> java dev.deskmate.client.AppUpdaterRaceTest"

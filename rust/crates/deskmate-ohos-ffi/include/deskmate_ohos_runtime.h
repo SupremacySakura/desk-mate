@@ -98,6 +98,9 @@ bool dm_ohos_rt_set_mic_local_muted(const void *handle, bool muted);
 bool dm_ohos_rt_request_mic_hot_standby(const void *handle, bool enabled);
 float dm_ohos_rt_mic_rms_level(const void *handle);
 bool dm_ohos_rt_report_mic_permission_denied(const void *handle);
+bool dm_ohos_rt_report_mic_permission_denied_for_request(
+    const void *handle, uint64_t expected_session_gen,
+    uint64_t expected_request_gen);
 
 size_t dm_ohos_rt_snapshot_json(const void *handle, char *out_buf, size_t out_cap);
 DmOhosOwnedString dm_ohos_rt_snapshot_json_owned(const void *handle);

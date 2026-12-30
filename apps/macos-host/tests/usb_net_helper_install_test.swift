@@ -220,10 +220,62 @@ private func testFailurePathsAndSymlinkRejection() {
   print("PASS UsbNetHelperManager temp sandbox install/uninstall & failure path checks")
 }
 
+private func testIpcConfigPersistenceDecoding() {
+  // Backward compatibility: older helper omitting configPersisted defaults to persisted=true.
+  let legacyJson = """
+  {"ok":true,"version":"1.0.2","build":3,"running":true,"enabled":true,"routingMode":"direct_only","tetherKitConflict":false,"conflictProcess":"","statusMessage":"等待 RNDIS 设备接入","lastError":"","rxBytes":0,"txBytes":0,"activeInterfaces":[]}
+  """
+  switch UsbNetHelperClient.decodeIpcResponse(Data(legacyJson.utf8)) {
+  case .success(let state):
+    check(state.configPersisted, "Legacy IPC reply must default configPersisted to true")
+    check(state.configPersistError.isEmpty, "Legacy IPC reply must default configPersistError to empty")
+    check(state.lastError == nil, "Legacy IPC reply with empty lastError must keep nil")
+  case .failure(let error):
+    check(false, "Legacy IPC reply should decode cleanly: \(error)")
+  }
+
+  // set_config persistence failure: ok=false with live snapshot preserved.
+  let failJson = """
+  {"ok":false,"error":"failed to replace config: Is a directory","version":"1.0.2","build":3,"running":true,"enabled":false,"routingMode":"share_internet","configPersisted":false,"configPersistError":"failed to replace config: Is a directory","tetherKitConflict":false,"conflictProcess":"","statusMessage":"已暂停（配置未写入磁盘，重启后将恢复，请重试）","lastError":"配置已在当前会话生效，但写入磁盘失败（重启后台服务后将恢复旧配置）：failed to replace config: Is a directory","rxBytes":10,"txBytes":20,"activeInterfaces":[]}
+  """
+  switch UsbNetHelperClient.decodeIpcResponse(Data(failJson.utf8)) {
+  case .success:
+    check(false, "set_config persistence failure must not return .success")
+  case .failure(let error):
+    guard case UsbNetHelperError.configPersistFailed(let message, let state) = error else {
+      check(false, "Expected configPersistFailed error, got \(error)")
+      return
+    }
+    check(message.contains("Is a directory"), "Expected concrete persist error message, got: \(message)")
+    check(state.running, "Live snapshot running state must be preserved")
+    check(state.enabled == false, "Applied in-memory enabled state must be preserved")
+    check(state.routingMode == .shareInternet, "Applied in-memory routingMode must be preserved")
+    check(!state.configPersisted, "configPersisted must be false")
+    check(state.configPersistError.contains("Is a directory"), "configPersistError must be populated")
+    check(state.lastError?.contains("写入磁盘失败") == true, "lastError must surface persistence failure")
+  }
+
+  // Status poll while unpersisted: ok=true with configPersisted=false.
+  let statusUnpersistedJson = """
+  {"ok":true,"version":"1.0.2","build":3,"running":true,"enabled":false,"routingMode":"share_internet","configPersisted":false,"configPersistError":"permission denied","tetherKitConflict":false,"conflictProcess":"","statusMessage":"已暂停（配置未写入磁盘，重启后将恢复，请重试）","lastError":"","rxBytes":0,"txBytes":0,"activeInterfaces":[]}
+  """
+  switch UsbNetHelperClient.decodeIpcResponse(Data(statusUnpersistedJson.utf8)) {
+  case .success(let state):
+    check(!state.configPersisted, "Status reply must keep configPersisted=false")
+    check(state.configPersistError == "permission denied", "Status reply must keep configPersistError")
+    check(state.lastError?.contains("permission denied") == true, "Status reply must synthesize lastError when unpersisted")
+  case .failure(let error):
+    check(false, "Status reply with ok=true should decode as .success: \(error)")
+  }
+
+  print("PASS UsbNetHelperClient IPC config persistence decoding checks")
+}
+
 @main
 private enum UsbNetHelperInstallTest {
   static func main() {
     testGeneratedInstallScriptContract()
     testFailurePathsAndSymlinkRejection()
+    testIpcConfigPersistenceDecoding()
   }
 }

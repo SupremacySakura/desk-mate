@@ -1308,6 +1308,31 @@ pub struct InputEvent {
     pub timestamp_us: u64,
 }
 
+/// Returns `true` for touch contact event kinds whose flags use the multi-touch
+/// framing namespace (`K_INPUT_FLAG_MULTI_TOUCH_FRAME` / `K_INPUT_FLAG_FRAME_COMMIT`).
+///
+/// Non-touch kinds (notably `InputKind::Key`) reuse bits `0x0002` and `0x0004` for
+/// unrelated flags (`K_KEY_FLAG_REPEAT`, `K_KEY_FLAG_CONSUMER_PAGE`).
+#[must_use]
+pub const fn is_touch_input_kind(kind: InputKind) -> bool {
+    matches!(
+        kind,
+        InputKind::TouchDown | InputKind::TouchMove | InputKind::TouchUp | InputKind::TouchCancel
+    )
+}
+
+/// Returns `true` when `ev` belongs to a multi-touch contact frame.
+#[must_use]
+pub const fn is_multi_touch_frame_event(ev: &InputEvent) -> bool {
+    is_touch_input_kind(ev.kind) && (ev.flags & K_INPUT_FLAG_MULTI_TOUCH_FRAME) != 0
+}
+
+/// Returns `true` when `ev` commits a multi-touch contact frame.
+#[must_use]
+pub const fn is_multi_touch_frame_commit(ev: &InputEvent) -> bool {
+    is_multi_touch_frame_event(ev) && (ev.flags & K_INPUT_FLAG_FRAME_COMMIT) != 0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct PenInputEvent {
     pub phase: PenPhase,

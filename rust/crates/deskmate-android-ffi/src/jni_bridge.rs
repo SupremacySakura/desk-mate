@@ -1183,6 +1183,18 @@ jni_handle_fn! {
 }
 
 jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_reportMicPermissionDeniedForRequest(
+        expected_session_gen: jlong,
+        expected_request_gen: jlong,
+    ) -> jboolean |runtime| {
+        to_jni_bool(runtime.report_mic_permission_denied_for_request(
+            expected_session_gen.max(0) as u64,
+            expected_request_gen.max(0) as u64,
+        ))
+    }
+}
+
+jni_handle_fn! {
     Java_dev_deskmate_client_NativeBridge_startNativeMicCapture(
         rate: jint,
         channels: jint,

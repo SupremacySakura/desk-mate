@@ -330,6 +330,9 @@ void stop_other_active_mic_links(DMBridge *bridge, std::uint64_t keep_link_id,
                                  std::uint32_t eff_rate,
                                  std::uint8_t eff_channels);
 void clear_mic_owner_if_matches(DMBridge *bridge, std::uint64_t link_id);
+bool is_session_alive_for_deferred_mic_stop(
+    const deskmate::protocol::HostSession *session) noexcept;
+bool flush_pending_mic_stop_for_link(const std::shared_ptr<DeviceLink> &link);
 void clear_virtual_mic_owner_and_silence_locked(DMBridge *bridge,
                                                 std::uint64_t cleared_gen);
 void activate_virtual_mic_owner_locked(DMBridge *bridge, std::uint64_t link_id,
@@ -601,6 +604,7 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::atomic<std::uint64_t> mic_owner_gen{0};
   std::atomic<bool> mic_permission_denied{false};
   std::atomic<bool> mic_aec_ns_enabled{false};
+  std::atomic<bool> mic_stop_pending{false};
   std::atomic<float> mic_rms_level{0.0F};
   std::atomic<std::uint64_t> mic_last_frame_ns{0};
   std::atomic<std::uint8_t> cached_readiness_stage{0};

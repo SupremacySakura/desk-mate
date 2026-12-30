@@ -1501,6 +1501,200 @@ fn mic_session_gate_races_background_reject_and_dedupe() {
     );
 }
 
+#[test]
+fn mic_session_gate_preserves_local_mute_across_reconfig_and_clears_on_teardown() {
+    // 1. Streaming (local_muted=true) -> Reconfiguring (same session/request gen) -> Streaming
+    let mut gate = MicSessionGate::new();
+    let start = gate.on_host_snapshot_with_connection(true, true, 1, 1, true, false, 1);
+    assert_eq!(start.action, HostAction::StartOrRequestPermission);
+    assert!(!start.effective_muted);
+    gate.on_capture_started(1, 1, start.effective_muted);
+    gate.set_local_muted(true);
+    assert!(gate.is_local_muted());
+
+    let reconfig = gate.on_host_snapshot_with_connection(true, false, 1, 1, true, false, 1);
+    assert_eq!(reconfig.action, HostAction::StopAndClear);
+    assert!(reconfig.local_muted);
+    assert!(reconfig.effective_muted);
+    gate.on_capture_stopped();
+    assert!(!gate.is_capture_active());
+    assert!(gate.is_local_muted());
+
+    let reconfig_poll = gate.on_host_snapshot_with_connection(true, false, 1, 1, true, false, 2);
+    assert_eq!(reconfig_poll.action, HostAction::None);
+    assert!(reconfig_poll.effective_muted);
+
+    let resumed = gate.on_host_snapshot_with_connection(true, true, 1, 1, true, false, 2);
+    assert_eq!(resumed.action, HostAction::StartOrRequestPermission);
+    assert!(resumed.local_muted);
+    assert!(resumed.effective_muted);
+    assert!(gate.effective_muted(1, 1, false));
+    gate.on_capture_started(1, 1, resumed.effective_muted);
+    assert!(gate.is_local_muted());
+
+    // Host control update with remote_muted=false must not wipe user local mute
+    let host_unmute = gate.on_host_snapshot_with_connection(true, true, 1, 1, true, false, 3);
+    assert_eq!(host_unmute.action, HostAction::UpdateMute);
+    assert!(host_unmute.local_muted);
+    assert!(host_unmute.effective_muted);
+    assert!(gate.is_local_muted());
+
+    // Explicit user unmute clears local mute
+    gate.set_local_muted(false);
+    assert!(!gate.is_local_muted());
+
+    // 2. Remote-only mute clears when host unmutes after reconfig
+    let mut remote_only = MicSessionGate::new();
+    let rs = remote_only.on_host_snapshot_with_connection(true, true, 2, 1, true, true, 1);
+    assert!(rs.effective_muted);
+    remote_only.on_capture_started(2, 1, rs.effective_muted);
+    remote_only.on_host_snapshot_with_connection(true, false, 2, 1, true, true, 1);
+    remote_only.on_capture_stopped();
+    let rs_resumed = remote_only.on_host_snapshot_with_connection(true, true, 2, 1, true, false, 2);
+    assert!(!rs_resumed.local_muted);
+    assert!(!rs_resumed.effective_muted);
+
+    // 3. True disconnect (!connected) clears local mute
+    let mut disc = MicSessionGate::new();
+    disc.on_host_snapshot_with_connection(true, true, 1, 1, true, false, 1);
+    disc.on_capture_started(1, 1, false);
+    disc.set_local_muted(true);
+    let d_res = disc.on_host_snapshot_with_connection(false, false, 1, 1, true, false, 1);
+    assert_eq!(d_res.action, HostAction::StopAndClear);
+    assert!(!disc.is_local_muted());
+    let after_disc = disc.on_host_snapshot_with_connection(true, true, 1, 1, true, false, 2);
+    assert!(!after_disc.local_muted && !after_disc.effective_muted);
+
+    // 4. Host Stop (!mic_requested) during reconfig clears local mute
+    let mut stop = MicSessionGate::new();
+    stop.on_host_snapshot_with_connection(true, true, 1, 1, true, false, 1);
+    stop.on_capture_started(1, 1, false);
+    stop.set_local_muted(true);
+    stop.on_host_snapshot_with_connection(true, false, 1, 1, true, false, 1);
+    stop.on_capture_stopped();
+    stop.on_host_snapshot_with_connection(true, false, 1, 2, false, false, 2);
+    assert!(!stop.is_local_muted());
+    let after_stop = stop.on_host_snapshot_with_connection(true, true, 1, 3, true, false, 3);
+    assert!(!after_stop.local_muted && !after_stop.effective_muted);
+
+    // 5. Bumped request_gen during reconfig clears local mute
+    let mut req_bump = MicSessionGate::new();
+    req_bump.on_host_snapshot_with_connection(true, true, 1, 1, true, false, 1);
+    req_bump.on_capture_started(1, 1, false);
+    req_bump.set_local_muted(true);
+    req_bump.on_host_snapshot_with_connection(true, false, 1, 1, true, false, 1);
+    req_bump.on_capture_stopped();
+    req_bump.on_host_snapshot_with_connection(true, false, 1, 2, true, false, 2);
+    assert!(!req_bump.is_local_muted());
+    let after_req_bump =
+        req_bump.on_host_snapshot_with_connection(true, true, 1, 2, true, false, 2);
+    assert!(!after_req_bump.local_muted && !after_req_bump.effective_muted);
+
+    // 6. Bumped session_gen clears local mute
+    let mut sess_bump = MicSessionGate::new();
+    sess_bump.on_host_snapshot_with_connection(true, true, 1, 1, true, false, 1);
+    sess_bump.on_capture_started(1, 1, false);
+    sess_bump.set_local_muted(true);
+    let after_sess_bump =
+        sess_bump.on_host_snapshot_with_connection(true, true, 2, 1, true, false, 1);
+    assert!(!after_sess_bump.local_muted && !after_sess_bump.effective_muted);
+    assert!(!sess_bump.is_local_muted());
+}
+
+#[test]
+fn mic_session_gate_background_during_reconfig_preserves_user_local_mute() {
+    // Exact P0-01 regression sequence:
+    // Streaming (local_muted=true) -> Reconfiguring (connected=true, streaming=false, same gen)
+    // -> on_capture_stopped -> on_true_background (notify_host=false, local_muted STILL true!)
+    // -> on_foreground (same gen, streaming=true, host_requested=true, remote_muted=false)
+    // -> resume triggers with effective_muted==true && local_muted==true.
+    let mut gate = MicSessionGate::new();
+    let start = gate.on_host_snapshot_with_connection(true, true, 1, 1, true, false, 1);
+    assert_eq!(start.action, HostAction::StartOrRequestPermission);
+    gate.on_capture_started(1, 1, start.effective_muted);
+    gate.set_local_muted(true);
+    assert!(gate.is_local_muted());
+
+    let reconfig = gate.on_host_snapshot_with_connection(true, false, 1, 1, true, false, 1);
+    assert_eq!(reconfig.action, HostAction::StopAndClear);
+    assert!(reconfig.local_muted && reconfig.effective_muted);
+    gate.on_capture_stopped();
+    assert!(!gate.is_capture_active());
+    assert!(gate.is_local_muted());
+
+    let notify_host = gate.on_true_background();
+    assert!(!notify_host);
+    // MainActivity.onStop() invokes stopLocalMicCapture -> on_capture_stopped() after on_true_background().
+    gate.on_capture_stopped();
+    assert!(gate.is_local_muted());
+    assert!(gate.effective_muted(1, 1, false));
+
+    // Case 1: Foreground resume on same (session_gen, request_gen) with streaming=true.
+    assert!(gate.on_foreground(true, 1, 1, true, false));
+    assert!(gate.is_local_muted());
+    assert!(gate.effective_muted(1, 1, false));
+
+    // Follow-up snapshot (new seq before capture restart) keeps effective_muted=true.
+    let post_fg = gate.on_host_snapshot_with_connection(true, true, 1, 1, true, false, 2);
+    assert_eq!(post_fg.action, HostAction::StartOrRequestPermission);
+    assert!(post_fg.local_muted && post_fg.effective_muted);
+    gate.on_capture_started(1, 1, post_fg.effective_muted);
+    assert!(gate.is_local_muted());
+
+    // Case 2: Background during reconfig -> return while STILL reconfiguring.
+    gate.on_host_snapshot_with_connection(true, false, 1, 1, true, false, 2);
+    gate.on_capture_stopped();
+    assert!(!gate.on_true_background());
+    gate.on_capture_stopped();
+    assert!(gate.is_local_muted());
+    assert!(!gate.on_foreground_with_connection(true, false, 1, 1, true, false));
+    assert!(gate.is_local_muted());
+    let resumed = gate.on_host_snapshot_with_connection(true, true, 1, 1, true, false, 3);
+    assert_eq!(resumed.action, HostAction::StartOrRequestPermission);
+    assert!(resumed.local_muted && resumed.effective_muted);
+
+    // Case 3: Background snapshot on same gen preserves user local mute.
+    let mut bg_live = MicSessionGate::new();
+    bg_live.on_host_snapshot_with_connection(true, true, 5, 1, true, false, 1);
+    bg_live.on_capture_started(5, 1, false);
+    bg_live.set_local_muted(true);
+    assert!(bg_live.on_true_background());
+    bg_live.on_capture_stopped();
+    assert!(bg_live.is_local_muted());
+    let bg_snap = bg_live.on_host_snapshot_with_connection(true, true, 5, 1, true, false, 2);
+    assert_eq!(bg_snap.action, HostAction::RejectBackgroundStart);
+    assert!(bg_snap.local_muted && bg_snap.effective_muted);
+    assert!(bg_live.on_foreground(true, 5, 1, true, false));
+    assert!(bg_live.is_local_muted() && bg_live.effective_muted(5, 1, false));
+
+    // Case 4: Background -> on_foreground with NEW request_gen clears local_muted.
+    let mut new_req = MicSessionGate::new();
+    new_req.on_host_snapshot_with_connection(true, true, 6, 1, true, false, 1);
+    new_req.on_capture_started(6, 1, false);
+    new_req.set_local_muted(true);
+    assert!(new_req.on_true_background());
+    new_req.on_capture_stopped();
+    assert!(new_req.is_local_muted());
+    assert!(new_req.on_foreground(true, 6, 2, true, false));
+    assert!(!new_req.is_local_muted());
+    assert!(!new_req.effective_muted(6, 2, false));
+    assert!(new_req.effective_muted(6, 2, true));
+
+    // Case 5: Streaming (local_muted=true) -> Reconfig -> Background -> Host Stop -> Foreground clears local_muted.
+    let mut host_stop = MicSessionGate::new();
+    host_stop.on_host_snapshot_with_connection(true, true, 7, 1, true, false, 1);
+    host_stop.on_capture_started(7, 1, false);
+    host_stop.set_local_muted(true);
+    host_stop.on_host_snapshot_with_connection(true, false, 7, 1, true, false, 1);
+    host_stop.on_capture_stopped();
+    assert!(!host_stop.on_true_background());
+    host_stop.on_capture_stopped();
+    assert!(host_stop.is_local_muted());
+    assert!(!host_stop.on_foreground(true, 7, 2, false, false));
+    assert!(!host_stop.is_local_muted());
+    assert!(!host_stop.effective_muted(7, 2, false));
+}
+
 // ============================================================================
 // 9. VibePttController (Sans-IO)
 // ============================================================================

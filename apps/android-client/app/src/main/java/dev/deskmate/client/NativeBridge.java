@@ -209,6 +209,10 @@ final class NativeBridge {
     static native boolean sendMicControl(long handle, int command, int flags,
                                          int sampleRateHz, int channels);
 
+    static native boolean reportMicPermissionDeniedForRequest(long handle,
+                                                              long expectedSessionGen,
+                                                              long expectedRequestGen);
+
     static native boolean isRustMicAvailable();
 
     static native boolean startNativeMicCapture(long handle, int sampleRateHz,

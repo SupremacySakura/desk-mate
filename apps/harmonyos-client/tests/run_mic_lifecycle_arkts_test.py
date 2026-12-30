@@ -124,6 +124,42 @@ function assert(cond, msg) {
   assert(t2 !== undefined, 'reconnected session mints fresh token');
 }
 
+// 6. [P1-03] Fast Stop + Start in same pump batch (micActive=true, bumped gen without onHostStop).
+{
+  const gate = new MicSessionGate();
+  const t1 = gate.beginPermissionRequestIfNeeded(true, true, true, false, 1, 1);
+  assert(t1 !== undefined, 'initial Start(1,1) mints token');
+  assert(gate.canCommitPermissionResult(t1, true, true, true, 1, 1) === true, 'Start(1,1) commits');
+  assert(
+    gate.beginPermissionRequestIfNeeded(true, true, true, true, 1, 1) === undefined,
+    'steady active (1,1) does not re-prompt'
+  );
+
+  // Rapid Stop+Start bumps requestGen to 3 while micActive is transiently still true.
+  const t2 = gate.beginPermissionRequestIfNeeded(true, true, true, true, 1, 3);
+  assert(t2 !== undefined && t2.sessionGen === 1 && t2.requestGen === 3, 'bumped requestGen while micActive=true mints fresh token');
+  assert(t2.localToken > t1.localToken, 'fresh token id increments');
+  assert(gate.canCommitPermissionResult(t1, true, true, true, 1, 3) === false, 'stale (1,1) token rejected');
+  assert(gate.canCommitPermissionResult(t2, true, true, true, 1, 3) === true, 'fresh (1,3) token commits');
+  assert(
+    gate.beginPermissionRequestIfNeeded(true, true, true, true, 1, 3) === undefined,
+    'steady active (1,3) does not re-prompt'
+  );
+
+  // Session generation bump while micActive=true also mints a fresh token.
+  const t3 = gate.beginPermissionRequestIfNeeded(true, true, true, true, 2, 1);
+  assert(t3 !== undefined && t3.sessionGen === 2 && t3.requestGen === 1, 'bumped sessionGen while micActive=true mints fresh token');
+  assert(gate.canCommitPermissionResult(t3, true, true, true, 2, 1) === true, 'sessionGen bump token commits');
+
+  // In-flight token superseded by bumped requestGen while micActive=true.
+  const t4 = gate.beginPermissionRequestIfNeeded(true, true, true, true, 2, 2);
+  assert(t4 !== undefined && t4.requestGen === 2, 'in-flight (2,2) minted');
+  const t5 = gate.beginPermissionRequestIfNeeded(true, true, true, true, 2, 3);
+  assert(t5 !== undefined && t5.requestGen === 3, 'superseding (2,3) minted while micActive=true');
+  assert(gate.canCommitPermissionResult(t4, true, true, true, 2, 3) === false, 'superseded (2,2) rejected');
+  assert(gate.canCommitPermissionResult(t5, true, true, true, 2, 3) === true, 'superseding (2,3) commits');
+}
+
 console.log(`PASS [mic_session_gate] ${passed} assertions passed`);
 """
 
@@ -163,6 +199,8 @@ def check_wiring() -> int:
     # #02: background, disconnect, and host Stop must tear down native mic.
     required_index_02 = [
         "teardownNativeMicForDisconnect();",
+        "teardownNativeMicForReconnect(",
+        "if (parsed.session === 'reconnecting')",
         "native.stopMicCapture();",
         "this.micGate.onHostStop();",
         "if (!micRequested || parsed.micDriverUnavailable === true)",
@@ -172,7 +210,24 @@ def check_wiring() -> int:
             print(f"FAIL [#02 index] Missing '{token}' in Index.ets")
             return 1
 
+    # [P1-04] beginKeyboardAutoReconnect must tear down local/native mic state.
+    kb_rec_start = index_src.find("private beginKeyboardAutoReconnect(")
+    kb_rec_end = index_src.find("private runKeyboardReconnectStep(")
+    if kb_rec_start < 0 or kb_rec_end <= kb_rec_start:
+        print("FAIL [P1-04 index] Could not slice beginKeyboardAutoReconnect()")
+        return 1
+    if "this.teardownNativeMicForReconnect();" not in index_src[kb_rec_start:kb_rec_end]:
+        print("FAIL [P1-04 index] beginKeyboardAutoReconnect() must call teardownNativeMicForReconnect()")
+        return 1
+
     # #02: background branch of onAppForegroundChanged must call native.stopMicCapture().
+    if "native.reportMicPermissionDenied(token.sessionGen, token.requestGen)" not in index_src:
+        print("FAIL [P1-01 index] Index.ets must pass (token.sessionGen, token.requestGen) to reportMicPermissionDenied")
+        return 1
+    napi_src = (ROOT / "apps/harmonyos-client/entry/src/main/cpp/napi_init.cpp").read_text(encoding="utf-8")
+    if "dm_ohos_rt_report_mic_permission_denied_for_request" not in napi_src:
+        print("FAIL [P1-01 napi] napi_init.cpp must wire dm_ohos_rt_report_mic_permission_denied_for_request")
+        return 1
     fg_start = index_src.find("private onAppForegroundChanged(): void {")
     fg_end = index_src.find("private snapshotMicHotStandby(): boolean {")
     if fg_start < 0 or fg_end <= fg_start:
@@ -205,11 +260,26 @@ def check_wiring() -> int:
         print("FAIL [#03 panel] VibeCodingPanel.canUsePhoneMic() contract broken")
         return 1
 
-    # #02 Rust runtime reconciliation.
-    for token in ("fn reconcile_native_mic_with_engine", "self.stop_native_mic_nonblocking();", "is_mic_hot_standby_requested"):
+    # #02/#03/[P1-01]/[P1-03]/[P1-04] Rust runtime reconciliation.
+    for token in (
+        "fn prepare_native_mic_reconcile",
+        "fn close_native_mic_if_current",
+        "self.stop_native_mic_nonblocking();",
+        "is_mic_hot_standby_requested",
+        "shared.stop_native_mic_if_current(&shared.active_lan_gen, worker_gen);",
+    ):
         if token not in runtime_src:
-            print(f"FAIL [#02/#03 runtime] Missing '{token}' in runtime.rs")
+            print(f"FAIL [#02/#03/P1 runtime] Missing '{token}' in runtime.rs")
             return 1
+    mirror_start = runtime_src.find("fn mirror_engine_snapshot<")
+    mirror_end = runtime_src.find("fn initialize_engine<")
+    if mirror_start < 0 or mirror_end <= mirror_start:
+        print("FAIL [P1-01 runtime] Could not slice mirror_engine_snapshot()")
+        return 1
+    mirror_body = runtime_src[mirror_start:mirror_end]
+    if "stop_native_mic" in mirror_body or "close_mic" in mirror_body or "capturer.lock" in mirror_body:
+        print("FAIL [P1-01 runtime] mirror_engine_snapshot() must not stop/close native mic directly")
+        return 1
 
     # #10 OHOS FFI must NOT call start_native_mic() inside dm_ohos_rt_set_mic_aec_enabled().
     aec_start = bridge_src.find("pub unsafe extern \"C\" fn dm_ohos_rt_set_mic_aec_enabled(")

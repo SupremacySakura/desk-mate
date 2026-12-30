@@ -267,6 +267,275 @@ public final class MicSessionGateTest {
             "Fresh host Start after foreground return must start normally");
     }
 
+    private static void testLocalMutePreservedAcrossTransientReconfig() {
+        final MicSessionGate gate = new MicSessionGate();
+        // Start streaming and capture with remoteMuted = false.
+        final MicSessionGate.HostSyncResult startRes =
+            gate.onHostSnapshot(true, true, 1L, 1L, true, false, 1L);
+        expect(startRes.action == MicSessionGate.HostAction.START_OR_REQUEST_PERMISSION,
+            "Initial Start should request permission/start");
+        expect(!startRes.effectiveMuted, "Initial effectiveMuted should be false");
+        gate.onCaptureStarted(1L, 1L, startRes.effectiveMuted);
+
+        // User mutes locally.
+        gate.setLocalMuted(true);
+        expect(gate.isLocalMuted(), "Local mute must be recorded");
+
+        // Display reconfig: connected=true, streaming=false, micRequested=true, same (sessionGen, requestGen).
+        final MicSessionGate.HostSyncResult reconfigStop =
+            gate.onHostSnapshot(true, false, 1L, 1L, true, false, 1L);
+        expect(reconfigStop.action == MicSessionGate.HostAction.STOP_AND_CLEAR,
+            "Reconfig must pause active capture");
+        expect(reconfigStop.localMuted, "Reconfig must preserve localMuted intent");
+        expect(reconfigStop.effectiveMuted, "Reconfig effectiveMuted must stay true");
+        expect(gate.isLocalMuted(), "Gate localMuted must stay true during reconfig");
+
+        // Simulate MainActivity.stopLocalMicCapture(false) calling onCaptureStopped().
+        gate.onCaptureStopped();
+        expect(!gate.isCaptureActive(), "Capture should be paused during reconfig");
+        expect(gate.isLocalMuted(), "onCaptureStopped during reconfig must preserve localMuted");
+
+        // Repeated reconfig poll deduplicates to NONE and keeps mute intent.
+        final MicSessionGate.HostSyncResult reconfigPoll =
+            gate.onHostSnapshot(true, false, 1L, 1L, true, false, 2L);
+        expect(reconfigPoll.action == MicSessionGate.HostAction.NONE,
+            "Repeated reconfig poll must return NONE");
+        expect(reconfigPoll.effectiveMuted, "Repeated reconfig poll must keep effectiveMuted=true");
+
+        // Streaming resumes on the same (sessionGen, requestGen) with remoteMuted=false.
+        final MicSessionGate.HostSyncResult resumed =
+            gate.onHostSnapshot(true, true, 1L, 1L, true, false, 2L);
+        expect(resumed.action == MicSessionGate.HostAction.START_OR_REQUEST_PERMISSION,
+            "Resuming from reconfig must restart capture");
+        expect(resumed.localMuted, "Resumed localMuted must stay true");
+        expect(resumed.effectiveMuted, "Resumed initial/effective mute must be true");
+        expect(gate.effectiveMuted(1L, 1L, false),
+            "effectiveMuted helper must preserve local mute across reconfig");
+
+        // Capture restarts with effectiveMuted (even if caller passed remoteMuted=false defensively).
+        gate.onCaptureStarted(1L, 1L, resumed.effectiveMuted);
+        expect(gate.isCaptureActive(), "Capture active after reconfig resume");
+        expect(gate.isLocalMuted(), "localMuted must remain true after capture restarts");
+
+        // Host sends an UPDATE_MUTE with remoteMuted=false: user local mute must NOT be wiped.
+        final MicSessionGate.HostSyncResult hostUnmute =
+            gate.onHostSnapshot(true, true, 1L, 1L, true, false, 3L);
+        expect(hostUnmute.action == MicSessionGate.HostAction.UPDATE_MUTE,
+            "Control seq change emits UPDATE_MUTE");
+        expect(hostUnmute.localMuted, "User local mute must survive remote unmute snapshot");
+        expect(hostUnmute.effectiveMuted, "effectiveMuted must remain true while user muted locally");
+        expect(gate.isLocalMuted(), "Gate localMuted remains true");
+
+        // User explicitly unmutes locally: now unmuted.
+        gate.setLocalMuted(false);
+        expect(!gate.isLocalMuted(), "Explicit user unmute must clear localMuted");
+        expect(!gate.effectiveMuted(1L, 1L, false), "effectiveMuted becomes false after user unmute");
+    }
+
+    private static void testRemoteOnlyMuteClearedWhenHostUnmutesAfterReconfig() {
+        final MicSessionGate gate = new MicSessionGate();
+        final MicSessionGate.HostSyncResult startRes =
+            gate.onHostSnapshot(true, true, 2L, 1L, true, true, 1L);
+        expect(startRes.effectiveMuted, "Remote mute starts muted");
+        gate.onCaptureStarted(2L, 1L, startRes.effectiveMuted);
+        expect(gate.isLocalMuted(), "Effective capture mute is true");
+
+        // Reconfig with remoteMuted still true, then resume with remoteMuted=false.
+        gate.onHostSnapshot(true, false, 2L, 1L, true, true, 1L);
+        gate.onCaptureStopped();
+        final MicSessionGate.HostSyncResult resumed =
+            gate.onHostSnapshot(true, true, 2L, 1L, true, false, 2L);
+        expect(resumed.action == MicSessionGate.HostAction.START_OR_REQUEST_PERMISSION,
+            "Resume restarts capture");
+        expect(!resumed.localMuted, "User had not muted locally");
+        expect(!resumed.effectiveMuted, "Host unmute takes effect when user did not mute locally");
+    }
+
+    private static void testTrueTeardownsClearLocalMute() {
+        // 1. True disconnect (!connected) clears localMuted even if sessionGen/requestGen unchanged.
+        final MicSessionGate g1 = new MicSessionGate();
+        g1.onHostSnapshot(true, true, 1L, 1L, true, false, 1L);
+        g1.onCaptureStarted(1L, 1L, false);
+        g1.setLocalMuted(true);
+        final MicSessionGate.HostSyncResult disc =
+            g1.onHostSnapshot(false, false, 1L, 1L, true, false, 1L);
+        expect(disc.action == MicSessionGate.HostAction.STOP_AND_CLEAR, "Disconnect stops capture");
+        expect(!g1.isLocalMuted(), "Disconnect must clear localMuted");
+        final MicSessionGate.HostSyncResult afterDisc =
+            g1.onHostSnapshot(true, true, 1L, 1L, true, false, 2L);
+        expect(!afterDisc.localMuted && !afterDisc.effectiveMuted,
+            "Reconnect must not carry stale localMuted");
+
+        // 2. Host Stop (!micRequested) during reconfig clears localMuted.
+        final MicSessionGate g2 = new MicSessionGate();
+        g2.onHostSnapshot(true, true, 1L, 1L, true, false, 1L);
+        g2.onCaptureStarted(1L, 1L, false);
+        g2.setLocalMuted(true);
+        g2.onHostSnapshot(true, false, 1L, 1L, true, false, 1L);
+        g2.onCaptureStopped();
+        expect(g2.isLocalMuted(), "Preserved during reconfig");
+        g2.onHostSnapshot(true, false, 1L, 2L, false, false, 2L);
+        expect(!g2.isLocalMuted(), "Host Stop during reconfig must clear localMuted");
+        final MicSessionGate.HostSyncResult afterStop =
+            g2.onHostSnapshot(true, true, 1L, 3L, true, false, 3L);
+        expect(!afterStop.localMuted && !afterStop.effectiveMuted,
+            "New Start after Stop must not inherit localMuted");
+
+        // 3. Bumped requestGen during reconfig clears localMuted.
+        final MicSessionGate g3 = new MicSessionGate();
+        g3.onHostSnapshot(true, true, 1L, 1L, true, false, 1L);
+        g3.onCaptureStarted(1L, 1L, false);
+        g3.setLocalMuted(true);
+        g3.onHostSnapshot(true, false, 1L, 1L, true, false, 1L);
+        g3.onCaptureStopped();
+        g3.onHostSnapshot(true, false, 1L, 2L, true, false, 2L);
+        expect(!g3.isLocalMuted(), "Bumped requestGen during reconfig must clear localMuted");
+        final MicSessionGate.HostSyncResult afterReqBump =
+            g3.onHostSnapshot(true, true, 1L, 2L, true, false, 2L);
+        expect(!afterReqBump.localMuted && !afterReqBump.effectiveMuted,
+            "Bumped requestGen must not inherit old localMuted");
+
+        // 4. Bumped sessionGen clears localMuted.
+        final MicSessionGate g4 = new MicSessionGate();
+        g4.onHostSnapshot(true, true, 1L, 1L, true, false, 1L);
+        g4.onCaptureStarted(1L, 1L, false);
+        g4.setLocalMuted(true);
+        final MicSessionGate.HostSyncResult newSession =
+            g4.onHostSnapshot(true, true, 2L, 1L, true, false, 1L);
+        expect(!newSession.localMuted && !newSession.effectiveMuted,
+            "New sessionGen must clear localMuted");
+        expect(!g4.isLocalMuted(), "Gate localMuted cleared on new sessionGen");
+
+        // 5. Bumped requestGen directly while streaming clears localMuted.
+        final MicSessionGate g5 = new MicSessionGate();
+        g5.onHostSnapshot(true, true, 1L, 1L, true, false, 1L);
+        g5.onCaptureStarted(1L, 1L, false);
+        g5.setLocalMuted(true);
+        final MicSessionGate.HostSyncResult reqBumpLive =
+            g5.onHostSnapshot(true, true, 1L, 2L, true, false, 2L);
+        expect(reqBumpLive.action == MicSessionGate.HostAction.START_OR_REQUEST_PERMISSION,
+            "Live requestGen bump restarts request");
+        expect(!reqBumpLive.localMuted && !reqBumpLive.effectiveMuted,
+            "Live requestGen bump must clear localMuted");
+    }
+
+    private static void testBackgroundDuringReconfigPreservesUserLocalMute() {
+        // Exact P0-01 regression sequence:
+        // Streaming (localMuted=true) -> Reconfiguring (connected=true, streaming=false, same gen)
+        // -> onCaptureStopped -> onTrueBackground (notifyHost==false, localMuted STILL true!)
+        // -> onForeground (same gen, streaming=true, hostRequested=true, remoteMuted=false)
+        // -> resume triggers with effectiveMuted==true && localMuted==true.
+        final MicSessionGate gate = new MicSessionGate();
+        final MicSessionGate.HostSyncResult startRes =
+            gate.onHostSnapshot(true, true, 1L, 1L, true, false, 1L);
+        expect(startRes.action == MicSessionGate.HostAction.START_OR_REQUEST_PERMISSION,
+            "Initial Start requests permission/start");
+        gate.onCaptureStarted(1L, 1L, startRes.effectiveMuted);
+        gate.setLocalMuted(true);
+        expect(gate.isLocalMuted(), "User local mute enabled");
+
+        final MicSessionGate.HostSyncResult reconfigRes =
+            gate.onHostSnapshot(true, false, 1L, 1L, true, false, 1L);
+        expect(reconfigRes.action == MicSessionGate.HostAction.STOP_AND_CLEAR,
+            "Reconfig pauses active capture");
+        expect(reconfigRes.localMuted && reconfigRes.effectiveMuted,
+            "Reconfig preserves local mute");
+        gate.onCaptureStopped();
+        expect(!gate.isCaptureActive(), "Capture stopped during reconfig");
+        expect(gate.isLocalMuted(), "onCaptureStopped during reconfig preserves local mute");
+
+        final boolean notifyHost = gate.onTrueBackground();
+        expect(!notifyHost, "onTrueBackground during reconfig must return notifyHost=false");
+        // MainActivity.onStop() calls stopLocalMicCapture(wasActive) -> onCaptureStopped() right after onTrueBackground().
+        gate.onCaptureStopped();
+        expect(gate.isLocalMuted(), "localMuted MUST remain true after onTrueBackground during reconfig");
+        expect(gate.effectiveMuted(1L, 1L, false),
+            "effectiveMuted MUST remain true while in background on same gen");
+
+        // Case 1: Return to foreground once streaming resumes on same (sessionGen, requestGen).
+        final boolean shouldResume = gate.onForeground(true, 1L, 1L, true, false);
+        expect(shouldResume, "onForeground on same gen with hostRequested=true must resume");
+        expect(gate.isLocalMuted(), "localMuted MUST stay true on foreground resume");
+        expect(gate.effectiveMuted(1L, 1L, false),
+            "initialMuted/effectiveMuted MUST stay true on foreground resume");
+
+        // A follow-up snapshot (new seq before capture restarted) must also carry effectiveMuted=true.
+        final MicSessionGate.HostSyncResult postFgSnap =
+            gate.onHostSnapshot(true, true, 1L, 1L, true, false, 2L);
+        expect(postFgSnap.action == MicSessionGate.HostAction.START_OR_REQUEST_PERMISSION,
+            "Snapshot before capture restart requests start");
+        expect(postFgSnap.localMuted && postFgSnap.effectiveMuted,
+            "Snapshot before capture restart preserves local mute");
+
+        gate.onCaptureStarted(1L, 1L, postFgSnap.effectiveMuted);
+        expect(gate.isLocalMuted(), "Capture restarts locally muted");
+
+        // Case 2: Background during reconfig -> return to foreground while STILL reconfiguring.
+        gate.onHostSnapshot(true, false, 1L, 1L, true, false, 2L);
+        gate.onCaptureStopped();
+        expect(!gate.onTrueBackground(), "Second background during reconfig notifyHost=false");
+        gate.onCaptureStopped();
+        expect(gate.isLocalMuted(), "localMuted preserved on second background");
+        expect(!gate.onForeground(true, false, 1L, 1L, true, false),
+            "Returning while still reconfiguring does not start capture yet");
+        expect(gate.isLocalMuted(), "localMuted preserved when returning while still reconfiguring");
+        final MicSessionGate.HostSyncResult resumedAfterReconfig =
+            gate.onHostSnapshot(true, true, 1L, 1L, true, false, 3L);
+        expect(resumedAfterReconfig.action == MicSessionGate.HostAction.START_OR_REQUEST_PERMISSION,
+            "Resuming streaming after still-reconfig foreground starts capture");
+        expect(resumedAfterReconfig.localMuted && resumedAfterReconfig.effectiveMuted,
+            "Resumed capture keeps local mute");
+
+        // Case 3: Background during streaming (notifyHost=true) with localMuted=true, host keeps same gen.
+        final MicSessionGate gBgLive = new MicSessionGate();
+        gBgLive.onHostSnapshot(true, true, 5L, 1L, true, false, 1L);
+        gBgLive.onCaptureStarted(5L, 1L, false);
+        gBgLive.setLocalMuted(true);
+        expect(gBgLive.onTrueBackground(), "Active background notifyHost=true");
+        gBgLive.onCaptureStopped();
+        expect(gBgLive.isLocalMuted(), "localMuted preserved while host request stays on same gen");
+        // Background snapshot on same gen must NOT wipe local mute.
+        final MicSessionGate.HostSyncResult bgSeqUpdate =
+            gBgLive.onHostSnapshot(true, true, 5L, 1L, true, false, 2L);
+        expect(bgSeqUpdate.action == MicSessionGate.HostAction.REJECT_BACKGROUND_START,
+            "Background snapshot emits REJECT_BACKGROUND_START");
+        expect(bgSeqUpdate.localMuted && bgSeqUpdate.effectiveMuted,
+            "Background snapshot on same gen preserves user local mute");
+        expect(gBgLive.onForeground(true, 5L, 1L, true, false), "Foreground resumes same gen");
+        expect(gBgLive.isLocalMuted() && gBgLive.effectiveMuted(5L, 1L, false),
+            "Foreground after live background keeps user local mute");
+
+        // Case 4: Background -> onForeground with NEW requestGen clears localMuted.
+        final MicSessionGate gNewReq = new MicSessionGate();
+        gNewReq.onHostSnapshot(true, true, 6L, 1L, true, false, 1L);
+        gNewReq.onCaptureStarted(6L, 1L, false);
+        gNewReq.setLocalMuted(true);
+        expect(gNewReq.onTrueBackground(), "Active capture background");
+        gNewReq.onCaptureStopped();
+        expect(gNewReq.isLocalMuted(), "localMuted preserved until gen changes");
+        expect(gNewReq.onForeground(true, 6L, 2L, true, false),
+            "Foreground with new requestGen resumes");
+        expect(!gNewReq.isLocalMuted() && !gNewReq.effectiveMuted(6L, 2L, false),
+            "Foreground with new requestGen MUST clear localMuted");
+        expect(gNewReq.effectiveMuted(6L, 2L, true),
+            "effectiveMuted reflects remoteMuted when localMuted was cleared");
+
+        // Case 5: Streaming (localMuted=true) -> Reconfig -> Background -> Host Stop -> Foreground clears localMuted.
+        final MicSessionGate gHostStop = new MicSessionGate();
+        gHostStop.onHostSnapshot(true, true, 7L, 1L, true, false, 1L);
+        gHostStop.onCaptureStarted(7L, 1L, false);
+        gHostStop.setLocalMuted(true);
+        gHostStop.onHostSnapshot(true, false, 7L, 1L, true, false, 1L);
+        gHostStop.onCaptureStopped();
+        expect(!gHostStop.onTrueBackground(), "Reconfig background notifyHost=false");
+        gHostStop.onCaptureStopped();
+        expect(gHostStop.isLocalMuted(), "Preserved before host Stop");
+        expect(!gHostStop.onForeground(true, 7L, 2L, false, false),
+            "Foreground after host Stop must not resume");
+        expect(!gHostStop.isLocalMuted() && !gHostStop.effectiveMuted(7L, 2L, false),
+            "Host Stop MUST clear localMuted");
+    }
+
     public static void main(String[] args) {
         testStartThenGrantStartsNormally();
         testStartStopGrantDoesNotStart();
@@ -277,6 +546,10 @@ public final class MicSessionGateTest {
         testPermissionDeniedReportsOnce();
         testBackgroundStartEmitsSingleRejectionReceiptAndDeduplicates();
         testStatusReportResetPreventsGhostRecordingOnForeground();
+        testLocalMutePreservedAcrossTransientReconfig();
+        testRemoteOnlyMuteClearedWhenHostUnmutesAfterReconfig();
+        testTrueTeardownsClearLocalMute();
+        testBackgroundDuringReconfigPreservesUserLocalMute();
         System.out.println("MicSessionGateTest: ALL PASSED");
     }
 }

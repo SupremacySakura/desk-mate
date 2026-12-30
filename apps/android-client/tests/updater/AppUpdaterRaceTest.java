@@ -1,12 +1,19 @@
 package dev.deskmate.client;
 
+import android.app.PendingIntent;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentSender;
+import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.os.Handler;
 import android.os.Looper;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -121,16 +128,145 @@ final class AppUpdaterRaceTest {
         }
     }
 
-    private static final class Fixture implements AutoCloseable {
+    private static final class FakePackageInstaller extends PackageInstaller {
+        final int sessionIdToReturn;
+        final boolean throwOnCommit;
+        volatile int committedCount;
+
+        FakePackageInstaller(int sessionIdToReturn, boolean throwOnCommit) {
+            this.sessionIdToReturn = sessionIdToReturn;
+            this.throwOnCommit = throwOnCommit;
+        }
+
+        @Override
+        public int createSession(SessionParams params) {
+            return sessionIdToReturn;
+        }
+
+        @Override
+        public Session openSession(int sessionId) {
+            return new Session() {
+                @Override
+                public OutputStream openWrite(String name, long offsetBytes, long lengthBytes) {
+                    return new ByteArrayOutputStream();
+                }
+
+                @Override
+                public void commit(IntentSender statusReceiver) {
+                    if (throwOnCommit) {
+                        throw new RuntimeException("commit failed");
+                    }
+                    committedCount++;
+                }
+            };
+        }
+    }
+
+    private static final class FakePackageManager extends PackageManager {
+        final FakePackageInstaller installer;
+
+        FakePackageManager(FakePackageInstaller installer) {
+            this.installer = installer;
+        }
+
+        @Override
+        public PackageInstaller getPackageInstaller() {
+            return installer;
+        }
+    }
+
+    private static UpdatePolicy.ManifestInfo sampleManifest(String version, long size) {
+        return new UpdatePolicy.ManifestInfo(
+            version, "v" + version, "", UpdatePolicy.DEFAULT_RELEASES_URL, "",
+            "https://github.com/SupremacySakura/desk-mate/releases/download/v" + version + "/app.apk",
+            "abc", size, "sig", true, true);
+    }
+
+    private static File writeTempApk(String name, int size) throws IOException {
+        final File f = File.createTempFile(name, ".apk");
+        f.deleteOnExit();
+        try (FileOutputStream out = new FileOutputStream(f)) {
+            out.write(new byte[size]);
+        }
+        return f;
+    }
+
+    private static Fixture newInstallFixture(AppUpdater.ManifestFetcher fetcher,
+                                             int sessionId,
+                                             boolean throwOnCommit) {
+        return newInstallFixture(fetcher, sessionId, throwOnCommit, true);
+    }
+
+    private static Fixture newRecreatedInstallFixture(AppUpdater.ManifestFetcher fetcher,
+                                                      int sessionId,
+                                                      boolean throwOnCommit) {
+        return newInstallFixture(fetcher, sessionId, throwOnCommit, false);
+    }
+
+    private static Fixture newInstallFixture(AppUpdater.ManifestFetcher fetcher,
+                                             int sessionId,
+                                             boolean throwOnCommit,
+                                             boolean resetPrefs) {
+        NativeBridge.reset();
+        if (resetPrefs) {
+            Context.resetSharedPreferencesForTest();
+        }
+        PendingIntent.lastBroadcastIntent = null;
+        PendingIntent.lastRequestCode = -1;
+        final FakePackageInstaller installer = new FakePackageInstaller(sessionId, throwOnCommit);
+        final FakePackageManager pm = new FakePackageManager(installer);
         final Handler handler = new Handler(Looper.getMainLooper());
         final RecordingExecutor executor = new RecordingExecutor();
         final List<UpdatePolicy.Snapshot> events = new CopyOnWriteArrayList<>();
-        final Context context = new Context(new File(System.getProperty("java.io.tmpdir")), new PackageManager(), "dev.deskmate.client");
+        final Context context = new Context(new File(System.getProperty("java.io.tmpdir")), pm, "dev.deskmate.client");
+        final AppUpdater updater = new AppUpdater(context, "2.5.3", 253L, events::add, handler, executor, fetcher);
+        return new Fixture(handler, executor, events, context, updater, installer);
+    }
+
+    private static Intent buildInstallCallbackIntent(int sessionId, long instanceId, long taskGen,
+                                                     int status, String message, Intent confirmIntent) {
+        final Intent intent = new Intent();
+        intent.setAction(UpdateInstallReceiver.ACTION_INSTALL_RESULT);
+        intent.putExtra(PackageInstaller.EXTRA_SESSION_ID, sessionId);
+        intent.putExtra(UpdateInstallReceiver.EXTRA_INSTALL_SESSION_ID, sessionId);
+        intent.putExtra(UpdateInstallReceiver.EXTRA_INSTALL_INSTANCE_ID, instanceId);
+        intent.putExtra(UpdateInstallReceiver.EXTRA_INSTALL_TASK_GEN, taskGen);
+        intent.putExtra(PackageInstaller.EXTRA_STATUS, status);
+        if (message != null) {
+            intent.putExtra(PackageInstaller.EXTRA_STATUS_MESSAGE, message);
+        }
+        if (confirmIntent != null) {
+            intent.putExtra(Intent.EXTRA_INTENT, confirmIntent);
+        }
+        return intent;
+    }
+
+    private static final class Fixture implements AutoCloseable {
+        final Handler handler;
+        final RecordingExecutor executor;
+        final List<UpdatePolicy.Snapshot> events;
+        final Context context;
         final AppUpdater updater;
+        final FakePackageInstaller installer;
 
         Fixture(AppUpdater.ManifestFetcher fetcher) {
             NativeBridge.reset();
+            this.handler = new Handler(Looper.getMainLooper());
+            this.executor = new RecordingExecutor();
+            this.events = new CopyOnWriteArrayList<>();
+            this.context = new Context(new File(System.getProperty("java.io.tmpdir")), new PackageManager(), "dev.deskmate.client");
             this.updater = new AppUpdater(context, "2.5.3", 253L, events::add, handler, executor, fetcher);
+            this.installer = null;
+        }
+
+        Fixture(Handler handler, RecordingExecutor executor, List<UpdatePolicy.Snapshot> events,
+                Context context, AppUpdater updater, FakePackageInstaller installer) {
+            this.handler = handler;
+            this.executor = executor;
+            this.events = events;
+            this.context = context;
+            this.updater = updater;
+            this.installer = installer;
         }
 
         @Override
@@ -155,6 +291,17 @@ final class AppUpdaterRaceTest {
         testDisposeDropsQueuedCallbacksAndBlocksNewChecks();
         testNormalCheckLifecycleAndSilentFailure();
         testConcurrentStressNoStaleOverwrite();
+        testStaleInstallCallbackFromOldInstanceIgnored();
+        testStaleInstallCallbackAfterCancelAndNewCheckIgnored();
+        testMatchingActiveInstallLifecycleAndDuplicateIgnored();
+        testInstallCommitFailureClearsActiveSession();
+        testReceiverLaunchesConfirmAfterDisposeWithNoActiveInstance();
+        testReceiverLaunchesConfirmWithRecreatedIdleInstance();
+        testReceiverRejectsStaleCallbacksWhenNewInstanceIsChecking();
+        testReceiverRejectsConfirmAfterExplicitCancelAndDispose();
+        testReceiverTerminalSuccessClearsPersistedSessionAndBlocksDuplicateConfirm();
+        testReceiverCollidingSessionIdDoesNotClearActiveNewSession();
+        testSilentAutoCheckDefersAndPreservesPersistedInstallConfirm();
         System.out.println("AppUpdaterRaceTest passed (" + checks + " checks)");
     }
 
@@ -528,6 +675,451 @@ final class AppUpdaterRaceTest {
                 "final stress state must be AVAILABLE from last generation");
             checkEq("2.6." + lastGen, f.updater.getSnapshot().manifest.version,
                 "final stress version must match last generation " + lastGen);
+        }
+    }
+
+    private static long startRealInstallSession(Fixture f, File apk, UpdatePolicy.ManifestInfo manifest)
+            throws Exception {
+        f.executor.setManual(true);
+        f.updater.checkForUpdates("", false);
+        final long genAwaiting = f.updater.currentTaskGeneration();
+        f.executor.drainCaptured(); // skip manifest fetch
+        check(f.updater.publishForTask(genAwaiting, new UpdatePolicy.Snapshot(
+            UpdatePolicy.State.AWAITING_PERMISSION, manifest,
+            apk.length(), apk.length(), "", "awaiting", false, false, apk.getAbsolutePath())),
+            "publish AWAITING_PERMISSION");
+        f.handler.drainAll();
+        f.updater.onHostResumed();
+        final long installGen = f.updater.currentTaskGeneration();
+        f.handler.drainAll();
+        final List<Runnable> tasks = f.executor.drainCaptured();
+        checkEq(1, tasks.size(), "submitInstallSession task scheduled");
+        awaitFuture(f.executor.runAsync(tasks.get(0)), "submitInstallSession");
+        return installGen;
+    }
+
+    private static void testStaleInstallCallbackFromOldInstanceIgnored() throws Exception {
+        final File apk = writeTempApk("old_inst", 64);
+        final UpdatePolicy.ManifestInfo manifest = sampleManifest("2.6.0", apk.length());
+        final Fixture oldFix = newInstallFixture((t, u, m) -> AVAILABLE_V260_JSON, 101, false);
+        final long oldInstanceId = oldFix.updater.getInstanceId();
+        final long oldInstallGen;
+        final Intent capturedIntent;
+        try {
+            oldInstallGen = startRealInstallSession(oldFix, apk, manifest);
+            checkEq(1, oldFix.installer.committedCount, "old install committed");
+            capturedIntent = PendingIntent.lastBroadcastIntent;
+            check(capturedIntent != null, "callback Intent created");
+            checkEq(oldInstanceId,
+                capturedIntent.getLongExtra(UpdateInstallReceiver.EXTRA_INSTALL_INSTANCE_ID, 0L),
+                "callback Intent carries old instanceId");
+            checkEq(oldInstallGen,
+                capturedIntent.getLongExtra(UpdateInstallReceiver.EXTRA_INSTALL_TASK_GEN, 0L),
+                "callback Intent carries old taskGen");
+            checkEq(101,
+                capturedIntent.getIntExtra(UpdateInstallReceiver.EXTRA_INSTALL_SESSION_ID, -1),
+                "callback Intent carries sessionId 101");
+        } finally {
+            oldFix.close();
+        }
+
+        // Activity recreated: new AppUpdater instance starts a fresh checkForUpdates().
+        try (Fixture newFix = newInstallFixture((t, u, m) -> AVAILABLE_V260_JSON, 101, false)) {
+            check(newFix.updater.getInstanceId() != oldInstanceId, "new instance has distinct id");
+            newFix.executor.setManual(true);
+            newFix.updater.checkForUpdates("", false);
+            final long newCheckGen = newFix.updater.currentTaskGeneration();
+            newFix.handler.drainAll();
+            checkEq(UpdatePolicy.State.CHECKING, newFix.updater.getSnapshot().state,
+                "new instance is CHECKING");
+            final int eventsBefore = newFix.events.size();
+
+            // Late callbacks from old instance (sessionId=101) arrive with old extras.
+            check(!AppUpdater.isInstallCallbackCurrent(101, oldInstanceId, oldInstallGen),
+                "old callback must not be current");
+            AppUpdater.notifyPendingUserAction(101, oldInstanceId, oldInstallGen);
+            AppUpdater.notifyInstallCallback(101, oldInstanceId, oldInstallGen,
+                PackageInstaller.STATUS_SUCCESS, "");
+            AppUpdater.notifyInstallCallback(101, oldInstanceId, oldInstallGen,
+                PackageInstaller.STATUS_FAILURE, "stale failure");
+            // Even without custom extras, new instance has no active install session.
+            AppUpdater.notifyInstallCallback(101, 0L, 0L,
+                PackageInstaller.STATUS_FAILURE, "stale failure no extras");
+            newFix.handler.drainAll();
+
+            checkEq(newCheckGen, newFix.updater.currentTaskGeneration(),
+                "stale callback must NOT bump new instance generation");
+            checkEq(UpdatePolicy.State.CHECKING, newFix.updater.getSnapshot().state,
+                "new instance must remain CHECKING");
+            checkEq(eventsBefore, newFix.events.size(),
+                "new instance listener must NOT receive stale install events");
+
+            // New instance's checkForUpdates completes normally.
+            for (Runnable r : newFix.executor.drainCaptured()) {
+                awaitFuture(newFix.executor.runAsync(r), "new checkForUpdates");
+            }
+            newFix.handler.drainAll();
+            checkEq(UpdatePolicy.State.AVAILABLE, newFix.updater.getSnapshot().state,
+                "new check completes AVAILABLE");
+
+            // Even if the new instance starts a NEW install that happens to reuse sessionId=101,
+            // the old instance's callback carrying oldInstanceId must STILL be ignored!
+            final long newInstallGen = startRealInstallSession(newFix, apk, manifest);
+            final int eventsBeforeReused = newFix.events.size();
+            check(!AppUpdater.isInstallCallbackCurrent(101, oldInstanceId, oldInstallGen),
+                "old instanceId callback rejected even if sessionId collides");
+            AppUpdater.notifyInstallCallback(101, oldInstanceId, oldInstallGen,
+                PackageInstaller.STATUS_FAILURE, "colliding sessionId");
+            newFix.handler.drainAll();
+            checkEq(newInstallGen, newFix.updater.currentTaskGeneration(),
+                "colliding sessionId from old instance must not bump generation");
+            checkEq(UpdatePolicy.State.INSTALLING, newFix.updater.getSnapshot().state,
+                "new install remains INSTALLING");
+            checkEq(eventsBeforeReused, newFix.events.size(),
+                "no event emitted for colliding old instance callback");
+        }
+    }
+
+    private static void testStaleInstallCallbackAfterCancelAndNewCheckIgnored() throws Exception {
+        final File apk = writeTempApk("cancel_inst", 64);
+        final UpdatePolicy.ManifestInfo manifest = sampleManifest("2.6.0", apk.length());
+        try (Fixture f = newInstallFixture((t, u, m) -> AVAILABLE_V260_JSON, 101, false)) {
+            final long installGen = startRealInstallSession(f, apk, manifest);
+            final long instId = f.updater.getInstanceId();
+            check(AppUpdater.isInstallCallbackCurrent(101, instId, installGen),
+                "active install session is current before cancel");
+
+            f.updater.cancel();
+            f.updater.checkForUpdates("", false);
+            final long checkGen = f.updater.currentTaskGeneration();
+            f.handler.drainAll();
+            final int eventsBefore = f.events.size();
+
+            check(!AppUpdater.isInstallCallbackCurrent(101, instId, installGen),
+                "cancelled install callback is no longer current");
+            AppUpdater.notifyPendingUserAction(101, instId, installGen);
+            AppUpdater.notifyInstallCallback(101, instId, installGen,
+                PackageInstaller.STATUS_SUCCESS, "");
+            AppUpdater.notifyInstallCallback(101, instId, installGen,
+                PackageInstaller.STATUS_FAILURE, "late fail");
+            f.handler.drainAll();
+
+            checkEq(checkGen, f.updater.currentTaskGeneration(),
+                "late callback after cancel must NOT bump generation");
+            checkEq(UpdatePolicy.State.CHECKING, f.updater.getSnapshot().state,
+                "state stays CHECKING after late install callback");
+            checkEq(eventsBefore, f.events.size(),
+                "listener must NOT receive late callback after cancel");
+        }
+    }
+
+    private static void testMatchingActiveInstallLifecycleAndDuplicateIgnored() throws Exception {
+        final File apk = writeTempApk("match_ok", 64);
+        final UpdatePolicy.ManifestInfo manifest = sampleManifest("2.6.0", apk.length());
+
+        // 1. PENDING_USER_ACTION -> STATUS_SUCCESS -> duplicate late STATUS_FAILURE ignored
+        try (Fixture f = newInstallFixture((t, u, m) -> AVAILABLE_V260_JSON, 202, false)) {
+            final long installGen = startRealInstallSession(f, apk, manifest);
+            final long instId = f.updater.getInstanceId();
+
+            // Mismatched sessionId ignored
+            AppUpdater.notifyInstallCallback(101, instId, installGen,
+                PackageInstaller.STATUS_FAILURE, "wrong session");
+            f.handler.drainAll();
+            checkEq(UpdatePolicy.State.INSTALLING, f.updater.getSnapshot().state,
+                "mismatched sessionId must be ignored");
+
+            // Matching PENDING_USER_ACTION keeps INSTALLING and session active
+            AppUpdater.notifyPendingUserAction(202, instId, installGen);
+            f.handler.drainAll();
+            checkEq(UpdatePolicy.State.INSTALLING, f.updater.getSnapshot().state,
+                "PENDING_USER_ACTION keeps INSTALLING");
+            checkEq("请在系统弹窗中确认安装更新", f.updater.getSnapshot().statusMessage,
+                "PENDING_USER_ACTION updates status message");
+            check(AppUpdater.isInstallCallbackCurrent(202, instId, installGen),
+                "PENDING_USER_ACTION must keep session active");
+
+            // Matching STATUS_SUCCESS completes install
+            AppUpdater.notifyInstallCallback(202, instId, installGen,
+                PackageInstaller.STATUS_SUCCESS, "");
+            f.handler.drainAll();
+            final long successGen = f.updater.currentTaskGeneration();
+            checkEq(UpdatePolicy.State.UP_TO_DATE, f.updater.getSnapshot().state,
+                "matching STATUS_SUCCESS transitions to UP_TO_DATE");
+            check(!AppUpdater.isInstallCallbackCurrent(202, instId, installGen),
+                "terminal STATUS_SUCCESS clears active session");
+
+            // Duplicate late failure ignored
+            AppUpdater.notifyInstallCallback(202, instId, installGen,
+                PackageInstaller.STATUS_FAILURE, "duplicate");
+            f.handler.drainAll();
+            checkEq(successGen, f.updater.currentTaskGeneration(),
+                "duplicate callback after STATUS_SUCCESS must not bump generation");
+            checkEq(UpdatePolicy.State.UP_TO_DATE, f.updater.getSnapshot().state,
+                "state stays UP_TO_DATE");
+        }
+
+        // 2. Matching STATUS_FAILURE -> duplicate late STATUS_SUCCESS ignored
+        try (Fixture f = newInstallFixture((t, u, m) -> AVAILABLE_V260_JSON, 303, false)) {
+            final long installGen = startRealInstallSession(f, apk, manifest);
+            final long instId = f.updater.getInstanceId();
+
+            AppUpdater.notifyInstallCallback(303, instId, installGen,
+                PackageInstaller.STATUS_FAILURE, "disk error");
+            f.handler.drainAll();
+            final long failGen = f.updater.currentTaskGeneration();
+            checkEq(UpdatePolicy.State.FAILED, f.updater.getSnapshot().state,
+                "matching STATUS_FAILURE transitions to FAILED");
+
+            AppUpdater.notifyInstallCallback(303, instId, installGen,
+                PackageInstaller.STATUS_SUCCESS, "");
+            f.handler.drainAll();
+            checkEq(failGen, f.updater.currentTaskGeneration(),
+                "duplicate callback after STATUS_FAILURE must not bump generation");
+            checkEq(UpdatePolicy.State.FAILED, f.updater.getSnapshot().state,
+                "state stays FAILED");
+        }
+    }
+
+    private static void testInstallCommitFailureClearsActiveSession() throws Exception {
+        final File apk = writeTempApk("commit_fail", 64);
+        final UpdatePolicy.ManifestInfo manifest = sampleManifest("2.6.0", apk.length());
+        try (Fixture f = newInstallFixture((t, u, m) -> AVAILABLE_V260_JSON, 404, true)) {
+            final long installGen = startRealInstallSession(f, apk, manifest);
+            final long instId = f.updater.getInstanceId();
+            f.handler.drainAll();
+            checkEq(UpdatePolicy.State.FAILED, f.updater.getSnapshot().state,
+                "commit failure publishes FAILED");
+            check(!AppUpdater.isInstallCallbackCurrent(404, instId, installGen),
+                "commit failure clears active session");
+            check(!AppUpdater.isPersistedInstallSessionValid(f.context, 404),
+                "commit failure clears persisted session");
+        }
+    }
+
+    private static void testReceiverLaunchesConfirmAfterDisposeWithNoActiveInstance() throws Exception {
+        final File apk = writeTempApk("recreate_null", 64);
+        final UpdatePolicy.ManifestInfo manifest = sampleManifest("2.6.0", apk.length());
+        final Fixture oldFix = newInstallFixture((t, u, m) -> AVAILABLE_V260_JSON, 101, false);
+        final long oldInstId = oldFix.updater.getInstanceId();
+        final long oldGen;
+        try {
+            oldGen = startRealInstallSession(oldFix, apk, manifest);
+            check(AppUpdater.isPersistedInstallSessionValid(oldFix.context, 101),
+                "persisted session 101 recorded before commit");
+        } finally {
+            oldFix.close();
+        }
+
+        // Simulate fresh process context receiving broadcast while activeInstanceRef is null.
+        final Context receiverCtx = new Context(
+            new File(System.getProperty("java.io.tmpdir")), new PackageManager(), "dev.deskmate.client");
+        final Intent confirm = new Intent("android.content.pm.action.CONFIRM_INSTALL", null);
+        final Intent broadcast = buildInstallCallbackIntent(
+            101, oldInstId, oldGen, PackageInstaller.STATUS_PENDING_USER_ACTION, null, confirm);
+        new UpdateInstallReceiver().onReceive(receiverCtx, broadcast);
+
+        checkEq(1, receiverCtx.startedActivities.size(),
+            "confirm Intent MUST launch when old AppUpdater disposed and no new instance exists");
+        checkEq(confirm, receiverCtx.startedActivities.get(0),
+            "launched intent must be the confirm intent");
+        check((confirm.getFlags() & Intent.FLAG_ACTIVITY_NEW_TASK) != 0,
+            "confirm intent must include FLAG_ACTIVITY_NEW_TASK");
+    }
+
+    private static void testReceiverLaunchesConfirmWithRecreatedIdleInstance() throws Exception {
+        final File apk = writeTempApk("recreate_idle", 64);
+        final UpdatePolicy.ManifestInfo manifest = sampleManifest("2.6.0", apk.length());
+        final Fixture oldFix = newInstallFixture((t, u, m) -> AVAILABLE_V260_JSON, 101, false);
+        final long oldInstId = oldFix.updater.getInstanceId();
+        final long oldGen;
+        try {
+            oldGen = startRealInstallSession(oldFix, apk, manifest);
+        } finally {
+            oldFix.close();
+        }
+
+        try (Fixture newFix = newRecreatedInstallFixture((t, u, m) -> AVAILABLE_V260_JSON, 102, false)) {
+            checkEq(UpdatePolicy.State.IDLE, newFix.updater.getSnapshot().state, "new instance is IDLE");
+            final int eventsBefore = newFix.events.size();
+            final Intent confirm = new Intent("android.content.pm.action.CONFIRM_INSTALL", null);
+            final Intent broadcast = buildInstallCallbackIntent(
+                101, oldInstId, oldGen, PackageInstaller.STATUS_PENDING_USER_ACTION, null, confirm);
+            new UpdateInstallReceiver().onReceive(newFix.context, broadcast);
+            newFix.handler.drainAll();
+
+            checkEq(1, newFix.context.startedActivities.size(),
+                "confirm Intent MUST launch when recreated AppUpdater is IDLE");
+            checkEq(UpdatePolicy.State.IDLE, newFix.updater.getSnapshot().state,
+                "new IDLE instance state must not be corrupted by old pending action");
+            checkEq(eventsBefore, newFix.events.size(),
+                "new IDLE instance listener must not receive stale install state event");
+        }
+    }
+
+    private static void testReceiverRejectsStaleCallbacksWhenNewInstanceIsChecking() throws Exception {
+        final File apk = writeTempApk("recreate_checking", 64);
+        final UpdatePolicy.ManifestInfo manifest = sampleManifest("2.6.0", apk.length());
+        final Fixture oldFix = newInstallFixture((t, u, m) -> AVAILABLE_V260_JSON, 101, false);
+        final long oldInstId = oldFix.updater.getInstanceId();
+        final long oldGen;
+        try {
+            oldGen = startRealInstallSession(oldFix, apk, manifest);
+        } finally {
+            oldFix.close();
+        }
+
+        try (Fixture newFix = newRecreatedInstallFixture((t, u, m) -> AVAILABLE_V260_JSON, 102, false)) {
+            newFix.executor.setManual(true);
+            newFix.updater.checkForUpdates("", false);
+            final long newCheckGen = newFix.updater.currentTaskGeneration();
+            newFix.handler.drainAll();
+            checkEq(UpdatePolicy.State.CHECKING, newFix.updater.getSnapshot().state,
+                "new instance is CHECKING");
+            final int eventsBefore = newFix.events.size();
+
+            final UpdateInstallReceiver receiver = new UpdateInstallReceiver();
+            final Intent confirm = new Intent("android.content.pm.action.CONFIRM_INSTALL", null);
+            receiver.onReceive(newFix.context, buildInstallCallbackIntent(
+                101, oldInstId, oldGen, PackageInstaller.STATUS_PENDING_USER_ACTION, null, confirm));
+            receiver.onReceive(newFix.context, buildInstallCallbackIntent(
+                101, oldInstId, oldGen, PackageInstaller.STATUS_SUCCESS, "", null));
+            receiver.onReceive(newFix.context, buildInstallCallbackIntent(
+                101, oldInstId, oldGen, PackageInstaller.STATUS_FAILURE, "stale fail", null));
+            newFix.handler.drainAll();
+
+            checkEq(0, newFix.context.startedActivities.size(),
+                "stale confirm UI MUST NOT launch while new update check is running");
+            checkEq(newCheckGen, newFix.updater.currentTaskGeneration(),
+                "stale callbacks must not bump new instance generation");
+            checkEq(UpdatePolicy.State.CHECKING, newFix.updater.getSnapshot().state,
+                "new instance must remain CHECKING");
+            checkEq(eventsBefore, newFix.events.size(),
+                "new instance listener must not receive stale install events");
+        }
+    }
+
+    private static void testReceiverRejectsConfirmAfterExplicitCancelAndDispose() throws Exception {
+        final File apk = writeTempApk("cancel_dispose", 64);
+        final UpdatePolicy.ManifestInfo manifest = sampleManifest("2.6.0", apk.length());
+        final Fixture oldFix = newInstallFixture((t, u, m) -> AVAILABLE_V260_JSON, 101, false);
+        final long oldInstId = oldFix.updater.getInstanceId();
+        final long oldGen;
+        try {
+            oldGen = startRealInstallSession(oldFix, apk, manifest);
+            oldFix.updater.cancel();
+            check(!AppUpdater.isPersistedInstallSessionValid(oldFix.context, 101),
+                "cancel must invalidate persisted session 101");
+        } finally {
+            oldFix.close();
+        }
+
+        final Context receiverCtx = new Context(
+            new File(System.getProperty("java.io.tmpdir")), new PackageManager(), "dev.deskmate.client");
+        final Intent confirm = new Intent("android.content.pm.action.CONFIRM_INSTALL", null);
+        new UpdateInstallReceiver().onReceive(receiverCtx, buildInstallCallbackIntent(
+            101, oldInstId, oldGen, PackageInstaller.STATUS_PENDING_USER_ACTION, null, confirm));
+
+        checkEq(0, receiverCtx.startedActivities.size(),
+            "confirm Intent MUST NOT launch after explicit cancel() + dispose()");
+    }
+
+    private static void testReceiverTerminalSuccessClearsPersistedSessionAndBlocksDuplicateConfirm()
+            throws Exception {
+        final File apk = writeTempApk("term_clear", 64);
+        final UpdatePolicy.ManifestInfo manifest = sampleManifest("2.6.0", apk.length());
+        final Fixture oldFix = newInstallFixture((t, u, m) -> AVAILABLE_V260_JSON, 101, false);
+        final long oldInstId = oldFix.updater.getInstanceId();
+        final long oldGen;
+        try {
+            oldGen = startRealInstallSession(oldFix, apk, manifest);
+            check(AppUpdater.isPersistedInstallSessionValid(oldFix.context, 101),
+                "session 101 persisted");
+        } finally {
+            oldFix.close();
+        }
+
+        final Context receiverCtx = new Context(
+            new File(System.getProperty("java.io.tmpdir")), new PackageManager(), "dev.deskmate.client");
+        final UpdateInstallReceiver receiver = new UpdateInstallReceiver();
+        receiver.onReceive(receiverCtx, buildInstallCallbackIntent(
+            101, oldInstId, oldGen, PackageInstaller.STATUS_SUCCESS, "", null));
+        check(!AppUpdater.isPersistedInstallSessionValid(receiverCtx, 101),
+            "terminal STATUS_SUCCESS must clear persisted session 101");
+
+        final Intent confirm = new Intent("android.content.pm.action.CONFIRM_INSTALL", null);
+        receiver.onReceive(receiverCtx, buildInstallCallbackIntent(
+            101, oldInstId, oldGen, PackageInstaller.STATUS_PENDING_USER_ACTION, null, confirm));
+        checkEq(0, receiverCtx.startedActivities.size(),
+            "duplicate late STATUS_PENDING_USER_ACTION after STATUS_SUCCESS must be rejected");
+    }
+
+    private static void testReceiverCollidingSessionIdDoesNotClearActiveNewSession() throws Exception {
+        final File apk = writeTempApk("collide_101", 64);
+        final UpdatePolicy.ManifestInfo manifest = sampleManifest("2.6.0", apk.length());
+        final Fixture oldFix = newInstallFixture((t, u, m) -> AVAILABLE_V260_JSON, 101, false);
+        final long oldInstId = oldFix.updater.getInstanceId();
+        final long oldGen;
+        try {
+            oldGen = startRealInstallSession(oldFix, apk, manifest);
+        } finally {
+            oldFix.close();
+        }
+
+        try (Fixture newFix = newRecreatedInstallFixture((t, u, m) -> AVAILABLE_V260_JSON, 101, false)) {
+            startRealInstallSession(newFix, apk, manifest);
+            check(AppUpdater.isPersistedInstallSessionValid(newFix.context, 101),
+                "new session 101 persisted");
+
+            // Stale terminal failure from old instance with colliding sessionId=101 arrives.
+            new UpdateInstallReceiver().onReceive(newFix.context, buildInstallCallbackIntent(
+                101, oldInstId, oldGen, PackageInstaller.STATUS_FAILURE, "stale collide", null));
+            newFix.handler.drainAll();
+
+            checkEq(UpdatePolicy.State.INSTALLING, newFix.updater.getSnapshot().state,
+                "new session remains INSTALLING");
+            check(AppUpdater.isPersistedInstallSessionValid(newFix.context, 101),
+                "colliding stale failure MUST NOT clear persisted state of active new session 101");
+        }
+    }
+
+    private static void testSilentAutoCheckDefersAndPreservesPersistedInstallConfirm() throws Exception {
+        final File apk = writeTempApk("silent_auto_101", 64);
+        final UpdatePolicy.ManifestInfo manifest = sampleManifest("2.6.0", apk.length());
+        final Fixture oldFix = newInstallFixture((t, u, m) -> AVAILABLE_V260_JSON, 101, false);
+        final long oldInstId = oldFix.updater.getInstanceId();
+        final long oldGen;
+        try {
+            oldGen = startRealInstallSession(oldFix, apk, manifest);
+            check(AppUpdater.isPersistedInstallSessionValid(oldFix.context, 101),
+                "before recreate: session 101 persisted");
+        } finally {
+            oldFix.close();
+        }
+
+        // Activity recreated: new AppUpdater is IDLE, and Home schedules a silent auto-check.
+        try (Fixture newFix = newRecreatedInstallFixture((t, u, m) -> AVAILABLE_V260_JSON, 102, false)) {
+            newFix.executor.setManual(true);
+            check(newFix.updater.hasValidPersistedInstallSession(),
+                "new instance sees valid persisted install session");
+            newFix.updater.checkForUpdates("", true);
+            newFix.handler.drainAll();
+
+            checkEq(0, newFix.executor.drainCaptured().size(),
+                "silent auto-check must be deferred while persisted install awaits confirmation");
+            checkEq(UpdatePolicy.State.IDLE, newFix.updater.getSnapshot().state,
+                "silent auto-check deferral keeps new instance IDLE");
+            check(AppUpdater.isPersistedInstallSessionValid(newFix.context, 101),
+                "silent auto-check MUST NOT clear persisted session 101");
+
+            // Legitimate STATUS_PENDING_USER_ACTION broadcast arrives -> MUST launch confirm UI.
+            final Intent confirm = new Intent("android.content.pm.action.CONFIRM_INSTALL", null);
+            new UpdateInstallReceiver().onReceive(newFix.context, buildInstallCallbackIntent(
+                101, oldInstId, oldGen, PackageInstaller.STATUS_PENDING_USER_ACTION, null, confirm));
+            checkEq(1, newFix.context.startedActivities.size(),
+                "real UpdateInstallReceiver must launch confirm dialog after deferred silent check");
+            checkEq(confirm, newFix.context.startedActivities.get(0),
+                "launched confirm intent matches session 101");
         }
     }
 }

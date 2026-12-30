@@ -15,16 +15,18 @@ use crate::protocol::{
     decode_pen_input_payload, decode_session_readiness, decode_set_work_mode,
     decode_stream_profile, decode_stream_quality, decode_text_input, encode_audio_payload,
     encode_packet, encode_set_work_mode, encode_stream_prepare_body, encode_stream_profile,
-    encode_stream_quality, encode_tablet_target_info, is_pen_input_payload,
-    is_stream_profile_compatible, is_touch_bar_opcode, AudioFrame, CapabilitySet, ClientPlatform,
+    encode_stream_quality, encode_tablet_target_info, is_multi_touch_frame_commit,
+    is_multi_touch_frame_event, is_pen_input_payload, is_stream_profile_compatible,
+    is_touch_bar_opcode, is_touch_input_kind, AudioFrame, CapabilitySet, ClientPlatform,
     ColorProfileMessage, ControlMessage, ControlOpcode, Header, HostCapabilities, HostOs,
-    InputEvent, InputShareControlMessage, LanTransportFeedbackMessage, LanVideoConfigMessage,
-    MessageType, MicControlMessage, Packet, PenInputEvent, SessionReadinessMessage,
-    SetWorkModeMessage, StreamProfile, StreamQualityMessage, TabletTargetInfoMessage,
-    TextInputMessage, TrackpadBackend, VideoFrameToSend, WorkMode, K_AUDIO_FLAG_UPLINK_MIC,
-    K_FLAG_KEY_FRAME, K_INPUT_CAP_CLIPBOARD_SYNC, K_INPUT_CAP_INPUT_SHARE,
-    K_INPUT_CAP_READINESS_FEEDBACK, K_INPUT_CAP_TEXT_INPUT, K_STREAM_QUALITY_FLAG_ACK,
-    K_WORK_MODE_FLAG_ACK, K_WORK_MODE_FLAG_REJECTED,
+    InputEvent, InputKind, InputShareControlMessage, LanTransportFeedbackMessage,
+    LanVideoConfigMessage, MessageType, MicControlMessage, Packet, PenInputEvent,
+    SessionReadinessMessage, SetWorkModeMessage, StreamProfile, StreamQualityMessage,
+    TabletTargetInfoMessage, TextInputMessage, TrackpadBackend, VideoFrameToSend, WorkMode,
+    K_AUDIO_FLAG_UPLINK_MIC, K_FLAG_KEY_FRAME, K_INPUT_CAP_CLIPBOARD_SYNC, K_INPUT_CAP_INPUT_SHARE,
+    K_INPUT_CAP_READINESS_FEEDBACK, K_INPUT_CAP_TEXT_INPUT, K_KEY_FLAG_DOWN,
+    K_KEY_FLAG_RELEASE_ALL, K_STREAM_QUALITY_FLAG_ACK, K_WORK_MODE_FLAG_ACK,
+    K_WORK_MODE_FLAG_REJECTED,
 };
 use crate::recovery::decode_recovery_id;
 use crate::scheduler::{
@@ -56,6 +58,76 @@ struct PendingClockRequest {
 const K_MAX_QUEUED_TOUCH_BAR_MESSAGES: usize = 64;
 
 const K_MAX_RECONFIGURATION_COMMIT_RETRIES: u32 = 12;
+const K_MAX_PENDING_OVERFLOW_MT_CONTACTS: usize = 32;
+const K_INCOMPLETE_MT_TAIL_TIMEOUT_NS: u64 = 50_000_000;
+
+const fn is_coalescable_input_kind(kind: InputKind) -> bool {
+    matches!(kind, InputKind::TouchMove | InputKind::Scroll)
+}
+
+const fn is_keyboard_input_kind(kind: InputKind) -> bool {
+    matches!(kind, InputKind::Key)
+}
+
+/// Returns `true` for events whose eviction could leave a touch contact, primary
+/// button, or keyboard key/modifier stuck down on the host.
+const fn is_critical_release_event(ev: &InputEvent) -> bool {
+    match ev.kind {
+        InputKind::TouchUp | InputKind::TouchCancel => true,
+        InputKind::Key => {
+            (ev.flags & K_KEY_FLAG_DOWN) == 0 || (ev.flags & K_KEY_FLAG_RELEASE_ALL) != 0
+        }
+        _ => false,
+    }
+}
+
+fn find_input_frame_end(events: &[InputEvent], start: usize) -> usize {
+    if start >= events.len() {
+        return events.len();
+    }
+    if !is_multi_touch_frame_event(&events[start]) {
+        return start + 1;
+    }
+    let mut idx = start;
+    while idx < events.len() {
+        if !is_multi_touch_frame_event(&events[idx]) {
+            return idx;
+        }
+        if is_multi_touch_frame_commit(&events[idx]) {
+            return idx + 1;
+        }
+        idx += 1;
+    }
+    events.len()
+}
+
+fn incomplete_tail_frame_start(events: &[InputEvent]) -> usize {
+    if events.is_empty() {
+        return 0;
+    }
+    let last = events.len() - 1;
+    if !is_multi_touch_frame_event(&events[last]) || is_multi_touch_frame_commit(&events[last]) {
+        return events.len();
+    }
+    let mut start = last;
+    while start > 0
+        && is_multi_touch_frame_event(&events[start - 1])
+        && !is_multi_touch_frame_commit(&events[start - 1])
+    {
+        start -= 1;
+    }
+    start
+}
+
+fn frame_is_coalescable(events: &[InputEvent], start: usize, end: usize) -> bool {
+    start < end
+        && end <= events.len()
+        && (start..end).all(|i| is_coalescable_input_kind(events[i].kind))
+}
+
+fn frame_has_critical_release(events: &[InputEvent], start: usize, end: usize) -> bool {
+    (start..end.min(events.len())).any(|i| is_critical_release_event(&events[i]))
+}
 
 /// Host-side session driving handshake, liveness, reconfiguration, pause/resume,
 /// recovery IDR, and extension control messages.
@@ -116,6 +188,13 @@ pub struct HostSession<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> {
     input_events: Vec<InputEvent>,
     input_event_seqs: Vec<u64>,
     input_events_dropped: u64,
+    input_resync_seq: Option<u64>,
+    key_resync_seq: Option<u64>,
+    incomplete_mt_tail_since_ns: Option<u64>,
+    pending_overflow_mt_frame: Vec<InputEvent>,
+    pending_overflow_mt_since_ns: Option<u64>,
+    pending_overflow_mt_gate_seq: Option<u64>,
+    discarding_expired_mt_frame: bool,
     pen_input_events: Vec<PenInputEvent>,
     pen_input_events_dropped: u64,
     text_input_messages: Vec<TextInputMessage>,
@@ -191,6 +270,13 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
             input_events: Vec::new(),
             input_event_seqs: Vec::new(),
             input_events_dropped: 0,
+            input_resync_seq: None,
+            key_resync_seq: None,
+            incomplete_mt_tail_since_ns: None,
+            pending_overflow_mt_frame: Vec::new(),
+            pending_overflow_mt_since_ns: None,
+            pending_overflow_mt_gate_seq: None,
+            discarding_expired_mt_frame: false,
             pen_input_events: Vec::new(),
             pen_input_events_dropped: 0,
             text_input_messages: Vec::new(),
@@ -1104,9 +1190,114 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
         std::mem::take(&mut self.received_uplink_audio_frames)
     }
 
+    fn refresh_incomplete_mt_tail_clock(&mut self) {
+        if incomplete_tail_frame_start(&self.input_events) < self.input_events.len() {
+            if self.incomplete_mt_tail_since_ns.is_none() {
+                self.incomplete_mt_tail_since_ns = Some(self.clock.now_ns());
+            }
+        } else {
+            self.incomplete_mt_tail_since_ns = None;
+        }
+    }
+
+    fn expire_stale_incomplete_mt_tail(&mut self, enforce_contact_cap: bool) {
+        let now_ns = self.clock.now_ns();
+        if !self.pending_overflow_mt_frame.is_empty() {
+            let overflow_len = self.pending_overflow_mt_frame.len();
+            let overflow_timed_out = self.pending_overflow_mt_since_ns.is_some_and(|since| {
+                now_ns.saturating_sub(since) >= K_INCOMPLETE_MT_TAIL_TIMEOUT_NS
+            });
+            if (enforce_contact_cap && overflow_len > K_MAX_PENDING_OVERFLOW_MT_CONTACTS)
+                || overflow_timed_out
+            {
+                self.pending_overflow_mt_frame.clear();
+                self.pending_overflow_mt_since_ns = None;
+                let resync_seq = self.pending_overflow_mt_gate_seq.take().unwrap_or_else(|| {
+                    self.next_input_rx_seq += 1;
+                    self.next_input_rx_seq
+                });
+                self.input_events_dropped = self
+                    .input_events_dropped
+                    .saturating_add(overflow_len as u64);
+                self.record_input_resync_seq(resync_seq);
+                self.discarding_expired_mt_frame = true;
+            }
+        }
+        let complete_end = incomplete_tail_frame_start(&self.input_events);
+        if complete_end >= self.input_events.len() {
+            self.incomplete_mt_tail_since_ns = None;
+            return;
+        }
+        let tail_len = self.input_events.len() - complete_end;
+        let timed_out = self
+            .incomplete_mt_tail_since_ns
+            .is_some_and(|since| now_ns.saturating_sub(since) >= K_INCOMPLETE_MT_TAIL_TIMEOUT_NS);
+        if (enforce_contact_cap && tail_len > K_MAX_PENDING_OVERFLOW_MT_CONTACTS) || timed_out {
+            let last_seq = self.input_event_seqs.last().copied().unwrap_or_else(|| {
+                self.next_input_rx_seq += 1;
+                self.next_input_rx_seq
+            });
+            self.input_events.truncate(complete_end);
+            self.input_event_seqs.truncate(complete_end);
+            self.input_events_dropped = self.input_events_dropped.saturating_add(tail_len as u64);
+            self.record_input_resync_seq(last_seq);
+            self.incomplete_mt_tail_since_ns = None;
+            self.discarding_expired_mt_frame = true;
+        }
+    }
+
+    fn held_incomplete_tail_first_seq(&self, complete_end: usize) -> Option<u64> {
+        let normal_seq = if complete_end < self.input_events.len() {
+            self.input_event_seqs.get(complete_end).copied()
+        } else {
+            None
+        };
+        match (normal_seq, self.pending_overflow_mt_gate_seq) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
     pub fn take_input_events(&mut self) -> Vec<InputEvent> {
-        self.input_event_seqs.clear();
-        std::mem::take(&mut self.input_events)
+        self.expire_stale_incomplete_mt_tail(true);
+        let complete_end = incomplete_tail_frame_start(&self.input_events);
+        let tail_first_seq = self.held_incomplete_tail_first_seq(complete_end);
+        let touch_resync = match (self.input_resync_seq, tail_first_seq) {
+            (Some(seq), Some(limit)) if seq >= limit => false,
+            (Some(_), _) => {
+                self.input_resync_seq = None;
+                true
+            }
+            (None, _) => false,
+        };
+        let key_resync = match (self.key_resync_seq, tail_first_seq) {
+            (Some(seq), Some(limit)) if seq >= limit => false,
+            (Some(_), _) => {
+                self.key_resync_seq = None;
+                true
+            }
+            (None, _) => false,
+        };
+        let mut events = if complete_end < self.input_events.len() {
+            let remaining_events = self.input_events.split_off(complete_end);
+            let remaining_seqs = self.input_event_seqs.split_off(complete_end);
+            let ready = std::mem::replace(&mut self.input_events, remaining_events);
+            self.input_event_seqs = remaining_seqs;
+            ready
+        } else {
+            self.input_event_seqs.clear();
+            self.incomplete_mt_tail_since_ns = None;
+            std::mem::take(&mut self.input_events)
+        };
+        if key_resync {
+            events.insert(0, self.make_key_resync_event());
+        }
+        if touch_resync {
+            events.insert(0, self.make_input_resync_event());
+        }
+        events
     }
 
     pub fn take_pen_input_events(&mut self) -> Vec<PenInputEvent> {
@@ -1119,11 +1310,68 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
     }
 
     pub fn take_ordered_input_and_text(&mut self) -> Vec<OrderedHostInputItem> {
-        let mut out = Vec::with_capacity(self.input_events.len() + self.text_input_messages.len());
-        let inputs = std::mem::take(&mut self.input_events);
-        let in_seqs = std::mem::take(&mut self.input_event_seqs);
-        let texts = std::mem::take(&mut self.text_input_messages);
-        let tx_seqs = std::mem::take(&mut self.text_input_seqs);
+        self.expire_stale_incomplete_mt_tail(true);
+        let complete_end = incomplete_tail_frame_start(&self.input_events);
+        let tail_first_seq = self.held_incomplete_tail_first_seq(complete_end);
+        let mut resync_items = Vec::with_capacity(2);
+        if let Some(seq) = self.input_resync_seq {
+            if tail_first_seq.is_none_or(|limit| seq < limit) {
+                self.input_resync_seq = None;
+                resync_items.push(OrderedHostInputItem {
+                    seq,
+                    is_text: false,
+                    input: self.make_input_resync_event(),
+                    text: TextInputMessage::default(),
+                });
+            }
+        }
+        if let Some(seq) = self.key_resync_seq {
+            if tail_first_seq.is_none_or(|limit| seq < limit) {
+                self.key_resync_seq = None;
+                resync_items.push(OrderedHostInputItem {
+                    seq,
+                    is_text: false,
+                    input: self.make_key_resync_event(),
+                    text: TextInputMessage::default(),
+                });
+            }
+        }
+        resync_items.sort_by_key(|item| item.seq);
+
+        let (inputs, in_seqs) = if complete_end < self.input_events.len() {
+            let remaining_events = self.input_events.split_off(complete_end);
+            let remaining_seqs = self.input_event_seqs.split_off(complete_end);
+            let ready_events = std::mem::replace(&mut self.input_events, remaining_events);
+            let ready_seqs = std::mem::replace(&mut self.input_event_seqs, remaining_seqs);
+            (ready_events, ready_seqs)
+        } else {
+            self.incomplete_mt_tail_since_ns = None;
+            (
+                std::mem::take(&mut self.input_events),
+                std::mem::take(&mut self.input_event_seqs),
+            )
+        };
+        let (texts, tx_seqs) = if let Some(limit) = tail_first_seq {
+            let text_end = self.text_input_seqs.partition_point(|&s| s < limit);
+            if text_end < self.text_input_messages.len() {
+                let remaining_texts = self.text_input_messages.split_off(text_end);
+                let remaining_tseqs = self.text_input_seqs.split_off(text_end);
+                let ready_texts = std::mem::replace(&mut self.text_input_messages, remaining_texts);
+                let ready_tseqs = std::mem::replace(&mut self.text_input_seqs, remaining_tseqs);
+                (ready_texts, ready_tseqs)
+            } else {
+                (
+                    std::mem::take(&mut self.text_input_messages),
+                    std::mem::take(&mut self.text_input_seqs),
+                )
+            }
+        } else {
+            (
+                std::mem::take(&mut self.text_input_messages),
+                std::mem::take(&mut self.text_input_seqs),
+            )
+        };
+        let mut out = Vec::with_capacity(inputs.len() + texts.len() + resync_items.len());
 
         let mut in_iter = inputs.into_iter().enumerate().peekable();
         let mut tx_iter = texts.into_iter().enumerate().peekable();
@@ -1172,6 +1420,10 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
                 }
                 (None, None) => break,
             }
+        }
+        for item in resync_items {
+            let idx = out.partition_point(|existing| existing.seq < item.seq);
+            out.insert(idx, item);
         }
         out
     }
@@ -1572,14 +1824,349 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
             return;
         };
         event.timestamp_us = header.timestamp_us;
+        self.expire_stale_incomplete_mt_tail(false);
+        if self.discarding_expired_mt_frame {
+            if is_multi_touch_frame_event(&event) {
+                self.input_events_dropped = self.input_events_dropped.saturating_add(1);
+                if is_multi_touch_frame_commit(&event) {
+                    self.discarding_expired_mt_frame = false;
+                }
+                return;
+            }
+            self.discarding_expired_mt_frame = false;
+        }
+        if !self.pending_overflow_mt_frame.is_empty() && !is_multi_touch_frame_event(&event) {
+            self.flush_pending_overflow_mt_frame();
+        }
+        if !self.pending_overflow_mt_frame.is_empty() {
+            let is_commit = is_multi_touch_frame_commit(&event);
+            if self.pending_overflow_mt_frame.len() >= K_MAX_PENDING_OVERFLOW_MT_CONTACTS {
+                let had_critical = self
+                    .pending_overflow_mt_frame
+                    .iter()
+                    .any(|e| !is_coalescable_input_kind(e.kind));
+                let dropped = self.pending_overflow_mt_frame.len() as u64 + 1;
+                self.pending_overflow_mt_frame.clear();
+                self.pending_overflow_mt_since_ns = None;
+                let resync_seq = self.pending_overflow_mt_gate_seq.take();
+                self.input_events_dropped = self.input_events_dropped.saturating_add(dropped);
+                if had_critical || !is_coalescable_input_kind(event.kind) {
+                    let seq = resync_seq.unwrap_or_else(|| {
+                        self.next_input_rx_seq += 1;
+                        self.next_input_rx_seq
+                    });
+                    self.record_input_resync_seq(seq);
+                }
+                self.discarding_expired_mt_frame = !is_commit;
+                return;
+            }
+            self.pending_overflow_mt_frame.push(event);
+            if is_commit {
+                self.flush_pending_overflow_mt_frame();
+            }
+            return;
+        }
+        if self.input_events.len() >= K_MAX_QUEUED_INPUT_EVENTS
+            && is_multi_touch_frame_event(&event)
+        {
+            let complete_end = incomplete_tail_frame_start(&self.input_events);
+            let tail_is_empty_or_coalescable = complete_end == self.input_events.len()
+                || frame_is_coalescable(&self.input_events, complete_end, self.input_events.len());
+            if complete_end > 0
+                && !self.has_complete_coalescable_frame(complete_end)
+                && is_coalescable_input_kind(event.kind)
+                && tail_is_empty_or_coalescable
+            {
+                let carried_since = self.incomplete_mt_tail_since_ns.take();
+                let mut carried_gate_seq = None;
+                if complete_end < self.input_events.len() {
+                    let tail: Vec<InputEvent> = self.input_events.drain(complete_end..).collect();
+                    let tail_seqs: Vec<u64> = self.input_event_seqs.drain(complete_end..).collect();
+                    carried_gate_seq = tail_seqs.first().copied();
+                    self.pending_overflow_mt_frame.extend(tail);
+                }
+                let is_commit = is_multi_touch_frame_commit(&event);
+                self.pending_overflow_mt_frame.push(event);
+                if is_commit {
+                    self.pending_overflow_mt_since_ns = None;
+                    self.pending_overflow_mt_gate_seq = None;
+                    self.flush_pending_overflow_mt_frame();
+                } else {
+                    if self.pending_overflow_mt_since_ns.is_none() {
+                        self.pending_overflow_mt_since_ns =
+                            Some(carried_since.unwrap_or_else(|| self.clock.now_ns()));
+                    }
+                    if self.pending_overflow_mt_gate_seq.is_none() {
+                        self.pending_overflow_mt_gate_seq =
+                            Some(carried_gate_seq.unwrap_or_else(|| {
+                                self.next_input_rx_seq += 1;
+                                self.next_input_rx_seq
+                            }));
+                    }
+                }
+                return;
+            }
+        }
+        while self.input_events.len() >= K_MAX_QUEUED_INPUT_EVENTS {
+            if !self.evict_one_input_frame(&event) {
+                return;
+            }
+        }
+        self.push_input_event_direct(event);
+    }
+
+    fn push_input_event_direct(&mut self, event: InputEvent) {
         self.next_input_rx_seq += 1;
         self.input_events.push(event);
         self.input_event_seqs.push(self.next_input_rx_seq);
-        if self.input_events.len() > K_MAX_QUEUED_INPUT_EVENTS {
-            self.input_events.remove(0);
-            self.input_event_seqs.remove(0);
-            self.input_events_dropped += 1;
+        self.refresh_incomplete_mt_tail_clock();
+        debug_assert_eq!(self.input_events.len(), self.input_event_seqs.len());
+    }
+
+    fn make_input_resync_event(&self) -> InputEvent {
+        InputEvent {
+            kind: InputKind::TouchCancel,
+            pointer_id: 0,
+            flags: 0,
+            x: 0.0,
+            y: 0.0,
+            dx: 0.0,
+            dy: 0.0,
+            keycode: 0,
+            timestamp_us: self.clock.now_ns() / 1_000,
         }
+    }
+
+    fn make_key_resync_event(&self) -> InputEvent {
+        InputEvent {
+            kind: InputKind::Key,
+            pointer_id: 0,
+            flags: K_KEY_FLAG_RELEASE_ALL,
+            x: 0.0,
+            y: 0.0,
+            dx: 0.0,
+            dy: 0.0,
+            keycode: 0,
+            timestamp_us: self.clock.now_ns() / 1_000,
+        }
+    }
+
+    fn record_input_resync_seq(&mut self, evicted_last_seq: u64) {
+        self.input_resync_seq = Some(match self.input_resync_seq {
+            Some(existing) => existing.max(evicted_last_seq),
+            None => evicted_last_seq,
+        });
+    }
+
+    fn record_key_resync_seq(&mut self, evicted_last_seq: u64) {
+        self.key_resync_seq = Some(match self.key_resync_seq {
+            Some(existing) => existing.max(evicted_last_seq),
+            None => evicted_last_seq,
+        });
+    }
+
+    fn has_complete_coalescable_frame(&self, complete_end: usize) -> bool {
+        let mut pos = 0;
+        while pos < complete_end {
+            let end = find_input_frame_end(&self.input_events, pos).min(complete_end);
+            if frame_is_coalescable(&self.input_events, pos, end) {
+                return true;
+            }
+            pos = end;
+        }
+        false
+    }
+
+    fn count_complete_coalescable_slots(&self, complete_end: usize) -> usize {
+        let mut total = 0usize;
+        let mut pos = 0;
+        while pos < complete_end {
+            let end = find_input_frame_end(&self.input_events, pos).min(complete_end);
+            if frame_is_coalescable(&self.input_events, pos, end) {
+                total = total.saturating_add(end - pos);
+            }
+            pos = end;
+        }
+        total
+    }
+
+    fn evict_one_coalescable_frame(&mut self, complete_end: usize) -> bool {
+        let mut pos = 0;
+        while pos < complete_end {
+            let end = find_input_frame_end(&self.input_events, pos).min(complete_end);
+            if frame_is_coalescable(&self.input_events, pos, end) {
+                self.evict_input_frame_range(pos, end, false);
+                return true;
+            }
+            pos = end;
+        }
+        false
+    }
+
+    fn flush_pending_overflow_mt_frame(&mut self) {
+        let carried_since = self.pending_overflow_mt_since_ns.take();
+        self.pending_overflow_mt_gate_seq = None;
+        let frame = std::mem::take(&mut self.pending_overflow_mt_frame);
+        if frame.is_empty() {
+            return;
+        }
+        let all_coalescable = frame.iter().all(|e| is_coalescable_input_kind(e.kind));
+        let complete_end = incomplete_tail_frame_start(&self.input_events);
+        if all_coalescable {
+            let available = K_MAX_QUEUED_INPUT_EVENTS.saturating_sub(self.input_events.len());
+            let coalescable_slots = self.count_complete_coalescable_slots(complete_end);
+            if available.saturating_add(coalescable_slots) < frame.len() {
+                self.input_events_dropped =
+                    self.input_events_dropped.saturating_add(frame.len() as u64);
+                return;
+            }
+            while self.input_events.len().saturating_add(frame.len()) > K_MAX_QUEUED_INPUT_EVENTS {
+                let end = incomplete_tail_frame_start(&self.input_events);
+                if !self.evict_one_coalescable_frame(end) {
+                    self.input_events_dropped =
+                        self.input_events_dropped.saturating_add(frame.len() as u64);
+                    return;
+                }
+            }
+            for ev in frame {
+                self.push_input_event_direct(ev);
+            }
+            if incomplete_tail_frame_start(&self.input_events) < self.input_events.len() {
+                if let Some(since) = carried_since {
+                    self.incomplete_mt_tail_since_ns = Some(since);
+                }
+            }
+            return;
+        }
+
+        if frame.len() > K_MAX_QUEUED_INPUT_EVENTS {
+            self.input_events_dropped =
+                self.input_events_dropped.saturating_add(frame.len() as u64);
+            self.next_input_rx_seq += 1;
+            let seq = self.next_input_rx_seq;
+            self.record_input_resync_seq(seq);
+            return;
+        }
+        while self.input_events.len().saturating_add(frame.len()) > K_MAX_QUEUED_INPUT_EVENTS {
+            if !self.evict_one_input_frame(&frame[0]) {
+                self.input_events_dropped =
+                    self.input_events_dropped.saturating_add(frame.len() as u64);
+                self.next_input_rx_seq += 1;
+                let seq = self.next_input_rx_seq;
+                self.record_input_resync_seq(seq);
+                return;
+            }
+        }
+        for ev in frame {
+            self.push_input_event_direct(ev);
+        }
+        if incomplete_tail_frame_start(&self.input_events) < self.input_events.len() {
+            if let Some(since) = carried_since {
+                self.incomplete_mt_tail_since_ns = Some(since);
+            }
+        }
+    }
+
+    fn evict_input_frame_range(&mut self, start: usize, end: usize, non_coalescable: bool) {
+        let count = end.saturating_sub(start);
+        if count == 0 {
+            return;
+        }
+        let mut last_touch_seq = None;
+        let mut last_key_seq = None;
+        if non_coalescable {
+            for idx in start..end {
+                let ev = &self.input_events[idx];
+                let seq = self.input_event_seqs[idx];
+                if is_keyboard_input_kind(ev.kind) {
+                    last_key_seq = Some(seq);
+                } else if is_touch_input_kind(ev.kind) {
+                    last_touch_seq = Some(seq);
+                }
+            }
+        }
+        self.input_events.drain(start..end);
+        self.input_event_seqs.drain(start..end);
+        self.input_events_dropped = self.input_events_dropped.saturating_add(count as u64);
+        if let Some(seq) = last_touch_seq {
+            self.record_input_resync_seq(seq);
+        }
+        if let Some(seq) = last_key_seq {
+            self.record_key_resync_seq(seq);
+        }
+        debug_assert_eq!(self.input_events.len(), self.input_event_seqs.len());
+    }
+
+    fn evict_one_input_frame(&mut self, incoming: &InputEvent) -> bool {
+        let incoming_is_mt = is_multi_touch_frame_event(incoming);
+        let incoming_is_coalescable = is_coalescable_input_kind(incoming.kind);
+        let complete_end = if incoming_is_mt {
+            incomplete_tail_frame_start(&self.input_events)
+        } else {
+            // A non-MT packet implicitly terminates any prior un-committed MT frame.
+            self.input_events.len()
+        };
+
+        if complete_end == 0 {
+            if !self.input_events.is_empty() {
+                // Entire queue is a single stalled un-committed MT frame.
+                let stalled = self.input_events.len();
+                let stalled_last_seq = self.input_event_seqs[stalled - 1];
+                let had_key = self
+                    .input_events
+                    .iter()
+                    .any(|e| is_keyboard_input_kind(e.kind));
+                self.input_events.clear();
+                self.input_event_seqs.clear();
+                self.incomplete_mt_tail_since_ns = None;
+                self.input_events_dropped =
+                    self.input_events_dropped.saturating_add(stalled as u64);
+                self.record_input_resync_seq(stalled_last_seq);
+                if had_key {
+                    self.next_input_rx_seq += 1;
+                    let seq = self.next_input_rx_seq;
+                    self.record_key_resync_seq(seq);
+                }
+                if incoming_is_mt {
+                    self.input_events_dropped = self.input_events_dropped.saturating_add(1);
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // Pass 1: evict the oldest complete coalescable (TouchMove / Scroll) frame.
+        if self.evict_one_coalescable_frame(complete_end) {
+            return true;
+        }
+
+        // Preserve queued critical lifecycle frames when a standalone coalescable
+        // event arrives and no coalescable frame exists to replace.
+        if !incoming_is_mt && incoming_is_coalescable {
+            self.input_events_dropped = self.input_events_dropped.saturating_add(1);
+            return false;
+        }
+
+        // Pass 2: evict the oldest complete frame without critical release events
+        // (TouchUp, TouchCancel, KeyUp, ReleaseAll).
+        let mut pos = 0;
+        while pos < complete_end {
+            let end = find_input_frame_end(&self.input_events, pos).min(complete_end);
+            if !frame_has_critical_release(&self.input_events, pos, end) {
+                self.evict_input_frame_range(pos, end, true);
+                return true;
+            }
+            pos = end;
+        }
+
+        // Pass 3: every complete queued frame contains critical release events;
+        // evict the oldest complete whole frame and emit matching resync event(s).
+        let first_end = find_input_frame_end(&self.input_events, 0).min(complete_end);
+        if first_end > 0 {
+            self.evict_input_frame_range(0, first_end, true);
+            return true;
+        }
+        false
     }
 
     fn handle_text_input(&mut self, message: &ControlMessage) {
@@ -1592,6 +2179,10 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
         let Ok(decoded) = decode_text_input(&message.body) else {
             return;
         };
+        // Expire any stale uncommitted MT frame before enqueuing text, and do NOT
+        // force-flush an active uncommitted overflow MT frame (which would reset its
+        // timeout origin or split its contacts across the text event).
+        self.expire_stale_incomplete_mt_tail(false);
         if self.text_input_messages.len() >= K_MAX_QUEUED_TEXT_INPUT_MESSAGES {
             self.text_input_messages.remove(0);
             self.text_input_seqs.remove(0);
@@ -2296,6 +2887,13 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
         self.input_injection_intent = enabled;
         self.input_events.clear();
         self.input_event_seqs.clear();
+        self.input_resync_seq = None;
+        self.key_resync_seq = None;
+        self.incomplete_mt_tail_since_ns = None;
+        self.pending_overflow_mt_frame.clear();
+        self.pending_overflow_mt_since_ns = None;
+        self.pending_overflow_mt_gate_seq = None;
+        self.discarding_expired_mt_frame = false;
         self.pen_input_events.clear();
         self.text_input_messages.clear();
         self.text_input_seqs.clear();
@@ -2555,5 +3153,1020 @@ mod tests {
                 Some(SessionFailure::InitialIdrTimeout)
             ))
         );
+    }
+
+    fn streaming_host() -> HostSession<ScriptedIo, Arc<ManualClock>, NoopHostBoundary> {
+        let clock = Arc::new(ManualClock::default());
+        let profile = base_profile(1280, 720);
+        let caps = CapabilitySet {
+            encoders: vec![VideoEncoder::H264],
+            pixel_formats: vec![PixelFormat::Nv12],
+            resolutions: vec![profile.resolution],
+        };
+        let mut config = HostSessionConfig {
+            capabilities: caps.clone(),
+            video_stream_id: 1,
+            initial_config_id: 1,
+            ..HostSessionConfig::default()
+        };
+        config.host_capabilities.input_capabilities = K_INPUT_CAP_TEXT_INPUT;
+        let mut host = HostSession::new(
+            ScriptedIo::default(),
+            Arc::clone(&clock),
+            config,
+            NoopHostBoundary,
+        );
+        host.start();
+        host.io.push_control(
+            ControlOpcode::ClientHello,
+            0,
+            0,
+            encode_capabilities(&caps).unwrap(),
+        );
+        host.pump();
+        host.io.push_control(
+            ControlOpcode::StreamReady,
+            1,
+            0,
+            encode_stream_profile(&profile).unwrap(),
+        );
+        host.pump();
+        host.io
+            .push_control(ControlOpcode::StreamCommitted, 1, 1, write_u32(1));
+        host.pump();
+        assert_eq!(
+            host.send_video_frame(&[0xAA; 16], 1_000, true),
+            VideoSendStatus::Sent
+        );
+        host.pump();
+        assert_eq!(host.state(), SessionState::Streaming);
+        host.io.drain_outbound_controls();
+        host
+    }
+
+    fn push_wire_input(
+        host: &mut HostSession<ScriptedIo, Arc<ManualClock>, NoopHostBoundary>,
+        event: &InputEvent,
+    ) {
+        let payload = crate::protocol::encode_input_payload(event).unwrap();
+        let hdr = Header {
+            msg_type: MessageType::Input as u8,
+            video_stream_id: 1,
+            timestamp_us: event.timestamp_us,
+            payload_len: payload.len() as u32,
+            ..Header::default()
+        };
+        host.process_input(&hdr, &payload);
+    }
+
+    fn push_wire_text(
+        host: &mut HostSession<ScriptedIo, Arc<ManualClock>, NoopHostBoundary>,
+        text: &str,
+    ) {
+        let body = crate::protocol::encode_text_input(&TextInputMessage {
+            text: text.to_owned(),
+        })
+        .unwrap();
+        host.handle_text_input(&ControlMessage {
+            opcode: ControlOpcode::TextInput,
+            proto_rev: 0,
+            config_id: 1,
+            body,
+        });
+    }
+
+    fn mt_event(kind: InputKind, pointer_id: u8, commit: bool, ts: u64) -> InputEvent {
+        use crate::protocol::{K_INPUT_FLAG_FRAME_COMMIT, K_INPUT_FLAG_MULTI_TOUCH_FRAME};
+        let mut flags = K_INPUT_FLAG_MULTI_TOUCH_FRAME;
+        if commit {
+            flags |= K_INPUT_FLAG_FRAME_COMMIT;
+        }
+        InputEvent {
+            kind,
+            pointer_id,
+            flags,
+            x: 0.25 + pointer_id as f32 * 0.1,
+            y: 0.5,
+            timestamp_us: ts,
+            ..InputEvent::default()
+        }
+    }
+
+    fn assert_no_split_multitouch_frames(events: &[InputEvent]) {
+        let mut in_mt_frame = false;
+        let mut frame_ts = 0u64;
+        for ev in events {
+            let is_mt = is_multi_touch_frame_event(ev);
+            let is_commit = is_multi_touch_frame_commit(ev);
+            if is_mt {
+                if !in_mt_frame {
+                    in_mt_frame = true;
+                    frame_ts = ev.timestamp_us;
+                    assert_eq!(
+                        ev.pointer_id, 0,
+                        "multi-touch frame must begin at pointer_id 0 (orphan head detected), got ts={}",
+                        ev.timestamp_us
+                    );
+                } else {
+                    assert_eq!(
+                        ev.timestamp_us, frame_ts,
+                        "multi-touch frame mixed timestamps {frame_ts} and {}",
+                        ev.timestamp_us
+                    );
+                }
+                if is_commit {
+                    in_mt_frame = false;
+                }
+            } else {
+                assert!(
+                    !in_mt_frame,
+                    "non-MT event {:?} arrived inside unfinished MT frame ts={frame_ts}",
+                    ev.kind
+                );
+            }
+        }
+        assert!(
+            !in_mt_frame,
+            "event stream ended inside unfinished MT frame ts={frame_ts}"
+        );
+    }
+
+    #[test]
+    fn input_overflow_evicts_whole_2_finger_move_frame_without_splitting() {
+        let mut host = streaming_host();
+        for frame_idx in 0..128u64 {
+            let ts = 1_000 + frame_idx;
+            push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 0, false, ts));
+            push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 1, true, ts));
+        }
+        assert_eq!(host.input_events.len(), K_MAX_QUEUED_INPUT_EVENTS);
+        assert_eq!(host.input_event_seqs.len(), K_MAX_QUEUED_INPUT_EVENTS);
+
+        // 129th 2-finger frame overflows the 256-event queue.
+        push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 0, false, 2_000));
+        push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 1, true, 2_000));
+
+        assert_eq!(host.input_events.len(), K_MAX_QUEUED_INPUT_EVENTS);
+        assert_eq!(host.input_event_seqs.len(), K_MAX_QUEUED_INPUT_EVENTS);
+        assert_eq!(host.input_events_dropped, 2);
+        assert!(host.input_resync_seq.is_none());
+
+        let events = host.take_input_events();
+        assert_eq!(events.len(), K_MAX_QUEUED_INPUT_EVENTS);
+        assert!(events.iter().all(|e| e.kind != InputKind::TouchCancel));
+        assert_no_split_multitouch_frames(&events);
+        assert!(events.iter().all(|e| e.timestamp_us != 1_000));
+        assert_eq!(events[0].timestamp_us, 1_001);
+        assert_eq!(events[events.len() - 1].timestamp_us, 2_000);
+        assert_eq!(host.input_events.len(), host.input_event_seqs.len());
+    }
+
+    #[test]
+    fn input_overflow_evicts_coalescable_before_critical_frames() {
+        let mut host = streaming_host();
+        push_wire_input(
+            &mut host,
+            &InputEvent {
+                kind: InputKind::TouchDown,
+                pointer_id: 1,
+                timestamp_us: 100,
+                ..InputEvent::default()
+            },
+        );
+        push_wire_input(
+            &mut host,
+            &InputEvent {
+                kind: InputKind::TouchUp,
+                pointer_id: 1,
+                timestamp_us: 101,
+                ..InputEvent::default()
+            },
+        );
+        // Coalescable 2-finger move frame sitting behind critical head events.
+        push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 0, false, 200));
+        push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 1, true, 200));
+        for i in 0..252u64 {
+            push_wire_input(
+                &mut host,
+                &InputEvent {
+                    kind: InputKind::Key,
+                    keycode: 0x04 + (i as u32 % 20),
+                    timestamp_us: 300 + i,
+                    ..InputEvent::default()
+                },
+            );
+        }
+        assert_eq!(host.input_events.len(), K_MAX_QUEUED_INPUT_EVENTS);
+
+        // Critical TouchUp must evict the coalescable 2-finger frame (2 events), not TouchDown/TouchUp.
+        push_wire_input(
+            &mut host,
+            &InputEvent {
+                kind: InputKind::TouchUp,
+                pointer_id: 9,
+                timestamp_us: 999,
+                ..InputEvent::default()
+            },
+        );
+        assert_eq!(host.input_events.len(), K_MAX_QUEUED_INPUT_EVENTS - 1);
+        assert_eq!(host.input_events_dropped, 2);
+        assert!(host.input_resync_seq.is_none());
+
+        let events = host.take_input_events();
+        assert_no_split_multitouch_frames(&events);
+        assert_eq!(events[0].timestamp_us, 100);
+        assert_eq!(events[1].timestamp_us, 101);
+        assert!(events.iter().all(|e| e.timestamp_us != 200));
+        assert_eq!(events.last().unwrap().timestamp_us, 999);
+
+        // Standalone coalescable event against 256 critical frames drops incoming without resync.
+        let mut critical_host = streaming_host();
+        for i in 0..256u64 {
+            push_wire_input(
+                &mut critical_host,
+                &InputEvent {
+                    kind: InputKind::Key,
+                    keycode: 0x04 + (i as u32 % 20),
+                    timestamp_us: 10 + i,
+                    ..InputEvent::default()
+                },
+            );
+        }
+        push_wire_input(
+            &mut critical_host,
+            &InputEvent {
+                kind: InputKind::Scroll,
+                dy: 1.0,
+                timestamp_us: 5_000,
+                ..InputEvent::default()
+            },
+        );
+        assert_eq!(critical_host.input_events.len(), K_MAX_QUEUED_INPUT_EVENTS);
+        assert_eq!(critical_host.input_events_dropped, 1);
+        assert!(critical_host.input_resync_seq.is_none());
+        let crit_events = critical_host.take_input_events();
+        assert!(crit_events.iter().all(|e| e.timestamp_us != 5_000));
+        assert_eq!(crit_events.len(), K_MAX_QUEUED_INPUT_EVENTS);
+    }
+
+    #[test]
+    fn input_overflow_non_coalescable_eviction_emits_touch_cancel_resync() {
+        let mut host = streaming_host();
+        for frame_idx in 0..128u64 {
+            let ts = 2_000 + frame_idx;
+            push_wire_input(&mut host, &mt_event(InputKind::TouchDown, 0, false, ts));
+            push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 1, true, ts));
+        }
+        push_wire_input(&mut host, &mt_event(InputKind::TouchDown, 0, false, 9_000));
+        push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 1, true, 9_000));
+
+        assert_eq!(host.input_events.len(), K_MAX_QUEUED_INPUT_EVENTS);
+        assert_eq!(host.input_event_seqs.len(), K_MAX_QUEUED_INPUT_EVENTS);
+        assert_eq!(host.input_events_dropped, 2);
+        assert!(host.input_resync_seq.is_some());
+
+        let events = host.take_input_events();
+        assert_eq!(events.len(), K_MAX_QUEUED_INPUT_EVENTS + 1);
+        assert_eq!(events[0].kind, InputKind::TouchCancel);
+        assert_no_split_multitouch_frames(&events);
+        assert!(events[1..].iter().all(|e| e.timestamp_us != 2_000));
+        assert_eq!(events[1].timestamp_us, 2_001);
+        assert_eq!(events.last().unwrap().timestamp_us, 9_000);
+        // Second drain must not repeat TouchCancel.
+        assert!(host.take_input_events().is_empty());
+
+        // Also check take_ordered_input_and_text preserves strict monotonic seqs when Pass 2 skips
+        // a terminal frame and evicts a non-terminal frame after a text event.
+        let mut ordered_host = streaming_host();
+        push_wire_input(
+            &mut ordered_host,
+            &mt_event(InputKind::TouchDown, 0, false, 1),
+        );
+        push_wire_input(&mut ordered_host, &mt_event(InputKind::TouchUp, 1, true, 1));
+        push_wire_text(&mut ordered_host, "ok");
+        push_wire_input(
+            &mut ordered_host,
+            &mt_event(InputKind::TouchDown, 0, false, 2),
+        );
+        push_wire_input(
+            &mut ordered_host,
+            &mt_event(InputKind::TouchMove, 1, true, 2),
+        );
+        for i in 0..252u64 {
+            push_wire_input(
+                &mut ordered_host,
+                &InputEvent {
+                    kind: InputKind::Key,
+                    keycode: 0x04 + (i as u32 % 20),
+                    timestamp_us: 100 + i,
+                    ..InputEvent::default()
+                },
+            );
+        }
+        push_wire_input(
+            &mut ordered_host,
+            &InputEvent {
+                kind: InputKind::Key,
+                keycode: 0x2a,
+                timestamp_us: 999,
+                ..InputEvent::default()
+            },
+        );
+        let ordered = ordered_host.take_ordered_input_and_text();
+        for w in ordered.windows(2) {
+            assert!(
+                w[0].seq < w[1].seq,
+                "ordered seq must be strictly increasing: {} !< {}",
+                w[0].seq,
+                w[1].seq
+            );
+        }
+        let resync_pos = ordered
+            .iter()
+            .position(|item| !item.is_text && item.input.kind == InputKind::TouchCancel)
+            .expect("TouchCancel resync must be emitted");
+        assert_eq!(
+            resync_pos, 3,
+            "TouchCancel should land right where frame 2 was evicted"
+        );
+        let input_only: Vec<InputEvent> = ordered
+            .iter()
+            .filter(|item| !item.is_text)
+            .map(|item| item.input)
+            .collect();
+        assert_no_split_multitouch_frames(&input_only);
+        assert!(ordered_host.take_ordered_input_and_text().is_empty());
+    }
+
+    #[test]
+    fn input_overflow_255_plus_2_protects_incomplete_tail_frame() {
+        let mut host = streaming_host();
+        for frame_idx in 0..127u64 {
+            let ts = 500 + frame_idx;
+            push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 0, false, ts));
+            push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 1, true, ts));
+        }
+        push_wire_input(
+            &mut host,
+            &InputEvent {
+                kind: InputKind::Key,
+                keycode: 0x04,
+                timestamp_us: 900,
+                ..InputEvent::default()
+            },
+        );
+        assert_eq!(host.input_events.len(), 255);
+
+        // First finger fits at slot 256; second finger must evict whole frame 500, not slot 255.
+        push_wire_input(&mut host, &mt_event(InputKind::TouchDown, 0, false, 7_777));
+        push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 1, true, 7_777));
+
+        assert_eq!(host.input_events.len(), 255);
+        assert_eq!(host.input_event_seqs.len(), 255);
+        assert_eq!(host.input_events_dropped, 2);
+        let events = host.take_input_events();
+        assert_no_split_multitouch_frames(&events);
+        assert!(events.iter().all(|e| e.timestamp_us != 500));
+        let added: Vec<_> = events.iter().filter(|e| e.timestamp_us == 7_777).collect();
+        assert_eq!(added.len(), 2);
+    }
+
+    #[test]
+    fn input_overflow_sustained_mixed_backlog_preserves_atomicity_and_seqs() {
+        let mut host = streaming_host();
+        for step in 0..500u64 {
+            let ts = 10_000 + step;
+            match step % 5 {
+                0 => {
+                    push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 0, false, ts));
+                    push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 1, true, ts));
+                }
+                1 => {
+                    push_wire_input(&mut host, &mt_event(InputKind::TouchDown, 0, false, ts));
+                    push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 1, false, ts));
+                    push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 2, true, ts));
+                }
+                2 => {
+                    push_wire_input(&mut host, &mt_event(InputKind::TouchDown, 0, false, ts));
+                    push_wire_input(&mut host, &mt_event(InputKind::TouchUp, 1, true, ts));
+                }
+                3 => {
+                    push_wire_input(
+                        &mut host,
+                        &InputEvent {
+                            kind: InputKind::Key,
+                            keycode: 0x04 + (step as u32 % 26),
+                            timestamp_us: ts,
+                            ..InputEvent::default()
+                        },
+                    );
+                    if step % 15 == 3 {
+                        push_wire_text(&mut host, "x");
+                    }
+                }
+                _ => {
+                    push_wire_input(
+                        &mut host,
+                        &InputEvent {
+                            kind: InputKind::Scroll,
+                            dy: 0.5,
+                            timestamp_us: ts,
+                            ..InputEvent::default()
+                        },
+                    );
+                }
+            }
+            assert_eq!(host.input_events.len(), host.input_event_seqs.len());
+            assert!(host.input_events.len() <= K_MAX_QUEUED_INPUT_EVENTS);
+        }
+        assert!(host.input_events_dropped > 0);
+        let ordered = host.take_ordered_input_and_text();
+        for w in ordered.windows(2) {
+            assert!(
+                w[0].seq < w[1].seq,
+                "seq must stay strictly monotonic: {} !< {}",
+                w[0].seq,
+                w[1].seq
+            );
+        }
+        let inputs: Vec<InputEvent> = ordered
+            .iter()
+            .filter(|item| !item.is_text)
+            .map(|item| item.input)
+            .collect();
+        assert_no_split_multitouch_frames(&inputs);
+        assert!(
+            inputs.iter().any(|e| e.kind == InputKind::TouchCancel),
+            "sustained critical backlog overflow must emit TouchCancel resync"
+        );
+    }
+
+    #[test]
+    fn stalled_uncommitted_multitouch_frame_bounds_queue_and_resyncs() {
+        let mut host = streaming_host();
+        for i in 0..K_MAX_QUEUED_INPUT_EVENTS {
+            push_wire_input(
+                &mut host,
+                &mt_event(InputKind::TouchMove, (i % 10) as u8, false, 40_000),
+            );
+        }
+        assert_eq!(host.input_events.len(), K_MAX_QUEUED_INPUT_EVENTS);
+
+        // Belated commit arrives after the stalled frame hit capacity -> drop whole stalled frame + commit.
+        push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 1, true, 40_000));
+        assert!(host.input_events.is_empty());
+        assert!(host.input_event_seqs.is_empty());
+        assert_eq!(
+            host.input_events_dropped,
+            (K_MAX_QUEUED_INPUT_EVENTS + 1) as u64
+        );
+        assert!(host.input_resync_seq.is_some());
+
+        let events = host.take_input_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, InputKind::TouchCancel);
+
+        // Verify set_input_intent(false) clears any pending resync flag.
+        host.record_input_resync_seq(999);
+        host.record_key_resync_seq(1000);
+        host.set_input_intent(false);
+        assert!(host.input_resync_seq.is_none());
+        assert!(host.key_resync_seq.is_none());
+        assert!(host.pending_overflow_mt_frame.is_empty());
+    }
+
+    #[test]
+    fn p1_03_critical_key_queue_drops_incoming_pure_move_mt_frame_without_evicting_key_up() {
+        let mut host = streaming_host();
+        // Fill queue with 256 critical keyboard events including a single KeyUp(A).
+        push_wire_input(
+            &mut host,
+            &InputEvent {
+                kind: InputKind::Key,
+                flags: 0, // KeyUp(A)
+                keycode: 0x04,
+                timestamp_us: 1_000,
+                ..InputEvent::default()
+            },
+        );
+        for i in 1..K_MAX_QUEUED_INPUT_EVENTS {
+            push_wire_input(
+                &mut host,
+                &InputEvent {
+                    kind: InputKind::Key,
+                    flags: K_KEY_FLAG_DOWN,
+                    keycode: 0x05 + (i as u32 % 20),
+                    timestamp_us: 1_000 + i as u64,
+                    ..InputEvent::default()
+                },
+            );
+        }
+        assert_eq!(host.input_events.len(), K_MAX_QUEUED_INPUT_EVENTS);
+
+        // Incoming 2-finger pure TouchMove frame must be dropped whole without evicting KeyUp(A) or any KeyDown.
+        push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 0, false, 9_000));
+        push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 1, true, 9_000));
+
+        assert_eq!(host.input_events.len(), K_MAX_QUEUED_INPUT_EVENTS);
+        assert_eq!(host.input_events_dropped, 2);
+        assert!(host.input_resync_seq.is_none());
+        assert!(host.key_resync_seq.is_none());
+        assert!(host.pending_overflow_mt_frame.is_empty());
+
+        let events = host.take_input_events();
+        assert_no_split_multitouch_frames(&events);
+        assert_eq!(events.len(), K_MAX_QUEUED_INPUT_EVENTS);
+        let key_up_a = events
+            .iter()
+            .filter(|e| {
+                e.kind == InputKind::Key && (e.flags & K_KEY_FLAG_DOWN) == 0 && e.keycode == 0x04
+            })
+            .count();
+        assert_eq!(key_up_a, 1, "KeyUp(A) must remain intact");
+        let moves = events
+            .iter()
+            .filter(|e| e.kind == InputKind::TouchMove)
+            .count();
+        assert_eq!(
+            moves, 0,
+            "incoming pure TouchMove MT frame must be dropped whole"
+        );
+
+        // Also verify 255 critical events + 2-finger pure TouchMove frame drops the MT frame whole.
+        let mut host_255 = streaming_host();
+        for i in 0..K_MAX_QUEUED_INPUT_EVENTS - 1 {
+            push_wire_input(
+                &mut host_255,
+                &InputEvent {
+                    kind: InputKind::Key,
+                    flags: if i == 0 { 0 } else { K_KEY_FLAG_DOWN },
+                    keycode: 0x04 + (i as u32 % 20),
+                    timestamp_us: 2_000 + i as u64,
+                    ..InputEvent::default()
+                },
+            );
+        }
+        push_wire_input(
+            &mut host_255,
+            &mt_event(InputKind::TouchMove, 0, false, 8_888),
+        );
+        push_wire_input(
+            &mut host_255,
+            &mt_event(InputKind::TouchMove, 1, true, 8_888),
+        );
+        assert_eq!(host_255.input_events.len(), K_MAX_QUEUED_INPUT_EVENTS - 1);
+        assert_eq!(host_255.input_events_dropped, 2);
+        assert!(host_255.input_resync_seq.is_none());
+        assert!(host_255.key_resync_seq.is_none());
+        let events_255 = host_255.take_input_events();
+        assert_no_split_multitouch_frames(&events_255);
+        assert!(events_255.iter().all(|e| e.kind != InputKind::TouchMove));
+    }
+
+    #[test]
+    fn p1_03_mixed_mt_frame_preserves_touch_up_and_protects_key_up() {
+        let mut host = streaming_host();
+        // Queue starts with KeyUp(A), followed by 255 KeyDown events.
+        push_wire_input(
+            &mut host,
+            &InputEvent {
+                kind: InputKind::Key,
+                flags: 0, // KeyUp(A)
+                keycode: 0x04,
+                timestamp_us: 100,
+                ..InputEvent::default()
+            },
+        );
+        for i in 1..K_MAX_QUEUED_INPUT_EVENTS {
+            push_wire_input(
+                &mut host,
+                &InputEvent {
+                    kind: InputKind::Key,
+                    flags: K_KEY_FLAG_DOWN,
+                    keycode: 0x05 + (i as u32 % 20),
+                    timestamp_us: 100 + i as u64,
+                    ..InputEvent::default()
+                },
+            );
+        }
+        // Mixed MT frame: [TouchMove, TouchUp(COMMIT)] must be admitted atomically,
+        // skipping KeyUp(A) in Pass 2 and evicting 2 KeyDown events with ReleaseAll resync.
+        push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 0, false, 9_500));
+        push_wire_input(&mut host, &mt_event(InputKind::TouchUp, 1, true, 9_500));
+
+        assert_eq!(host.input_events.len(), K_MAX_QUEUED_INPUT_EVENTS);
+        assert_eq!(host.input_events_dropped, 2);
+        assert!(host.key_resync_seq.is_some());
+        assert!(host.input_resync_seq.is_none());
+
+        let events = host.take_input_events();
+        assert!(events
+            .iter()
+            .any(|e| e.kind == InputKind::Key && (e.flags & K_KEY_FLAG_RELEASE_ALL) != 0));
+        assert!(events.iter().any(|e| e.kind == InputKind::Key
+            && (e.flags & K_KEY_FLAG_DOWN) == 0
+            && e.keycode == 0x04));
+        assert_eq!(events.iter().filter(|e| e.timestamp_us == 9_500).count(), 2);
+        assert_no_split_multitouch_frames(&events);
+    }
+
+    #[test]
+    fn p1_03_evicting_keyboard_lifecycle_protects_key_up_and_emits_release_all() {
+        let mut host = streaming_host();
+        // Put KeyUp(A) at slot 0, ReleaseAll at slot 1, and KeyDown events after.
+        push_wire_input(
+            &mut host,
+            &InputEvent {
+                kind: InputKind::Key,
+                flags: 0, // KeyUp(A)
+                keycode: 0x04,
+                timestamp_us: 1,
+                ..InputEvent::default()
+            },
+        );
+        push_wire_input(
+            &mut host,
+            &InputEvent {
+                kind: InputKind::Key,
+                flags: K_KEY_FLAG_RELEASE_ALL,
+                keycode: 0,
+                timestamp_us: 2,
+                ..InputEvent::default()
+            },
+        );
+        push_wire_text(&mut host, "mid");
+        for i in 2..K_MAX_QUEUED_INPUT_EVENTS {
+            push_wire_input(
+                &mut host,
+                &InputEvent {
+                    kind: InputKind::Key,
+                    flags: K_KEY_FLAG_DOWN,
+                    keycode: 0x05 + (i as u32 % 20),
+                    timestamp_us: 100 + i as u64,
+                    ..InputEvent::default()
+                },
+            );
+        }
+        // Incoming critical KeyDown forces Pass 2 eviction -> must skip KeyUp(A) & ReleaseAll,
+        // evict the oldest KeyDown (ts=102), and emit ReleaseAll resync.
+        push_wire_input(
+            &mut host,
+            &InputEvent {
+                kind: InputKind::Key,
+                flags: K_KEY_FLAG_DOWN,
+                keycode: 0x1e,
+                timestamp_us: 9_999,
+                ..InputEvent::default()
+            },
+        );
+        assert_eq!(host.input_events_dropped, 1);
+        assert!(host.key_resync_seq.is_some());
+
+        let ordered = host.take_ordered_input_and_text();
+        for w in ordered.windows(2) {
+            assert!(
+                w[0].seq < w[1].seq,
+                "ordered seq must be strictly increasing: {} !< {}",
+                w[0].seq,
+                w[1].seq
+            );
+        }
+        // Original KeyUp(A), original ReleaseAll, text "mid", then synthesized ReleaseAll at evicted slot.
+        assert_eq!(ordered[0].input.timestamp_us, 1);
+        assert_eq!(ordered[1].input.timestamp_us, 2);
+        assert!(ordered[2].is_text);
+        assert_eq!(ordered[3].input.kind, InputKind::Key);
+        assert_ne!(ordered[3].input.flags & K_KEY_FLAG_RELEASE_ALL, 0);
+        assert!(ordered
+            .iter()
+            .all(|item| item.is_text || item.input.timestamp_us != 102));
+        assert!(host.take_ordered_input_and_text().is_empty());
+
+        // Also verify take_input_events() emits ReleaseAll when all queued events are KeyUp (Pass 3).
+        let mut all_keyup_host = streaming_host();
+        for i in 0..K_MAX_QUEUED_INPUT_EVENTS {
+            push_wire_input(
+                &mut all_keyup_host,
+                &InputEvent {
+                    kind: InputKind::Key,
+                    flags: 0, // KeyUp
+                    keycode: 0x04 + (i as u32 % 20),
+                    timestamp_us: 500 + i as u64,
+                    ..InputEvent::default()
+                },
+            );
+        }
+        push_wire_input(
+            &mut all_keyup_host,
+            &InputEvent {
+                kind: InputKind::Key,
+                flags: K_KEY_FLAG_DOWN,
+                keycode: 0x04,
+                timestamp_us: 8_000,
+                ..InputEvent::default()
+            },
+        );
+        let events = all_keyup_host.take_input_events();
+        assert_eq!(events.len(), K_MAX_QUEUED_INPUT_EVENTS + 1);
+        assert_eq!(events[0].kind, InputKind::Key);
+        assert_ne!(events[0].flags & K_KEY_FLAG_RELEASE_ALL, 0);
+        assert!(all_keyup_host.take_input_events().is_empty());
+    }
+
+    #[test]
+    fn p1_04_key_repeat_and_consumer_flags_not_misclassified_as_multitouch_frame() {
+        use crate::protocol::{K_KEY_FLAG_CONSUMER_PAGE, K_KEY_FLAG_REPEAT};
+
+        for (label, flag) in [
+            ("K_KEY_FLAG_REPEAT", K_KEY_FLAG_REPEAT),
+            ("K_KEY_FLAG_CONSUMER_PAGE", K_KEY_FLAG_CONSUMER_PAGE),
+        ] {
+            let mut host = streaming_host();
+            for i in 0..K_MAX_QUEUED_INPUT_EVENTS {
+                push_wire_input(
+                    &mut host,
+                    &InputEvent {
+                        kind: InputKind::Key,
+                        flags: K_KEY_FLAG_DOWN | flag,
+                        keycode: 0x04 + (i as u32 % 20),
+                        timestamp_us: 1_000 + i as u64,
+                        ..InputEvent::default()
+                    },
+                );
+            }
+            assert_eq!(host.input_events.len(), K_MAX_QUEUED_INPUT_EVENTS);
+
+            // Push a 2-finger TouchMove frame: must NOT wipe the 256 keyboard events as one stalled MT frame.
+            push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 0, false, 9_000));
+            push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 1, true, 9_000));
+
+            assert_eq!(
+                host.input_events.len(),
+                K_MAX_QUEUED_INPUT_EVENTS,
+                "{label}: keyboard queue must not be wiped as an uncommitted MT frame"
+            );
+            assert_eq!(
+                host.input_events_dropped, 2,
+                "{label}: only the 2 incoming TouchMove contacts should be dropped"
+            );
+            assert!(
+                host.input_resync_seq.is_none(),
+                "{label}: unexpected touch resync"
+            );
+            assert!(
+                host.key_resync_seq.is_none(),
+                "{label}: unexpected key resync"
+            );
+
+            let events = host.take_input_events();
+            assert_no_split_multitouch_frames(&events);
+            assert_eq!(events.len(), K_MAX_QUEUED_INPUT_EVENTS);
+            assert!(
+                events.iter().all(|e| e.kind == InputKind::Key),
+                "{label}: all 256 key events must survive intact"
+            );
+        }
+    }
+
+    #[test]
+    fn p1_02_incomplete_multitouch_tail_preserved_across_pumps_and_expires_on_timeout() {
+        let mut host = streaming_host();
+
+        // Pump 1: deliver only the first contact (TouchUp, MT, no FRAME_COMMIT).
+        push_wire_input(&mut host, &mt_event(InputKind::TouchUp, 0, false, 10_000));
+        // Even if a text input arrives right after the uncommitted contact, it must
+        // wait behind the held MT tail so ordered delivery never reorders events.
+        push_wire_text(&mut host, "after_mt");
+
+        let first_batch = host.take_ordered_input_and_text();
+        assert!(
+            first_batch.is_empty(),
+            "uncommitted MT tail must NOT be delivered prematurely across pumps: {first_batch:?}"
+        );
+        assert_eq!(host.input_events.len(), 1);
+        assert_eq!(host.text_input_messages.len(), 1);
+
+        // Pump 2: deliver the committing second contact (TouchMove, MT | COMMIT),
+        // followed by 254 critical key events filling the queue to capacity 256,
+        // plus 2 extra pure TouchMove events that must not evict the committed
+        // [TouchUp, TouchMove|COMMIT] critical frame.
+        push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 1, true, 10_000));
+        for i in 0..(K_MAX_QUEUED_INPUT_EVENTS - 2) {
+            push_wire_input(
+                &mut host,
+                &InputEvent {
+                    kind: InputKind::Key,
+                    flags: K_KEY_FLAG_DOWN,
+                    keycode: 0x04 + (i as u32 % 26),
+                    timestamp_us: 10_100 + i as u64,
+                    ..InputEvent::default()
+                },
+            );
+        }
+        // Now queue holds 256 events: [TouchUp(2), TouchMove(1|COMMIT)] + 254 keys.
+        // Push an overflowing 2-finger pure TouchMove frame -> must drop the incoming
+        // pure move frame rather than evicting our committed TouchUp frame.
+        push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 0, false, 20_000));
+        push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 1, true, 20_000));
+
+        let second_batch = host.take_ordered_input_and_text();
+        let input_only: Vec<InputEvent> = second_batch
+            .iter()
+            .filter(|item| !item.is_text)
+            .map(|item| item.input)
+            .collect();
+        assert_no_split_multitouch_frames(&input_only);
+        assert_eq!(input_only.len(), K_MAX_QUEUED_INPUT_EVENTS);
+        assert_eq!(input_only[0].kind, InputKind::TouchUp);
+        assert_eq!(input_only[0].pointer_id, 0);
+        assert!(!is_multi_touch_frame_commit(&input_only[0]));
+        assert_eq!(input_only[1].kind, InputKind::TouchMove);
+        assert_eq!(input_only[1].pointer_id, 1);
+        assert!(is_multi_touch_frame_commit(&input_only[1]));
+        let text_pos = second_batch
+            .iter()
+            .position(|item| item.is_text && item.text.text == "after_mt")
+            .expect("held text input delivered after MT frame commits");
+        assert!(text_pos >= 1);
+        for pair in second_batch.windows(2) {
+            assert!(
+                pair[0].seq < pair[1].seq,
+                "ordered seqs must stay monotonic"
+            );
+        }
+
+        // Timeout recovery: an uncommitted MT tail stalled >= 50ms must be dropped
+        // with a TouchCancel resync instead of hanging forever, AND its late suffix
+        // (up to FRAME_COMMIT) must be discarded rather than re-injected.
+        push_wire_input(&mut host, &mt_event(InputKind::TouchDown, 0, false, 30_000));
+        assert!(host.take_input_events().is_empty());
+        host.clock.advance_ns(K_INCOMPLETE_MT_TAIL_TIMEOUT_NS);
+        let recovered = host.take_input_events();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].kind, InputKind::TouchCancel);
+        assert!(host.input_events.is_empty());
+        // Late suffix of the cancelled frame must NOT re-enter host injection queue.
+        push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 1, true, 30_000));
+        assert!(
+            host.take_input_events().is_empty(),
+            "late suffix of timed-out MT frame must be discarded"
+        );
+        // Subsequent fresh complete 2-finger frame delivers normally.
+        push_wire_input(&mut host, &mt_event(InputKind::TouchDown, 0, false, 31_000));
+        push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 1, true, 31_000));
+        let fresh = host.take_input_events();
+        assert_no_split_multitouch_frames(&fresh);
+        assert_eq!(fresh.len(), 2);
+
+        // Overflow staging timeout: fill queue with 256 critical keys so incoming MT
+        // TouchMove enters `pending_overflow_mt_frame`, stall 500ms, verify timeout
+        // cancels and discards the late committing contact too.
+        let mut full_host = streaming_host();
+        for i in 0..K_MAX_QUEUED_INPUT_EVENTS {
+            push_wire_input(
+                &mut full_host,
+                &InputEvent {
+                    kind: InputKind::Key,
+                    flags: K_KEY_FLAG_DOWN,
+                    keycode: 0x04 + (i as u32 % 26),
+                    timestamp_us: 40_000 + i as u64,
+                    ..InputEvent::default()
+                },
+            );
+        }
+        push_wire_input(
+            &mut full_host,
+            &mt_event(InputKind::TouchMove, 0, false, 50_000),
+        );
+        push_wire_input(
+            &mut full_host,
+            &mt_event(InputKind::TouchDown, 1, false, 50_000),
+        );
+        assert_eq!(full_host.pending_overflow_mt_frame.len(), 2);
+        full_host.clock.advance_ns(500_000_000);
+        let after_500ms = full_host.take_ordered_input_and_text();
+        assert!(
+            full_host.pending_overflow_mt_frame.is_empty(),
+            "overflow staged MT frame must expire after 500ms"
+        );
+        assert!(
+            after_500ms
+                .iter()
+                .any(|item| !item.is_text && item.input.kind == InputKind::TouchCancel),
+            "expired overflow MT frame must emit TouchCancel"
+        );
+        // Late commit arriving after overflow expiration must be discarded cleanly.
+        push_wire_input(
+            &mut full_host,
+            &mt_event(InputKind::TouchMove, 1, true, 50_000),
+        );
+        assert!(
+            full_host.take_ordered_input_and_text().is_empty(),
+            "late suffix of expired overflow MT frame must be discarded"
+        );
+    }
+
+    #[test]
+    fn p1_01_text_input_does_not_bypass_overflow_mt_timeout_or_split_uncommitted_frame() {
+        // Scenario 1: 256 keys fill queue -> 2 uncommitted MT contacts enter overflow staging ->
+        // drain keys -> wait 500ms -> insert text -> send late commit at 520ms ->
+        // must emit TouchCancel + text, drop all 3 stale contacts, and deliver 0 stale touch events.
+        let mut host = streaming_host();
+        for i in 0..K_MAX_QUEUED_INPUT_EVENTS {
+            push_wire_input(
+                &mut host,
+                &InputEvent {
+                    kind: InputKind::Key,
+                    flags: K_KEY_FLAG_DOWN,
+                    keycode: 0x04 + (i as u32 % 26),
+                    timestamp_us: 1_000 + i as u64,
+                    ..InputEvent::default()
+                },
+            );
+        }
+        push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 0, false, 2_000));
+        push_wire_input(&mut host, &mt_event(InputKind::TouchDown, 1, false, 2_000));
+        assert_eq!(host.pending_overflow_mt_frame.len(), 2);
+
+        let drained_keys = host.take_ordered_input_and_text();
+        assert_eq!(drained_keys.len(), K_MAX_QUEUED_INPUT_EVENTS);
+        assert_eq!(host.pending_overflow_mt_frame.len(), 2);
+
+        host.clock.advance_ns(500_000_000);
+        push_wire_text(&mut host, "late_text");
+        host.clock.advance_ns(20_000_000);
+        push_wire_input(&mut host, &mt_event(InputKind::TouchMove, 1, true, 2_000));
+
+        assert_eq!(
+            host.input_events_dropped, 3,
+            "all 3 contacts of expired overflow MT frame must be dropped even with interleaved text"
+        );
+        let out = host.take_ordered_input_and_text();
+        assert_eq!(out.len(), 2, "expected TouchCancel + Text only: {out:?}");
+        assert!(!out[0].is_text && out[0].input.kind == InputKind::TouchCancel);
+        assert!(out[1].is_text && out[1].text.text == "late_text");
+        assert!(out[0].seq < out[1].seq);
+
+        // Scenario 2: Keep queue full -> uncommitted TouchMove enters overflow staging ->
+        // insert text before timeout -> send committing TouchDown at 21ms ->
+        // both TouchMove and TouchDown MUST be delivered intact as a whole 2-contact MT frame
+        // (zero split, text does NOT overtake uncommitted MT frame).
+        let mut host2 = streaming_host();
+        for i in 0..K_MAX_QUEUED_INPUT_EVENTS {
+            push_wire_input(
+                &mut host2,
+                &InputEvent {
+                    kind: InputKind::Key,
+                    flags: K_KEY_FLAG_DOWN,
+                    keycode: 0x04 + (i as u32 % 26),
+                    timestamp_us: 10_000 + i as u64,
+                    ..InputEvent::default()
+                },
+            );
+        }
+        push_wire_input(
+            &mut host2,
+            &mt_event(InputKind::TouchMove, 0, false, 20_000),
+        );
+        assert_eq!(host2.pending_overflow_mt_frame.len(), 1);
+        host2.clock.advance_ns(10_000_000);
+        push_wire_text(&mut host2, "mid_text");
+        assert_eq!(
+            host2.pending_overflow_mt_frame.len(),
+            1,
+            "text arrival must NOT force-flush or drop uncommitted overflow MT contact"
+        );
+        assert_eq!(host2.input_events_dropped, 0);
+
+        host2.clock.advance_ns(11_000_000);
+        push_wire_input(&mut host2, &mt_event(InputKind::TouchDown, 1, true, 20_000));
+        assert!(host2.pending_overflow_mt_frame.is_empty());
+
+        let out2 = host2.take_ordered_input_and_text();
+        let touch_events: Vec<InputEvent> = out2
+            .iter()
+            .filter(|item| !item.is_text && is_touch_input_kind(item.input.kind))
+            .map(|item| item.input)
+            .collect();
+        assert_no_split_multitouch_frames(&touch_events);
+        assert_eq!(
+            touch_events.len(),
+            2,
+            "both TouchMove(0) and TouchDown(1|COMMIT) must survive intact: {touch_events:?}"
+        );
+        assert_eq!(touch_events[0].kind, InputKind::TouchMove);
+        assert_eq!(touch_events[0].pointer_id, 0);
+        assert_eq!(touch_events[1].kind, InputKind::TouchDown);
+        assert_eq!(touch_events[1].pointer_id, 1);
+        assert!(is_multi_touch_frame_commit(&touch_events[1]));
+        assert!(out2
+            .iter()
+            .any(|item| item.is_text && item.text.text == "mid_text"));
+        for pair in out2.windows(2) {
+            assert!(
+                pair[0].seq < pair[1].seq,
+                "ordered seqs must stay strictly monotonic"
+            );
+        }
     }
 }

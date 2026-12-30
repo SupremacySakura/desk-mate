@@ -53,6 +53,8 @@ pub struct HelperStatusSnapshot {
     pub running: bool,
     pub enabled: bool,
     pub routing_mode: RoutingMode,
+    pub config_persisted: bool,
+    pub config_persist_error: String,
     pub tether_kit_conflict: bool,
     pub conflict_process: String,
     pub status_message: String,
@@ -68,6 +70,8 @@ impl Default for HelperStatusSnapshot {
             running: false,
             enabled: true,
             routing_mode: RoutingMode::DirectOnly,
+            config_persisted: true,
+            config_persist_error: String::new(),
             tether_kit_conflict: false,
             conflict_process: String::new(),
             status_message: String::new(),
@@ -181,9 +185,9 @@ pub fn load_helper_config(config_path: &str) -> HelperConfig {
     cfg
 }
 
-pub fn save_helper_config(config_path: &str, config: HelperConfig) -> bool {
+pub fn save_helper_config(config_path: &str, config: HelperConfig) -> Result<(), String> {
     if config_path.is_empty() {
-        return false;
+        return Err("config path is empty".to_string());
     }
     let tmp_path = format!("{}.tmp", config_path);
     let body = format!(
@@ -191,28 +195,46 @@ pub fn save_helper_config(config_path: &str, config: HelperConfig) -> bool {
         if config.enabled { "true" } else { "false" },
         config.routing_mode.as_str()
     );
-    if fs::write(&tmp_path, body).is_err() {
+    if let Err(err) = fs::write(&tmp_path, body) {
         let _ = fs::remove_file(&tmp_path);
-        return false;
+        return Err(format!("failed to write temp config {}: {}", tmp_path, err));
     }
     let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644));
-    if fs::rename(&tmp_path, config_path).is_err() {
+    if let Err(err) = fs::rename(&tmp_path, config_path) {
         let _ = fs::remove_file(&tmp_path);
-        return false;
+        return Err(format!("failed to replace config {}: {}", config_path, err));
     }
-    true
+    Ok(())
 }
 
-pub fn serialize_helper_status_json(snapshot: &HelperStatusSnapshot) -> String {
+fn serialize_helper_status_json_with_ok(
+    snapshot: &HelperStatusSnapshot,
+    ok: bool,
+    error: Option<&str>,
+) -> String {
     let mut out = String::with_capacity(512);
+    out.push_str(&format!("{{\"ok\":{},", if ok { "true" } else { "false" }));
+    if let Some(err) = error {
+        out.push_str(&format!("\"error\":\"{}\",", json_escape(err)));
+    }
     out.push_str(&format!(
-        "{{\"ok\":true,\"version\":\"{}\",\"build\":{},\"running\":{},\"enabled\":{},\"routingMode\":\"{}\",\"tetherKitConflict\":{},\"conflictProcess\":\"{}\",\"statusMessage\":\"{}\",\"lastError\":\"{}\",\"rxBytes\":{},\"txBytes\":{},\"activeInterfaces\":[",
+        "\"version\":\"{}\",\"build\":{},\"running\":{},\"enabled\":{},\"routingMode\":\"{}\",\"configPersisted\":{},\"configPersistError\":\"{}\",\"tetherKitConflict\":{},\"conflictProcess\":\"{}\",\"statusMessage\":\"{}\",\"lastError\":\"{}\",\"rxBytes\":{},\"txBytes\":{},\"activeInterfaces\":[",
         json_escape(USB_NET_HELPER_VERSION),
         USB_NET_HELPER_BUILD,
         if snapshot.running { "true" } else { "false" },
         if snapshot.enabled { "true" } else { "false" },
         snapshot.routing_mode.as_str(),
-        if snapshot.tether_kit_conflict { "true" } else { "false" },
+        if snapshot.config_persisted {
+            "true"
+        } else {
+            "false"
+        },
+        json_escape(&snapshot.config_persist_error),
+        if snapshot.tether_kit_conflict {
+            "true"
+        } else {
+            "false"
+        },
         json_escape(&snapshot.conflict_process),
         json_escape(&snapshot.status_message),
         json_escape(&snapshot.last_error),
@@ -240,6 +262,25 @@ pub fn serialize_helper_status_json(snapshot: &HelperStatusSnapshot) -> String {
     }
     out.push_str("]}\n");
     out
+}
+
+pub fn serialize_helper_status_json(snapshot: &HelperStatusSnapshot) -> String {
+    serialize_helper_status_json_with_ok(snapshot, true, None)
+}
+
+pub fn serialize_helper_set_config_json(snapshot: &HelperStatusSnapshot) -> String {
+    if snapshot.config_persisted {
+        serialize_helper_status_json_with_ok(snapshot, true, None)
+    } else {
+        let err = if !snapshot.config_persist_error.is_empty() {
+            snapshot.config_persist_error.as_str()
+        } else if !snapshot.last_error.is_empty() {
+            snapshot.last_error.as_str()
+        } else {
+            "config persistence failed"
+        };
+        serialize_helper_status_json_with_ok(snapshot, false, Some(err))
+    }
 }
 
 pub fn is_peer_authorized(peer_uid: u32, owner_uid: u32) -> bool {
@@ -273,7 +314,7 @@ pub fn dispatch_command(line: &str, handlers: &dyn HelperIpcHandlers) -> String 
                 };
                 next.routing_mode = parsed;
             }
-            serialize_helper_status_json(&handlers.set_config(next))
+            serialize_helper_set_config_json(&handlers.set_config(next))
         }
         "reconnect" => serialize_helper_status_json(&handlers.reconnect()),
         _ => "{\"ok\":false,\"error\":\"unknown cmd\"}\n".to_string(),
@@ -485,6 +526,8 @@ mod tests {
             running: true,
             enabled: true,
             routing_mode: RoutingMode::DirectOnly,
+            config_persisted: true,
+            config_persist_error: String::new(),
             tether_kit_conflict: false,
             conflict_process: String::new(),
             status_message: "已桥接 1 台设备（仅副屏直连）".to_string(),
@@ -514,6 +557,8 @@ mod tests {
             "\"running\":true",
             "\"enabled\":true",
             "\"routingMode\":\"direct_only\"",
+            "\"configPersisted\":true",
+            "\"configPersistError\":\"\"",
             "\"tetherKitConflict\":false",
             "\"conflictProcess\":\"\"",
             "\"statusMessage\":\"已桥接 1 台设备（仅副屏直连）\"",
@@ -534,6 +579,63 @@ mod tests {
     }
 
     #[test]
+    fn save_helper_config_returns_error_and_cleans_tmp_when_target_is_directory() {
+        let dir = format!(
+            "/tmp/deskmate-usbnet-persist-err-test-{}",
+            sys::current_pid()
+        );
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_dir_path = format!("{}/config.json", dir);
+        let tmp_path = format!("{}.tmp", cfg_dir_path);
+        fs::create_dir_all(&cfg_dir_path).unwrap();
+
+        let empty_err = save_helper_config("", HelperConfig::default()).unwrap_err();
+        assert!(empty_err.contains("empty"));
+
+        let err = save_helper_config(&cfg_dir_path, HelperConfig::default()).unwrap_err();
+        assert!(
+            err.contains("failed to replace config"),
+            "unexpected err: {}",
+            err
+        );
+        assert!(
+            fs::symlink_metadata(&tmp_path).is_err(),
+            "temp file {} should be removed on rename failure",
+            tmp_path
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serialize_set_config_reports_persistence_failure_with_snapshot() {
+        let snap = HelperStatusSnapshot {
+            running: true,
+            enabled: false,
+            routing_mode: RoutingMode::ShareInternet,
+            config_persisted: false,
+            config_persist_error: "failed to replace config: Is a directory".to_string(),
+            last_error: "配置已在当前会话生效，但写入磁盘失败".to_string(),
+            ..Default::default()
+        };
+        let status_json = serialize_helper_status_json(&snap);
+        assert!(status_json.contains("\"ok\":true"));
+        assert!(status_json.contains("\"configPersisted\":false"));
+        assert!(status_json
+            .contains("\"configPersistError\":\"failed to replace config: Is a directory\""));
+
+        let set_json = serialize_helper_set_config_json(&snap);
+        assert!(set_json.contains("\"ok\":false"));
+        assert!(set_json.contains("\"error\":\"failed to replace config: Is a directory\""));
+        assert!(set_json.contains("\"enabled\":false"));
+        assert!(set_json.contains("\"routingMode\":\"share_internet\""));
+        assert!(set_json.contains("\"configPersisted\":false"));
+        assert!(set_json
+            .contains("\"configPersistError\":\"failed to replace config: Is a directory\""));
+    }
+
+    #[test]
     fn config_load_save_and_ipc_roundtrip() {
         let dir = format!("/tmp/deskmate-usbnet-rs-test-{}", sys::current_pid());
         let _ = fs::remove_dir_all(&dir);
@@ -545,7 +647,7 @@ mod tests {
             enabled: false,
             routing_mode: RoutingMode::ShareInternet,
         };
-        assert!(save_helper_config(&cfg_path, cfg));
+        assert!(save_helper_config(&cfg_path, cfg).is_ok());
         assert_eq!(load_helper_config(&cfg_path), cfg);
 
         let handlers = Arc::new(MockHandlers {

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -391,6 +392,244 @@ void test_handle_mic_control_mute_unmute_owner_check() {
   std::puts("PASS macOS Mute/Unmute honors owner link and generation");
 }
 
+struct MemoryPipeBuffer {
+  std::mutex mutex;
+  std::deque<std::uint8_t> bytes;
+};
+
+class MemoryPipeByteIo final : public deskmate::protocol::ByteIo {
+ public:
+  MemoryPipeByteIo(std::shared_ptr<MemoryPipeBuffer> rx,
+                   std::shared_ptr<MemoryPipeBuffer> tx)
+      : rx_(std::move(rx)), tx_(std::move(tx)) {}
+
+  deskmate::protocol::IoResult read(
+      std::span<std::uint8_t> destination) override {
+    std::lock_guard lock(rx_->mutex);
+    if (rx_->bytes.empty()) {
+      return {deskmate::protocol::IoStatus::WouldBlock, 0};
+    }
+    const std::size_t take = std::min(destination.size(), rx_->bytes.size());
+    for (std::size_t i = 0; i < take; ++i) {
+      destination[i] = rx_->bytes.front();
+      rx_->bytes.pop_front();
+    }
+    return {deskmate::protocol::IoStatus::Ok, take};
+  }
+
+  deskmate::protocol::IoResult write(
+      std::span<const std::uint8_t> source) override {
+    std::lock_guard lock(tx_->mutex);
+    tx_->bytes.insert(tx_->bytes.end(), source.begin(), source.end());
+    return {deskmate::protocol::IoStatus::Ok, source.size()};
+  }
+
+ private:
+  std::shared_ptr<MemoryPipeBuffer> rx_;
+  std::shared_ptr<MemoryPipeBuffer> tx_;
+};
+
+struct TestSessionPair {
+  std::shared_ptr<MemoryPipeBuffer> h2d = std::make_shared<MemoryPipeBuffer>();
+  std::shared_ptr<MemoryPipeBuffer> d2h = std::make_shared<MemoryPipeBuffer>();
+  MemoryPipeByteIo host_io{d2h, h2d};
+  MemoryPipeByteIo dev_io{h2d, d2h};
+  deskmate::protocol::ManualClock clock{1'000'000'000ULL};
+  std::unique_ptr<deskmate::protocol::DeviceSession> device;
+  std::uint64_t next_idr_pts_us{1000ULL};
+
+  void attach_and_stream(const std::shared_ptr<DeviceLink> &link,
+                         std::uint32_t stream_id, std::uint32_t config_id) {
+    using namespace deskmate::protocol;
+    CapabilitySet caps{
+        {VideoEncoder::H264},
+        {PixelFormat::Nv12},
+        {{1920, 1200, 60}, {1280, 800, 60}},
+    };
+    DeviceSessionConfig dev_cfg;
+    dev_cfg.session_nonce = 0x44550000U + stream_id;
+    dev_cfg.capabilities = caps;
+    device = std::make_unique<DeviceSession>(dev_io, clock, dev_cfg, nullptr);
+    device->start();
+    device->pump();
+
+    HostSessionConfig host_cfg;
+    host_cfg.video_stream_id = stream_id;
+    host_cfg.initial_config_id = config_id;
+    host_cfg.accept_device_resolution = true;
+    host_cfg.host_capabilities.input_capabilities = kInputCapMicUplink;
+    host_cfg.capabilities = caps;
+    link->next_config_id = config_id;
+    link->session =
+        std::make_unique<HostSession>(host_io, clock, host_cfg, nullptr);
+    link->session->start();
+    pump_to_streaming(link);
+  }
+
+  void pump_to_streaming(const std::shared_ptr<DeviceLink> &link) {
+    using namespace deskmate::protocol;
+    const std::array<std::uint8_t, 4> idr{0x00, 0x00, 0x00, 0x01};
+    bool sent_idr = false;
+    for (int i = 0; i < 24; ++i) {
+      link->session->pump();
+      device->pump();
+      if (link->session->state() == SessionState::Streaming &&
+          device->state() == SessionState::Streaming) {
+        return;
+      }
+      const bool host_ready_for_idr =
+          (link->session->state() == SessionState::Streaming &&
+           device->state() == SessionState::AwaitingFirstIdr) ||
+          (link->session->state() == SessionState::Reconfiguring &&
+           link->session->reconfiguration().has_value() &&
+           link->session->reconfiguration()->phase ==
+               ReconfigurationPhase::AwaitingFirstIdr);
+      if (host_ready_for_idr && !sent_idr) {
+        if (link->session->send_video_frame(idr, next_idr_pts_us, true) ==
+            VideoSendStatus::Sent) {
+          next_idr_pts_us += 16667ULL;
+          sent_idr = true;
+        }
+      }
+    }
+  }
+
+  void pump_both(const std::shared_ptr<DeviceLink> &link, int rounds = 4) {
+    for (int i = 0; i < rounds; ++i) {
+      link->session->pump();
+      device->pump();
+    }
+  }
+};
+
+void test_p0_02_start_rollback_and_deferred_stop() {
+  using namespace deskmate::protocol;
+  ScopedTempShm shm;
+  DMBridge *bridge = make_test_bridge();
+  CHECK(bridge != nullptr);
+  {
+    std::lock_guard mic_lock(bridge->virtual_mic_mutex);
+    bridge->virtual_mic_shm_path_override = shm.path;
+    CHECK(ensure_virtual_mic_shm_open_locked(bridge));
+  }
+  deskmate::macos_mic::SharedMicRing reader;
+  CHECK(reader.open(false, shm.path.c_str()));
+
+  auto link_a = make_link(bridge, 301);
+  auto link_b = make_link(bridge, 302);
+  TestSessionPair pair_a;
+  TestSessionPair pair_b;
+  pair_a.attach_and_stream(link_a, 0x30000001U, 10U);
+  pair_b.attach_and_stream(link_b, 0x30000002U, 20U);
+  CHECK(link_a->session->state() == SessionState::Streaming);
+  CHECK(link_b->session->state() == SessionState::Streaming);
+
+  // 1) Start on link_a in Streaming succeeds.
+  CHECK(dm_bridge_send_mic_control_for_link(bridge, link_a->link_id, 1, 0,
+                                            48000, 1) == 0);
+  CHECK(link_a->mic_enabled.load(std::memory_order_acquire));
+  const std::uint64_t gen_a = link_a->mic_owner_gen.load(std::memory_order_acquire);
+  CHECK(gen_a != 0ULL);
+  pair_a.pump_both(link_a);
+  auto dev_a_msgs = pair_a.device->take_mic_control_messages();
+  CHECK(!dev_a_msgs.empty() && dev_a_msgs.back().command == MicControlCommand::Start);
+
+  // Write PCM from A to verify ring has non-zero samples.
+  const auto batch_a = make_pcm_batch(kSigA, 96);
+  CHECK(write_uplink_pcm_batch_if_owner(link_a, gen_a, batch_a));
+
+  // 2) Put link_b into Reconfiguring (non-Streaming). Attempting Start on B
+  // must fail, leave B disabled, stop A, and roll back owner to 0 (matching
+  // existing macOS AppController/usb_byte_io_test rollback contract).
+  StreamProfile reconf_b{
+      VideoEncoder::H264, PixelFormat::Nv12, {1280, 800, 60}};
+  CHECK(link_b->session->reconfigure(reconf_b, ++link_b->next_config_id,
+                                     0x30000012U) == SessionCommandStatus::Ok);
+  CHECK(link_b->session->state() != SessionState::Streaming);
+  CHECK(dm_bridge_send_mic_control_for_link(bridge, link_b->link_id, 1, 0,
+                                            48000, 1) == -1);
+  CHECK(!link_b->mic_enabled.load(std::memory_order_acquire));
+  CHECK(link_b->mic_owner_gen.load(std::memory_order_acquire) == 0ULL);
+  CHECK(bridge->active_mic_link_id.load(std::memory_order_acquire) == 0ULL);
+  CHECK(!link_a->mic_enabled.load(std::memory_order_acquire));
+
+  // Re-enable A while Streaming before testing deferred Stop on A.
+  CHECK(dm_bridge_send_mic_control_for_link(bridge, link_a->link_id, 1, 0,
+                                            48000, 1) == 0);
+  const std::uint64_t gen_a_retry =
+      link_a->mic_owner_gen.load(std::memory_order_acquire);
+  CHECK(gen_a_retry != 0ULL);
+  CHECK(write_uplink_pcm_batch_if_owner(link_a, gen_a_retry, batch_a));
+
+  // 3) Put link_a into Reconfiguring (non-Streaming). Stop on A must return 1
+  // (deferred), IMMEDIATELY silence local ring & clear ownership, latch
+  // mic_stop_pending, and flush Stop once A returns to Streaming.
+  StreamProfile reconf_a{
+      VideoEncoder::H264, PixelFormat::Nv12, {1280, 800, 60}};
+  CHECK(link_a->session->reconfigure(reconf_a, ++link_a->next_config_id,
+                                     0x30000011U) == SessionCommandStatus::Ok);
+  CHECK(link_a->session->state() != SessionState::Streaming);
+  CHECK(dm_bridge_send_mic_control_for_link(bridge, link_a->link_id, 2, 0,
+                                            48000, 1) == 1);
+  CHECK(!link_a->mic_enabled.load(std::memory_order_acquire));
+  CHECK(link_a->mic_owner_gen.load(std::memory_order_acquire) == 0ULL);
+  CHECK(bridge->active_mic_link_id.load(std::memory_order_acquire) == 0ULL);
+  CHECK(link_a->mic_stop_pending.load(std::memory_order_acquire));
+  CHECK(!write_uplink_pcm_batch_if_owner(link_a, gen_a_retry, batch_a));
+  std::vector<float> buf(96, 1.0F);
+  read_ring_samples(reader, buf);
+  for (float s : buf) {
+    CHECK(s == 0.0F);
+  }
+  // Still non-Streaming -> deferred Stop must NOT flush yet.
+  CHECK(!flush_pending_mic_stop_for_link(link_a));
+  CHECK(link_a->mic_stop_pending.load(std::memory_order_acquire));
+
+  // Complete reconfiguration so link_a returns to Streaming -> flush delivers Stop.
+  pair_a.pump_to_streaming(link_a);
+  CHECK(link_a->session->state() == SessionState::Streaming);
+  CHECK(flush_pending_mic_stop_for_link(link_a));
+  CHECK(!link_a->mic_stop_pending.load(std::memory_order_acquire));
+  link_a->session->pump();
+  pair_a.device->pump();
+  dev_a_msgs = pair_a.device->take_mic_control_messages();
+  CHECK(!dev_a_msgs.empty() &&
+        dev_a_msgs.back().command == MicControlCommand::Stop);
+
+  // 4) Preemption when old owner A is non-Streaming: B starts, A is silenced
+  // immediately and mic_stop_pending is latched on A until A returns to Streaming.
+  pair_b.pump_to_streaming(link_b);
+  CHECK(link_b->session->state() == SessionState::Streaming);
+  CHECK(dm_bridge_send_mic_control_for_link(bridge, link_a->link_id, 1, 0,
+                                            48000, 1) == 0);
+  StreamProfile reconf_a2{
+      VideoEncoder::H264, PixelFormat::Nv12, {1920, 1200, 60}};
+  CHECK(link_a->session->reconfigure(reconf_a2, ++link_a->next_config_id,
+                                     0x30000021U) == SessionCommandStatus::Ok);
+  CHECK(link_a->session->state() != SessionState::Streaming);
+  CHECK(dm_bridge_send_mic_control_for_link(bridge, link_b->link_id, 1, 0,
+                                            48000, 1) == 0);
+  CHECK(!link_a->mic_enabled.load(std::memory_order_acquire));
+  CHECK(link_a->mic_stop_pending.load(std::memory_order_acquire));
+  CHECK(link_b->mic_enabled.load(std::memory_order_acquire));
+  pair_a.pump_to_streaming(link_a);
+  CHECK(link_a->session->state() == SessionState::Streaming);
+  CHECK(flush_pending_mic_stop_for_link(link_a));
+  CHECK(!link_a->mic_stop_pending.load(std::memory_order_acquire));
+  link_a->session->pump();
+  pair_a.device->pump();
+  dev_a_msgs = pair_a.device->take_mic_control_messages();
+  CHECK(!dev_a_msgs.empty() &&
+        dev_a_msgs.back().command == MicControlCommand::Stop);
+
+  // Clean up link sessions before destroying bridge.
+  link_a->session.reset();
+  link_b->session.reset();
+  reader.close();
+  dm_bridge_destroy(bridge);
+  std::puts("PASS macOS P0-02 Start rollback & deferred Stop on Streaming");
+}
+
 }  // namespace
 
 int main() {
@@ -398,6 +637,7 @@ int main() {
   test_aba_preemption_rejects_stale_gen();
   test_concurrent_dual_device_preemption_stress();
   test_handle_mic_control_mute_unmute_owner_check();
+  test_p0_02_start_rollback_and_deferred_stop();
   if (g_failures != 0) {
     std::fprintf(stderr, "macOS virtual mic preemption test failed (%d)\n",
                  g_failures);

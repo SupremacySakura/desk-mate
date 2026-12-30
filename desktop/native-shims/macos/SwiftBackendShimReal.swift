@@ -608,6 +608,9 @@ private final class EmbeddedMacBackend {
         case "usb_net.reconnect":
             return execOnMain { $0.reconnectUsbNetHelper() }
 
+        case "usb_net.retry_persist":
+            return execOnMain { $0.retryUsbNetConfigPersistence() }
+
         case "audio.set_device_enabled":
             guard let devId = parsed["device_id"] as? String,
                   let enabled = parsed["enabled"] as? Bool

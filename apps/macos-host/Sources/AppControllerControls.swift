@@ -205,8 +205,29 @@ extension AppController {
     func toggleLinkMic(_ linkID: UInt64) {
         guard let channel = channels[linkID], bridgeHandle?.isValid == true else { return }
         if channel.micEnabled {
-            _ = withBridge { dm_bridge_send_mic_control_for_link($0, linkID, 2, 0, 48000, 1) } // Stop
-            clearMicUiState(channel)
+            let status = withBridge { dm_bridge_send_mic_control_for_link($0, linkID, 2, 0, 48000, 1) } ?? -1 // Stop
+            var micEnabledRaw: Int32 = 0
+            var micMutedRaw: Int32 = 0
+            var micDeniedRaw: Int32 = 0
+            var micRmsRaw: Float = 0.0
+            let synced = withBridge {
+                dm_bridge_link_mic_state($0, linkID, &micEnabledRaw, &micMutedRaw, &micDeniedRaw, &micRmsRaw)
+            } ?? 0
+            if synced != 0 {
+                channel.micEnabled = micEnabledRaw != 0
+                channel.micMuted = micMutedRaw != 0
+                channel.micPermissionDenied = micDeniedRaw != 0
+                channel.micRmsLevel = micRmsRaw
+            } else {
+                clearMicUiState(channel)
+            }
+            if status == 1 {
+                appendDiagnosticLog("Stop mic deferred for link \(linkID); local capture silenced and Stop will flush on Streaming", source: "mic")
+                showClipboardToast("已停止本地麦克风采集，将在恢复传输后补发停止指令", isWarning: true)
+            } else if status != 0 {
+                appendDiagnosticLog("Stop mic failed to send for link \(linkID) (status=\(status)); local capture silenced", source: "mic")
+                showClipboardToast("已停止本地麦克风采集（停止指令未能送达设备）", isWarning: true)
+            }
             syncDefaultInputForVirtualMic()
             syncWindow()
             return
@@ -1527,6 +1548,16 @@ extension AppController {
         }
     }
 
+    func retryUsbNetConfigPersistence() {
+        guard usbNetState.installed || UsbNetHelperManager.isHelperInstalled() else { return }
+        let enabled = usbNetState.enabled
+        let mode = usbNetState.routingMode
+        usbNetHelperClient.setConfig(enabled: enabled, routingMode: mode) { [weak self] result in
+            guard let self else { return }
+            self.handleUsbNetConfigResult(result, onSuccessMessage: "已重新保存 USB 网络共享配置")
+        }
+    }
+
     private func handleUsbNetConfigResult(
         _ result: Result<UsbNetHelperState, Error>,
         onSuccessMessage: String? = nil
@@ -1534,14 +1565,45 @@ extension AppController {
         switch result {
         case .success(let state):
             applyUsbNetState(state)
+            if !state.configPersisted {
+                let detail = state.configPersistError.isEmpty ? (state.lastError ?? "") : state.configPersistError
+                let warning = Self.usbNetPersistFailureMessage(from: detail)
+                if usbNetState.configPersistError.isEmpty && !detail.isEmpty {
+                    usbNetState.configPersistError = detail
+                }
+                usbNetState.lastError = warning
+                showClipboardToast(warning, isWarning: true)
+                syncWindow()
+                return
+            }
             if let onSuccessMessage {
                 showClipboardToast(onSuccessMessage, isWarning: false)
             }
         case .failure(let error):
+            if case UsbNetHelperError.configPersistFailed(let message, let state) = error {
+                applyUsbNetState(state)
+                let warning = Self.usbNetPersistFailureMessage(from: message)
+                if usbNetState.configPersistError.isEmpty && !message.isEmpty {
+                    usbNetState.configPersistError = message
+                }
+                usbNetState.lastError = warning
+                showClipboardToast(warning, isWarning: true)
+                syncWindow()
+                return
+            }
             usbNetState.lastError = error.localizedDescription
             showClipboardToast(error.localizedDescription, isWarning: true)
             syncWindow()
         }
+    }
+
+    private static func usbNetPersistFailureMessage(from detail: String) -> String {
+        if detail.contains("写入磁盘失败") {
+            return detail
+        }
+        return detail.isEmpty
+            ? "配置已在当前会话生效，但写入磁盘失败（重启后台服务后将恢复旧配置），请重试"
+            : "配置已在当前会话生效，但写入磁盘失败（重启后台服务后将恢复旧配置）：\(detail)"
     }
 
     func reconnectUsbNetHelper() {

@@ -105,7 +105,19 @@ struct ClipboardWriteOps {
   std::function<std::uintptr_t()> create_owner_window;
   std::function<void(std::uintptr_t owner_hwnd)> destroy_owner_window;
   std::function<bool(std::uintptr_t owner_hwnd)> open_clipboard;
+  // Optional: snapshots existing CF_UNICODETEXT content while the clipboard is
+  // open and before EmptyClipboard() runs so a subsequent SetClipboardData()
+  // failure can restore it.
+  std::function<bool(std::vector<std::uint16_t>& out_utf16)>
+      snapshot_existing_utf16;
   std::function<void()> before_empty_clipboard;
+  // Optional: invoked when EmptyClipboard() or SetClipboardData() fails after
+  // before_empty_clipboard() ran so the caller can roll back loop-guard
+  // suppression for the failed remote write (and suppress echo of restored
+  // backup text when backup_restored is true).
+  std::function<void(bool backup_restored,
+                     const std::vector<std::uint16_t>& backup_utf16)>
+      on_write_failed;
   std::function<bool()> empty_clipboard;
   std::function<bool(std::uintptr_t mem)> set_clipboard_data;
   std::function<void()> close_clipboard;
@@ -114,6 +126,9 @@ struct ClipboardWriteOps {
 struct ClipboardWriteOutcome {
   bool ok{false};
   const char* error_stage{nullptr};
+  bool original_preserved{true};
+  bool original_lost{false};
+  bool backup_restored{false};
 };
 
 // Executes the safe clipboard write transaction:
@@ -470,6 +485,7 @@ class HostController {
     std::atomic<bool> mic_muted{false};
     std::atomic<std::uint64_t> mic_owner_gen{0};
     std::atomic<bool> mic_permission_denied{false};
+    std::atomic<bool> mic_stop_pending{false};
     std::atomic<float> mic_rms_level{0.0F};
 
     std::atomic<bool> video_enabled{true};
@@ -535,6 +551,8 @@ class HostController {
   void stop_audio_capture();
   struct MicAcquireResult {
     bool acquired{false};
+    bool send_failed{false};
+    bool preempted_stop_deferred{false};
     std::uint64_t generation{0};
     bool auto_switch_default_input{true};
     bool skipped_silenced{false};
@@ -547,6 +565,10 @@ class HostController {
       const deskmate::protocol::MicControlMessage& control_msg,
       bool skip_if_lan_silenced);
   void release_mic_ownership_for_link(const std::shared_ptr<LinkChannel>& ch);
+  bool release_mic_ownership_and_send_stop(
+      const std::shared_ptr<LinkChannel>& ch, bool* stop_deferred_out);
+  bool flush_pending_mic_stop_for_channel(
+      const std::shared_ptr<LinkChannel>& ch);
   void clear_all_mic_ownership(bool reset_channels);
   [[nodiscard]] bool is_mic_owner_current(std::uint64_t link_id,
                                           std::uint64_t generation) const;

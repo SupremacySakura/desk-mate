@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
@@ -31,6 +32,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 
 import javax.net.ssl.HttpsURLConnection;
 
@@ -46,10 +48,17 @@ final class AppUpdater {
 
     private static final String TAG = "DeskMateUpdater";
     private static final String UPDATES_SUBDIR = "updates";
+    static final String INSTALL_PREFS_NAME = "deskmate_app_updater_install";
+    static final String KEY_ACTIVE_SESSION_ID = "active_session_id";
+    static final String KEY_ACTIVE_COMMITTED_AT_MS = "active_committed_at_ms";
+    static final String KEY_CANCELLED_SESSION_ID = "cancelled_session_id";
+    static final long PERSISTED_INSTALL_TTL_MS = 15L * 60L * 1000L;
+    private static final long MAX_FUTURE_CLOCK_SKEW_MS = 60L * 1000L;
     private static final int CONNECT_TIMEOUT_MS = 12_000;
     private static final int READ_TIMEOUT_MS = 25_000;
     private static final long PROGRESS_THROTTLE_MS = 100L;
 
+    private static final AtomicLong NEXT_INSTANCE_ID = new AtomicLong(1L);
     private static WeakReference<AppUpdater> activeInstanceRef = new WeakReference<>(null);
 
     @FunctionalInterface
@@ -57,6 +66,7 @@ final class AppUpdater {
         String fetch(long taskId, String startUrl, String mirrorPrefix) throws Exception;
     }
 
+    private final long instanceId;
     private final Context appContext;
     private final Handler mainHandler;
     private final ExecutorService executor;
@@ -68,6 +78,8 @@ final class AppUpdater {
 
     private final Object stateLock = new Object();
     private long currentGeneration = 0L;
+    private int activeInstallSessionId = -1;
+    private long activeInstallTaskGeneration = 0L;
     private volatile HttpURLConnection activeConnection;
     private volatile UpdatePolicy.Snapshot snapshot = UpdatePolicy.Snapshot.idle();
     private volatile String configuredMirrorPrefix = "";
@@ -93,6 +105,7 @@ final class AppUpdater {
     private AppUpdater(Context context, String versionName, long versionCode, Listener listener,
                        Handler mainHandler, ExecutorService executor, ManifestFetcher manifestFetcher,
                        boolean cleanupOnInit) {
+        this.instanceId = NEXT_INSTANCE_ID.getAndIncrement();
         this.appContext = context.getApplicationContext();
         this.currentVersionName = versionName != null ? versionName : "0.0.0";
         this.currentVersionCode = Math.max(0L, versionCode);
@@ -106,18 +119,91 @@ final class AppUpdater {
         }
     }
 
-    static void notifyPendingUserAction() {
+    static boolean isInstallCallbackCurrent(int sessionId, long instanceId, long taskGen) {
         final AppUpdater inst = activeInstanceRef.get();
-        if (inst != null) {
-            inst.onPendingUserAction();
+        if (inst == null) {
+            return false;
+        }
+        synchronized (inst.stateLock) {
+            return inst.isInstallCallbackCurrentLocked(sessionId, instanceId, taskGen);
         }
     }
 
-    static void notifyInstallCallback(int status, String systemMessage) {
+    /**
+     * Decides whether {@link UpdateInstallReceiver} should launch the system
+     * install confirmation UI for {@code STATUS_PENDING_USER_ACTION}.
+     *
+     * <p>Allows launching either when the live in-memory {@code AppUpdater}
+     * confirms the callback matches its active install session, OR when no
+     * conflicting update task is active and the persisted metadata confirms
+     * {@code sessionId} is an uncancelled, non-expired pending install.</p>
+     */
+    static boolean shouldLaunchInstallConfirm(Context context, int sessionId,
+                                              long cbInstanceId, long cbTaskGen) {
+        if (sessionId <= 0) {
+            return false;
+        }
         final AppUpdater inst = activeInstanceRef.get();
         if (inst != null) {
-            inst.onInstallCallback(status, systemMessage);
+            synchronized (inst.stateLock) {
+                if (inst.isInstallCallbackCurrentLocked(sessionId, cbInstanceId, cbTaskGen)) {
+                    return true;
+                }
+                if (!inst.canUsePersistedInstallFallbackLocked()) {
+                    return false;
+                }
+            }
         }
+        return isPersistedInstallSessionValid(context, sessionId);
+    }
+
+    static boolean isPersistedInstallSessionValid(Context context, int sessionId) {
+        if (context == null || sessionId <= 0) {
+            return false;
+        }
+        final SharedPreferences prefs = getInstallPrefs(context);
+        if (prefs == null) {
+            return false;
+        }
+        if (prefs.getInt(KEY_CANCELLED_SESSION_ID, -1) == sessionId) {
+            return false;
+        }
+        if (prefs.getInt(KEY_ACTIVE_SESSION_ID, -1) != sessionId) {
+            return false;
+        }
+        final long committedAt = prefs.getLong(KEY_ACTIVE_COMMITTED_AT_MS, 0L);
+        final long now = System.currentTimeMillis();
+        return committedAt > 0L
+            && now >= (committedAt - MAX_FUTURE_CLOCK_SKEW_MS)
+            && (now - committedAt) <= PERSISTED_INSTALL_TTL_MS;
+    }
+
+    static void notifyPendingUserAction(int sessionId, long instanceId, long taskGen) {
+        final AppUpdater inst = activeInstanceRef.get();
+        if (inst != null) {
+            inst.onPendingUserAction(sessionId, instanceId, taskGen);
+        }
+    }
+
+    static void notifyInstallCallback(int sessionId, long instanceId, long taskGen,
+                                      int status, String systemMessage) {
+        notifyInstallCallback(null, sessionId, instanceId, taskGen, status, systemMessage);
+    }
+
+    static void notifyInstallCallback(Context context, int sessionId, long instanceId, long taskGen,
+                                      int status, String systemMessage) {
+        final AppUpdater inst = activeInstanceRef.get();
+        if (inst != null) {
+            inst.onInstallCallback(context, sessionId, instanceId, taskGen, status, systemMessage);
+            return;
+        }
+        if (status != PackageInstaller.STATUS_PENDING_USER_ACTION && sessionId > 0) {
+            clearPersistedInstallSession(context, sessionId, false);
+        }
+    }
+
+    long getInstanceId() {
+        return instanceId;
     }
 
     UpdatePolicy.Snapshot getSnapshot() {
@@ -126,6 +212,15 @@ final class AppUpdater {
 
     void setMirrorPrefix(String prefix) {
         this.configuredMirrorPrefix = UpdatePolicy.normalizeMirrorPrefix(prefix);
+    }
+
+    boolean hasValidPersistedInstallSession() {
+        final SharedPreferences prefs = getInstallPrefs(appContext);
+        if (prefs == null) {
+            return false;
+        }
+        final int storedId = prefs.getInt(KEY_ACTIVE_SESSION_ID, -1);
+        return storedId > 0 && isPersistedInstallSessionValid(appContext, storedId);
     }
 
     void checkForUpdates(String mirrorPrefix, boolean silent) {
@@ -145,7 +240,15 @@ final class AppUpdater {
                     || cur.state == UpdatePolicy.State.INSTALLING) {
                 return;
             }
+            // Defer silent automatic checks when a committed PackageInstaller session is
+            // still awaiting system user confirmation so we never cancel or suppress it.
+            if (silent && hasValidPersistedInstallSession()) {
+                return;
+            }
             this.configuredMirrorPrefix = normMirror;
+            // Only explicit cancel() or starting a replacement install invalidates a
+            // persisted install session; a manifest check only clears in-memory ownership.
+            clearActiveInstallLocked();
             myTask = ++currentGeneration;
             this.snapshot = initialSnapshot;
         }
@@ -186,6 +289,7 @@ final class AppUpdater {
                 return;
             }
             manifest = cur.manifest;
+            clearActiveAndPersistedInstallLocked(true);
             // If already verified and waiting for install permission, resume install directly.
             if (canResumeInstall
                     && cur.state == UpdatePolicy.State.AWAITING_PERMISSION
@@ -252,6 +356,7 @@ final class AppUpdater {
             }
             manifest = cur.manifest;
             final File candidate = new File(cur.pendingApkPath);
+            clearActiveAndPersistedInstallLocked(true);
             myTask = ++currentGeneration;
             if (candidate.isFile() && candidate.length() == manifest.size) {
                 apkFile = candidate;
@@ -279,6 +384,7 @@ final class AppUpdater {
         final UpdatePolicy.Snapshot cancelSnap;
         final boolean shouldNotify;
         synchronized (stateLock) {
+            clearActiveAndPersistedInstallLocked(true);
             cancelGen = ++currentGeneration;
             conn = activeConnection;
             activeConnection = null;
@@ -332,6 +438,10 @@ final class AppUpdater {
         final HttpURLConnection conn;
         synchronized (stateLock) {
             disposed = true;
+            // Do NOT clear persisted pending-install metadata here so legitimate
+            // STATUS_PENDING_USER_ACTION broadcasts still launch after Activity
+            // recreation or process death.
+            clearActiveInstallLocked();
             currentGeneration++;
             conn = activeConnection;
             activeConnection = null;
@@ -357,17 +467,129 @@ final class AppUpdater {
         t.start();
     }
 
-    private void onPendingUserAction() {
+    private void clearActiveInstallLocked() {
+        activeInstallSessionId = -1;
+        activeInstallTaskGeneration = 0L;
+    }
+
+    private void clearActiveAndPersistedInstallLocked(boolean markCancelled) {
+        final int prevSessionId = activeInstallSessionId;
+        clearActiveInstallLocked();
+        clearPersistedInstallSession(appContext, prevSessionId, markCancelled);
+    }
+
+    private void clearActiveInstallIfMatches(long taskId, int sessionId) {
+        synchronized (stateLock) {
+            if (activeInstallTaskGeneration == taskId && activeInstallSessionId == sessionId) {
+                clearActiveInstallLocked();
+                clearPersistedInstallSession(appContext, sessionId, true);
+            }
+        }
+    }
+
+    boolean registerActiveInstallSession(long taskId, int sessionId) {
+        synchronized (stateLock) {
+            if (!isTaskActiveLocked(taskId) || sessionId <= 0) {
+                return false;
+            }
+            activeInstallSessionId = sessionId;
+            activeInstallTaskGeneration = taskId;
+            persistActiveInstallSession(appContext, sessionId);
+            return true;
+        }
+    }
+
+    private boolean canUsePersistedInstallFallbackLocked() {
+        if (disposed) {
+            return true;
+        }
+        if (activeInstallSessionId > 0) {
+            return false;
+        }
+        final UpdatePolicy.State st = snapshot.state;
+        return st == UpdatePolicy.State.IDLE
+            || st == UpdatePolicy.State.AVAILABLE
+            || st == UpdatePolicy.State.UP_TO_DATE;
+    }
+
+    private static SharedPreferences getInstallPrefs(Context context) {
+        if (context == null) {
+            return null;
+        }
+        final Context app = context.getApplicationContext();
+        return (app != null ? app : context)
+            .getSharedPreferences(INSTALL_PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    private static void persistActiveInstallSession(Context context, int sessionId) {
+        final SharedPreferences prefs = getInstallPrefs(context);
+        if (prefs == null || sessionId <= 0) {
+            return;
+        }
+        final SharedPreferences.Editor edit = prefs.edit();
+        edit.putInt(KEY_ACTIVE_SESSION_ID, sessionId);
+        edit.putLong(KEY_ACTIVE_COMMITTED_AT_MS, System.currentTimeMillis());
+        if (prefs.getInt(KEY_CANCELLED_SESSION_ID, -1) == sessionId) {
+            edit.remove(KEY_CANCELLED_SESSION_ID);
+        }
+        edit.commit();
+    }
+
+    private static void clearPersistedInstallSession(Context context, int expectedSessionId,
+                                                     boolean markCancelled) {
+        final SharedPreferences prefs = getInstallPrefs(context);
+        if (prefs == null) {
+            return;
+        }
+        final int storedId = prefs.getInt(KEY_ACTIVE_SESSION_ID, -1);
+        final int targetId = expectedSessionId > 0 ? expectedSessionId : storedId;
+        boolean changed = false;
+        SharedPreferences.Editor edit = null;
+        if (storedId > 0 && (expectedSessionId <= 0 || storedId == expectedSessionId)) {
+            edit = prefs.edit();
+            edit.putInt(KEY_ACTIVE_SESSION_ID, -1);
+            edit.putLong(KEY_ACTIVE_COMMITTED_AT_MS, 0L);
+            changed = true;
+        }
+        if (markCancelled && targetId > 0) {
+            if (edit == null) {
+                edit = prefs.edit();
+            }
+            edit.putInt(KEY_CANCELLED_SESSION_ID, targetId);
+            changed = true;
+        }
+        if (changed) {
+            edit.commit();
+        }
+    }
+
+    private boolean isInstallCallbackCurrentLocked(int sessionId, long cbInstanceId, long cbTaskGen) {
+        if (disposed) {
+            return false;
+        }
+        if (activeInstallSessionId <= 0 || sessionId != activeInstallSessionId) {
+            return false;
+        }
+        if (cbInstanceId != 0L && cbInstanceId != instanceId) {
+            return false;
+        }
+        if (cbTaskGen != 0L && cbTaskGen != activeInstallTaskGeneration) {
+            return false;
+        }
+        if (currentGeneration != activeInstallTaskGeneration) {
+            return false;
+        }
+        return snapshot.state == UpdatePolicy.State.INSTALLING;
+    }
+
+    private void onPendingUserAction(int sessionId, long cbInstanceId, long cbTaskGen) {
         final long gen;
         final UpdatePolicy.Snapshot next;
         synchronized (stateLock) {
-            if (disposed) {
+            if (!isInstallCallbackCurrentLocked(sessionId, cbInstanceId, cbTaskGen)) {
                 return;
             }
             final UpdatePolicy.Snapshot cur = snapshot;
-            if (cur.state != UpdatePolicy.State.INSTALLING) {
-                return;
-            }
             gen = currentGeneration;
             next = new UpdatePolicy.Snapshot(
                 UpdatePolicy.State.INSTALLING, cur.manifest,
@@ -378,14 +600,24 @@ final class AppUpdater {
         postIfGenerationCurrent(gen, next);
     }
 
-    private void onInstallCallback(int status, String systemMessage) {
+    private void onInstallCallback(Context context, int sessionId, long cbInstanceId, long cbTaskGen,
+                                   int status, String systemMessage) {
+        if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            onPendingUserAction(sessionId, cbInstanceId, cbTaskGen);
+            return;
+        }
         final long gen;
         final UpdatePolicy.Snapshot next;
+        final Context prefsContext = context != null ? context : appContext;
         synchronized (stateLock) {
-            if (disposed) {
+            if (!isInstallCallbackCurrentLocked(sessionId, cbInstanceId, cbTaskGen)) {
+                if (activeInstallSessionId != sessionId && sessionId > 0) {
+                    clearPersistedInstallSession(prefsContext, sessionId, false);
+                }
                 return;
             }
             final UpdatePolicy.Snapshot cur = snapshot;
+            clearActiveAndPersistedInstallLocked(false);
             gen = ++currentGeneration;
             if (status == PackageInstaller.STATUS_SUCCESS) {
                 next = new UpdatePolicy.Snapshot(
@@ -704,7 +936,7 @@ final class AppUpdater {
                     session.fsync(out);
                 }
 
-                if (!isTaskActive(taskId)) {
+                if (!registerActiveInstallSession(taskId, sessionId)) {
                     session.abandon();
                     session.close();
                     session = null;
@@ -714,6 +946,9 @@ final class AppUpdater {
                 final Intent callbackIntent = new Intent(appContext, UpdateInstallReceiver.class);
                 callbackIntent.setAction(UpdateInstallReceiver.ACTION_INSTALL_RESULT);
                 callbackIntent.setPackage(appContext.getPackageName());
+                callbackIntent.putExtra(UpdateInstallReceiver.EXTRA_INSTALL_INSTANCE_ID, instanceId);
+                callbackIntent.putExtra(UpdateInstallReceiver.EXTRA_INSTALL_TASK_GEN, taskId);
+                callbackIntent.putExtra(UpdateInstallReceiver.EXTRA_INSTALL_SESSION_ID, sessionId);
                 int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
                 if (Build.VERSION.SDK_INT >= 31) {
                     piFlags |= PendingIntent.FLAG_MUTABLE;
@@ -725,6 +960,7 @@ final class AppUpdater {
                 session = null;
             } catch (Throwable err) {
                 Log.w(TAG, "PackageInstaller commit failed", err);
+                clearActiveInstallIfMatches(taskId, sessionId);
                 if (session != null) {
                     try {
                         session.abandon();

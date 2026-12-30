@@ -204,27 +204,38 @@ export function buildReleasePayload({ release, manifest, sidecars, fallback, exi
 		platform.extras = extras;
 	}
 
+	function findFallbackSha256(fallbackPlatform, fileName) {
+		if (!fallbackPlatform || !fileName) return null;
+		const candidates = [
+			fallbackPlatform.primary,
+			...(Array.isArray(fallbackPlatform.extras) ? fallbackPlatform.extras : []),
+		];
+		const matched = candidates.find((entry) => entry && entry.file === fileName && entry.sha256);
+		return matched?.sha256 || null;
+	}
+
 	function resolveAsset(fileName, manifestEntry, { platformKey, slot, formatOverride, badge } = {}) {
 		if (!fileName) return null;
 		const resolvedPlatform = platformKey || manifestKeyFor(fileName);
 		const asset = assetByName.get(fileName);
+		const matchingManifest = manifestUrlMatchesFile(manifestEntry, fileName) ? manifestEntry : null;
 		const url =
 			asset?.browser_download_url ||
-			(manifestUrlMatchesFile(manifestEntry, fileName) ? manifestEntry.url.trim() : `${downloadBase}/${fileName}`);
+			(matchingManifest ? matchingManifest.url.trim() : `${downloadBase}/${fileName}`);
 		const sha256 =
 			sidecars.get(fileName) ||
-			manifestEntry?.sha256 ||
-			(fallbackMatchesVersion ? fallback.platforms[resolvedPlatform]?.primary?.sha256 : null) ||
+			matchingManifest?.sha256 ||
+			(fallbackMatchesVersion ? findFallbackSha256(fallback.platforms?.[resolvedPlatform], fileName) : null) ||
 			null;
 		const directMirrors = pickDirectMirrors(resolvedPlatform, slot || 'primary', fileName, fallback, existing);
 		return {
 			file: fileName,
 			url,
-			size: asset?.size ?? manifestEntry?.size ?? 0,
+			size: asset?.size ?? matchingManifest?.size ?? 0,
 			sha256,
 			format: formatOverride || formatFromFileName(fileName),
 			...(badge ? { badge } : {}),
-			...(manifestEntry?.signature ? { signature: manifestEntry.signature } : {}),
+			...(matchingManifest?.signature ? { signature: matchingManifest.signature } : {}),
 			directMirrors,
 		};
 	}
@@ -805,6 +816,166 @@ function runSelfTest() {
 	assert.ok(checkedInRelease, 'release.json must exist');
 	assertNoBrokenUrls(checkedInRelease);
 	assertNoBrokenUrls(fallback);
+
+	// Case 11: Same-version macOS arm64 ZIP-only release must never borrow DMG primary's SHA-256
+	const macArmDmgSha = '1'.repeat(64);
+	const macArmZipSha = '2'.repeat(64);
+	const macArmZipFile = `DeskMate-${fallback.tag}-macos-arm64.zip`;
+	const macArmDmgFile = `DeskMate-${fallback.tag}-macos-arm64.dmg`;
+	const macArmRelease = {
+		tag_name: fallback.tag,
+		assets: [
+			{
+				name: macArmZipFile,
+				browser_download_url: `https://github.com/SupremacySakura/desk-mate/releases/download/${fallback.tag}/${macArmZipFile}`,
+				size: 6100000,
+			},
+		],
+	};
+	const macArmManifest = {
+		version: fallback.version,
+		published_at: fallback.publishedAt,
+		release_url: fallback.downloadBase,
+		artifacts: {},
+	};
+
+	// Case 11A: fallback has only DMG in primary -> ZIP sha256 MUST be null
+	const macFallbackDmgOnly = structuredClone(fallback);
+	macFallbackDmgOnly.platforms['macos-arm64'].primary = {
+		file: macArmDmgFile,
+		url: `https://github.com/SupremacySakura/desk-mate/releases/download/${fallback.tag}/${macArmDmgFile}`,
+		size: 6200000,
+		sha256: macArmDmgSha,
+		format: 'DMG',
+		directMirrors: [],
+	};
+	macFallbackDmgOnly.platforms['macos-arm64'].extras = [];
+	const macZipOnlyNoFallbackMatch = buildReleasePayload({
+		release: macArmRelease,
+		manifest: macArmManifest,
+		sidecars: new Map(),
+		fallback: macFallbackDmgOnly,
+	});
+	assert.equal(macZipOnlyNoFallbackMatch.platforms['macos-arm64'].available, true);
+	assert.equal(macZipOnlyNoFallbackMatch.platforms['macos-arm64'].primary.file, macArmZipFile);
+	assert.equal(macZipOnlyNoFallbackMatch.platforms['macos-arm64'].primary.format, 'ZIP');
+	assert.equal(macZipOnlyNoFallbackMatch.platforms['macos-arm64'].primary.sha256, null);
+	assertNoBrokenUrls(macZipOnlyNoFallbackMatch);
+
+	// Case 11B: fallback has DMG in primary and ZIP in extras -> ZIP gets its exact SHA-256 from extras
+	const macFallbackWithExtraZip = structuredClone(macFallbackDmgOnly);
+	macFallbackWithExtraZip.platforms['macos-arm64'].extras = [
+		{
+			file: macArmZipFile,
+			url: `https://github.com/SupremacySakura/desk-mate/releases/download/${fallback.tag}/${macArmZipFile}`,
+			size: 6100000,
+			sha256: macArmZipSha,
+			format: 'ZIP（应用内自动更新包）',
+			directMirrors: [],
+		},
+	];
+	const macZipOnlyWithExtraMatch = buildReleasePayload({
+		release: macArmRelease,
+		manifest: macArmManifest,
+		sidecars: new Map(),
+		fallback: macFallbackWithExtraZip,
+	});
+	assert.equal(macZipOnlyWithExtraMatch.platforms['macos-arm64'].available, true);
+	assert.equal(macZipOnlyWithExtraMatch.platforms['macos-arm64'].primary.file, macArmZipFile);
+	assert.equal(macZipOnlyWithExtraMatch.platforms['macos-arm64'].primary.sha256, macArmZipSha);
+	assertNoBrokenUrls(macZipOnlyWithExtraMatch);
+
+	// Case 12: Same-version Windows x64 ZIP-only release must never borrow Setup EXE primary's SHA-256
+	const winSetupSha = '3'.repeat(64);
+	const winZipSha = '4'.repeat(64);
+	const winSetupFile = `DeskMate-${fallback.tag}-windows-x64-setup.exe`;
+	const winZipFile = `DeskMate-${fallback.tag}-windows-x64.zip`;
+	const winZipOnlyRelease = {
+		tag_name: fallback.tag,
+		assets: [
+			{
+				name: winZipFile,
+				browser_download_url: `https://github.com/SupremacySakura/desk-mate/releases/download/${fallback.tag}/${winZipFile}`,
+				size: 18700000,
+			},
+		],
+	};
+	const winEmptyManifest = {
+		version: fallback.version,
+		published_at: fallback.publishedAt,
+		release_url: fallback.downloadBase,
+		artifacts: {},
+	};
+
+	// Case 12A: fallback has only Setup EXE in primary -> ZIP sha256 MUST be null
+	const winFallbackSetupOnly = structuredClone(fallback);
+	winFallbackSetupOnly.platforms['windows-x64'].primary = {
+		file: winSetupFile,
+		url: `https://github.com/SupremacySakura/desk-mate/releases/download/${fallback.tag}/${winSetupFile}`,
+		size: 18500000,
+		sha256: winSetupSha,
+		format: 'EXE',
+		directMirrors: [],
+	};
+	winFallbackSetupOnly.platforms['windows-x64'].extras = [];
+	const winZipOnlyNoFallbackMatch = buildReleasePayload({
+		release: winZipOnlyRelease,
+		manifest: winEmptyManifest,
+		sidecars: new Map(),
+		fallback: winFallbackSetupOnly,
+	});
+	assert.equal(winZipOnlyNoFallbackMatch.platforms['windows-x64'].available, true);
+	assert.equal(winZipOnlyNoFallbackMatch.platforms['windows-x64'].primary.file, winZipFile);
+	assert.equal(winZipOnlyNoFallbackMatch.platforms['windows-x64'].primary.format, 'ZIP');
+	assert.equal(winZipOnlyNoFallbackMatch.platforms['windows-x64'].primary.sha256, null);
+	assertNoBrokenUrls(winZipOnlyNoFallbackMatch);
+
+	// Case 12B: fallback has Setup EXE in primary and ZIP in extras -> ZIP gets its exact SHA-256 from extras
+	const winFallbackWithExtraZip = structuredClone(winFallbackSetupOnly);
+	winFallbackWithExtraZip.platforms['windows-x64'].extras = [
+		{
+			file: winZipFile,
+			url: `https://github.com/SupremacySakura/desk-mate/releases/download/${fallback.tag}/${winZipFile}`,
+			size: 18700000,
+			sha256: winZipSha,
+			format: 'ZIP',
+			badge: '绿色便携版',
+			directMirrors: [],
+		},
+	];
+	const winZipOnlyWithExtraMatch = buildReleasePayload({
+		release: winZipOnlyRelease,
+		manifest: winEmptyManifest,
+		sidecars: new Map(),
+		fallback: winFallbackWithExtraZip,
+	});
+	assert.equal(winZipOnlyWithExtraMatch.platforms['windows-x64'].available, true);
+	assert.equal(winZipOnlyWithExtraMatch.platforms['windows-x64'].primary.file, winZipFile);
+	assert.equal(winZipOnlyWithExtraMatch.platforms['windows-x64'].primary.sha256, winZipSha);
+	assertNoBrokenUrls(winZipOnlyWithExtraMatch);
+
+	// Case 13: Non-matching manifest entry URL must not leak sha256 or signature to another filename
+	const winMismatchedManifest = buildReleasePayload({
+		release: winZipOnlyRelease,
+		manifest: {
+			...winEmptyManifest,
+			artifacts: {
+				'windows-x64': {
+					url: `http://insecure.example.com/${winZipFile}`,
+					sha256: '5'.repeat(64),
+					signature: 'wrong-sig',
+					size: 999,
+				},
+			},
+		},
+		sidecars: new Map(),
+		fallback: winFallbackSetupOnly,
+	});
+	assert.equal(winMismatchedManifest.platforms['windows-x64'].available, true);
+	assert.equal(winMismatchedManifest.platforms['windows-x64'].primary.file, winZipFile);
+	assert.equal(winMismatchedManifest.platforms['windows-x64'].primary.sha256, null);
+	assert.equal(winMismatchedManifest.platforms['windows-x64'].primary.signature, undefined);
+	assertNoBrokenUrls(winMismatchedManifest);
 
 	console.log('PASS sync-release-data self-test');
 }

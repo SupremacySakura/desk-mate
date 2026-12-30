@@ -42,12 +42,26 @@ final class MicSessionGate {
         final long sessionGen;
         final long hostRequestGen;
         final boolean remoteMuted;
+        final boolean localMuted;
+        final boolean effectiveMuted;
 
         HostSyncResult(HostAction action, long sessionGen, long hostRequestGen, boolean remoteMuted) {
+            this(action, sessionGen, hostRequestGen, remoteMuted, false, remoteMuted);
+        }
+
+        HostSyncResult(
+                HostAction action,
+                long sessionGen,
+                long hostRequestGen,
+                boolean remoteMuted,
+                boolean localMuted,
+                boolean effectiveMuted) {
             this.action = action;
             this.sessionGen = sessionGen;
             this.hostRequestGen = hostRequestGen;
             this.remoteMuted = remoteMuted;
+            this.localMuted = localMuted;
+            this.effectiveMuted = effectiveMuted;
         }
     }
 
@@ -64,6 +78,10 @@ final class MicSessionGate {
     private long activeSessionGen;
     private long activeHostRequestGen;
     private boolean localMuted;
+    private boolean userLocalMuted;
+    private long userLocalMutedSessionGen;
+    private long userLocalMutedHostRequestGen;
+    private boolean reconfigPaused;
 
     private boolean permissionPending;
     private long pendingPermissionLocalGen;
@@ -75,24 +93,60 @@ final class MicSessionGate {
             boolean liveHostRequested,
             boolean liveRemoteMuted,
             long controlSeq) {
-        if (!streaming || liveSessionGen <= 0L) {
-            final boolean shouldStop = captureActive || permissionPending || hostRequested;
+        return onHostSnapshot(
+            streaming, streaming, liveSessionGen, liveHostRequestGen,
+            liveHostRequested, liveRemoteMuted, controlSeq);
+    }
+
+    synchronized HostSyncResult onHostSnapshot(
+            boolean connected,
+            boolean streaming,
+            long liveSessionGen,
+            long liveHostRequestGen,
+            boolean liveHostRequested,
+            boolean liveRemoteMuted,
+            long controlSeq) {
+        if (!connected || !streaming || liveSessionGen <= 0L) {
+            final boolean isTransientReconfig = connected
+                && liveSessionGen > 0L
+                && liveHostRequested
+                && sessionGen > 0L
+                && liveSessionGen == sessionGen
+                && liveHostRequestGen == hostRequestGen
+                && hostRequested;
+            final boolean shouldStop = captureActive || permissionPending
+                || (!isTransientReconfig && hostRequested);
             invalidatePendingAndBumpLocalGen();
             sessionStreaming = false;
+            captureActive = false;
+            activeSessionGen = 0L;
+            activeHostRequestGen = 0L;
+            if (isTransientReconfig) {
+                final boolean preservedUserMute = isUserLocalMutedFor(sessionGen, hostRequestGen);
+                final boolean effectiveMuted = preservedUserMute || liveRemoteMuted;
+                reconfigPaused = true;
+                hostRemoteMuted = liveRemoteMuted;
+                localMuted = preservedUserMute;
+                lastControlSeq = controlSeq;
+                return new HostSyncResult(
+                    shouldStop ? HostAction.STOP_AND_CLEAR : HostAction.NONE,
+                    sessionGen, hostRequestGen, liveRemoteMuted, preservedUserMute, effectiveMuted);
+            }
+            reconfigPaused = false;
             sessionGen = 0L;
             hostRequestGen = 0L;
             hostRequested = false;
             hostRemoteMuted = false;
             lastControlSeq = controlSeq;
-            captureActive = false;
-            activeSessionGen = 0L;
-            activeHostRequestGen = 0L;
-            localMuted = false;
+            clearUserLocalMute();
             return new HostSyncResult(
                 shouldStop ? HostAction.STOP_AND_CLEAR : HostAction.NONE,
-                0L, 0L, false);
+                0L, 0L, false, false, false);
         }
 
+        final boolean wasStreaming = sessionStreaming;
+        final boolean wasReconfigPaused = reconfigPaused;
+        reconfigPaused = false;
         final boolean sessionChanged = (sessionGen != liveSessionGen);
         if (sessionChanged) {
             invalidatePendingAndBumpLocalGen();
@@ -102,11 +156,11 @@ final class MicSessionGate {
             hostRequestGen = 0L;
             hostRequested = false;
             hostRemoteMuted = false;
+            clearUserLocalMute();
             if (captureActive) {
                 captureActive = false;
                 activeSessionGen = 0L;
                 activeHostRequestGen = 0L;
-                localMuted = false;
                 if (!liveHostRequested) {
                     lastControlSeq = controlSeq;
                     hostRequestGen = liveHostRequestGen;
@@ -117,13 +171,18 @@ final class MicSessionGate {
             sessionStreaming = true;
         }
 
+        final boolean requestChanged = (liveHostRequestGen != hostRequestGen);
         final boolean stateChanged = sessionChanged
+            || ((!wasStreaming || wasReconfigPaused) && liveHostRequested)
             || controlSeq != lastControlSeq
-            || liveHostRequestGen != hostRequestGen
+            || requestChanged
             || liveHostRequested != hostRequested
             || liveRemoteMuted != hostRemoteMuted;
         if (!stateChanged) {
-            return new HostSyncResult(HostAction.NONE, sessionGen, hostRequestGen, hostRemoteMuted);
+            final boolean preservedUserMute = isUserLocalMutedFor(sessionGen, hostRequestGen);
+            return new HostSyncResult(
+                HostAction.NONE, sessionGen, hostRequestGen, hostRemoteMuted,
+                preservedUserMute, preservedUserMute || hostRemoteMuted);
         }
 
         lastControlSeq = controlSeq;
@@ -131,13 +190,17 @@ final class MicSessionGate {
         hostRequested = liveHostRequested;
         hostRemoteMuted = liveRemoteMuted;
 
+        if (requestChanged) {
+            clearUserLocalMute();
+        }
+
         if (!liveHostRequested) {
             final boolean shouldStop = captureActive || permissionPending;
             invalidatePendingAndBumpLocalGen();
             captureActive = false;
             activeSessionGen = 0L;
             activeHostRequestGen = 0L;
-            localMuted = false;
+            clearUserLocalMute();
             return new HostSyncResult(
                 shouldStop ? HostAction.STOP_AND_CLEAR : HostAction.NONE,
                 sessionGen, hostRequestGen, false);
@@ -152,23 +215,34 @@ final class MicSessionGate {
             captureActive = false;
             activeSessionGen = 0L;
             activeHostRequestGen = 0L;
-            localMuted = false;
+            final boolean preservedUserMute = isUserLocalMutedFor(sessionGen, hostRequestGen);
+            if (!preservedUserMute) {
+                clearUserLocalMute();
+            } else {
+                localMuted = true;
+            }
             return new HostSyncResult(
                 shouldStop ? HostAction.STOP_AND_CLEAR : HostAction.REJECT_BACKGROUND_START,
-                sessionGen, hostRequestGen, liveRemoteMuted);
+                sessionGen, hostRequestGen, liveRemoteMuted,
+                preservedUserMute, preservedUserMute || liveRemoteMuted);
         }
 
+        final boolean preservedUserMute = isUserLocalMutedFor(sessionGen, hostRequestGen);
+        final boolean effectiveMuted = preservedUserMute || liveRemoteMuted;
         if (captureActive
                 && activeSessionGen == sessionGen
                 && activeHostRequestGen == hostRequestGen) {
-            localMuted = liveRemoteMuted;
+            localMuted = effectiveMuted;
             return new HostSyncResult(
-                HostAction.UPDATE_MUTE, sessionGen, hostRequestGen, liveRemoteMuted);
+                HostAction.UPDATE_MUTE, sessionGen, hostRequestGen,
+                liveRemoteMuted, preservedUserMute, effectiveMuted);
         }
 
         invalidatePendingAndBumpLocalGen();
+        localMuted = preservedUserMute;
         return new HostSyncResult(
-            HostAction.START_OR_REQUEST_PERMISSION, sessionGen, hostRequestGen, liveRemoteMuted);
+            HostAction.START_OR_REQUEST_PERMISSION, sessionGen, hostRequestGen,
+            liveRemoteMuted, preservedUserMute, effectiveMuted);
     }
 
     synchronized PermissionToken beginPermissionRequest() {
@@ -211,10 +285,11 @@ final class MicSessionGate {
         }
         if (!granted) {
             invalidatePendingAndBumpLocalGen();
+            reconfigPaused = false;
             captureActive = false;
             activeSessionGen = 0L;
             activeHostRequestGen = 0L;
-            localMuted = false;
+            clearUserLocalMute();
             return PermissionDecision.REPORT_DENIED;
         }
         return PermissionDecision.START_CAPTURE;
@@ -236,10 +311,15 @@ final class MicSessionGate {
     }
 
     synchronized void onCaptureStarted(long startedSessionGen, long startedHostRequestGen, boolean muted) {
+        reconfigPaused = false;
         captureActive = true;
         activeSessionGen = startedSessionGen;
         activeHostRequestGen = startedHostRequestGen;
-        localMuted = muted;
+        final boolean preservedUserMute = isUserLocalMutedFor(startedSessionGen, startedHostRequestGen);
+        if (!preservedUserMute) {
+            clearUserLocalMute();
+        }
+        localMuted = muted || preservedUserMute;
         permissionPending = false;
         pendingPermissionLocalGen = 0L;
     }
@@ -248,17 +328,22 @@ final class MicSessionGate {
         captureActive = false;
         activeSessionGen = 0L;
         activeHostRequestGen = 0L;
-        localMuted = false;
+        if (!hasPreservedUserLocalMute()) {
+            clearUserLocalMute();
+        }
     }
 
     synchronized boolean onTrueBackground() {
         inForeground = false;
+        reconfigPaused = false;
         final boolean shouldStop = captureActive || permissionPending;
         invalidatePendingAndBumpLocalGen();
         captureActive = false;
         activeSessionGen = 0L;
         activeHostRequestGen = 0L;
-        localMuted = false;
+        if (!hasPreservedUserLocalMute()) {
+            clearUserLocalMute();
+        }
         return shouldStop;
     }
 
@@ -274,15 +359,46 @@ final class MicSessionGate {
             long liveHostRequestGen,
             boolean liveHostRequested,
             boolean liveRemoteMuted) {
+        return onForeground(
+            liveStreaming, liveStreaming, liveSessionGen,
+            liveHostRequestGen, liveHostRequested, liveRemoteMuted);
+    }
+
+    synchronized boolean onForeground(
+            boolean connected,
+            boolean liveStreaming,
+            long liveSessionGen,
+            long liveHostRequestGen,
+            boolean liveHostRequested,
+            boolean liveRemoteMuted) {
         inForeground = true;
-        if (!liveStreaming || liveSessionGen <= 0L) {
+        if (!connected || !liveStreaming || liveSessionGen <= 0L) {
+            final boolean isTransientReconfig = connected
+                && liveSessionGen > 0L
+                && liveHostRequested
+                && sessionGen > 0L
+                && liveSessionGen == sessionGen
+                && liveHostRequestGen == hostRequestGen
+                && hostRequested;
             sessionStreaming = false;
+            invalidatePendingAndBumpLocalGen();
+            if (isTransientReconfig) {
+                reconfigPaused = true;
+                hostRemoteMuted = liveRemoteMuted;
+                localMuted = isUserLocalMutedFor(sessionGen, hostRequestGen);
+                return false;
+            }
+            reconfigPaused = false;
             sessionGen = 0L;
             hostRequestGen = 0L;
             hostRequested = false;
             hostRemoteMuted = false;
-            invalidatePendingAndBumpLocalGen();
+            clearUserLocalMute();
             return false;
+        }
+        reconfigPaused = false;
+        if (sessionGen != liveSessionGen || hostRequestGen != liveHostRequestGen || !liveHostRequested) {
+            clearUserLocalMute();
         }
         sessionStreaming = true;
         sessionGen = liveSessionGen;
@@ -298,6 +414,7 @@ final class MicSessionGate {
                 && activeHostRequestGen == liveHostRequestGen) {
             return false;
         }
+        localMuted = isUserLocalMutedFor(sessionGen, hostRequestGen);
         invalidatePendingAndBumpLocalGen();
         return true;
     }
@@ -317,6 +434,7 @@ final class MicSessionGate {
     synchronized boolean onDisconnectOrStopService() {
         final boolean shouldStop = captureActive || permissionPending || hostRequested;
         invalidatePendingAndBumpLocalGen();
+        reconfigPaused = false;
         sessionStreaming = false;
         sessionGen = 0L;
         hostRequestGen = 0L;
@@ -326,7 +444,7 @@ final class MicSessionGate {
         captureActive = false;
         activeSessionGen = 0L;
         activeHostRequestGen = 0L;
-        localMuted = false;
+        clearUserLocalMute();
         return shouldStop;
     }
 
@@ -342,9 +460,22 @@ final class MicSessionGate {
         return localMuted;
     }
 
+    synchronized boolean effectiveMuted(long targetSessionGen, long targetHostRequestGen, boolean remoteMuted) {
+        return remoteMuted || isUserLocalMutedFor(targetSessionGen, targetHostRequestGen);
+    }
+
     synchronized void setLocalMuted(boolean muted) {
         if (captureActive) {
             localMuted = muted;
+            if (muted) {
+                userLocalMuted = true;
+                userLocalMutedSessionGen = activeSessionGen;
+                userLocalMutedHostRequestGen = activeHostRequestGen;
+            } else {
+                userLocalMuted = false;
+                userLocalMutedSessionGen = 0L;
+                userLocalMutedHostRequestGen = 0L;
+            }
         }
     }
 
@@ -362,6 +493,24 @@ final class MicSessionGate {
 
     synchronized long getLocalRequestGen() {
         return localRequestGen;
+    }
+
+    private boolean isUserLocalMutedFor(long targetSessionGen, long targetHostRequestGen) {
+        return userLocalMuted
+            && targetSessionGen > 0L
+            && userLocalMutedSessionGen == targetSessionGen
+            && userLocalMutedHostRequestGen == targetHostRequestGen;
+    }
+
+    private boolean hasPreservedUserLocalMute() {
+        return hostRequested && isUserLocalMutedFor(sessionGen, hostRequestGen);
+    }
+
+    private void clearUserLocalMute() {
+        localMuted = false;
+        userLocalMuted = false;
+        userLocalMutedSessionGen = 0L;
+        userLocalMutedHostRequestGen = 0L;
     }
 
     private void invalidatePendingAndBumpLocalGen() {

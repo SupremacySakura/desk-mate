@@ -384,6 +384,8 @@ pub struct AppState {
     pub usb_net_installed: bool,
     pub usb_net_enabled: bool,
     pub usb_net_routing_mode: UsbNetRoutingMode,
+    pub usb_net_config_persisted: bool,
+    pub usb_net_config_persist_error: String,
     pub auto_virtual_display: bool,
     pub default_position: DisplayPosition,
     pub window_snapback_enabled: bool,
@@ -528,6 +530,8 @@ impl AppState {
             usb_net_installed: false,
             usb_net_enabled: false,
             usb_net_routing_mode: UsbNetRoutingMode::CompanionOnly,
+            usb_net_config_persisted: true,
+            usb_net_config_persist_error: String::new(),
             auto_virtual_display: true,
             default_position: DisplayPosition::Right,
             window_snapback_enabled: true,
@@ -1177,6 +1181,8 @@ impl AppState {
             self.auto_switch_mic = snap.audio_mic.auto_switch_default_input_for_virtual_mic;
             self.usb_net_installed = snap.usb_net.installed;
             self.usb_net_enabled = snap.usb_net.enabled;
+            self.usb_net_config_persisted = snap.usb_net.config_persisted;
+            self.usb_net_config_persist_error = snap.usb_net.config_persist_error.clone();
             if let Some(mode) = UsbNetRoutingMode::from_host_id(&snap.usb_net.routing_mode) {
                 self.usb_net_routing_mode = mode;
             }

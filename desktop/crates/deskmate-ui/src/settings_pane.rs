@@ -26,6 +26,8 @@ use std::rc::Rc;
 pub const LAN_CLEAR_TRUSTED_SUCCESS_TOAST: &str = "已清空所有已信任无线设备";
 pub const LAN_CLEAR_TRUSTED_PERSIST_FAILED_TOAST: &str =
     "当前会话已断开信任，但写入磁盘失败，重启后可能恢复，请重试";
+pub const USB_NET_CONFIG_PERSIST_FAILED_FALLBACK: &str =
+    "配置已在当前会话生效，但写入磁盘失败（重启后台服务后将恢复旧配置），请重试";
 
 /// Updates UI state after executing `lan.clear_trusted` against the backend.
 /// Keeps `persist_failed` set when disk persistence fails so the retry button remains visible.
@@ -49,6 +51,21 @@ pub fn should_show_clear_lan_trusted_button(
     persist_failed: bool,
 ) -> bool {
     lan_trusted_count > 0 || persist_failed
+}
+
+pub fn should_show_usb_net_persist_retry(installed: bool, config_persisted: bool) -> bool {
+    installed && !config_persisted
+}
+
+pub fn usb_net_persist_error_message(error: &str) -> String {
+    let trimmed = error.trim();
+    if trimmed.is_empty() {
+        USB_NET_CONFIG_PERSIST_FAILED_FALLBACK.to_string()
+    } else if trimmed.contains("写入磁盘失败") {
+        trimmed.to_string()
+    } else {
+        format!("配置已在当前会话生效，但写入磁盘失败（重启后台服务后将恢复旧配置）：{trimmed}")
+    }
 }
 
 pub type JumpToSettingItemCallback =
@@ -959,11 +976,17 @@ fn render_connection_section(
             .into_any();
     }
 
+    let needs_persist_retry = should_show_usb_net_persist_retry(
+        state.usb_net_installed,
+        state.usb_net_config_persisted,
+    );
     let cmd_rndis = Rc::clone(&cmd);
     let cmd_inst = Rc::clone(&cmd);
     let cmd_uninst = Rc::clone(&cmd);
     let cmd_reconn = Rc::clone(&cmd);
+    let cmd_retry = Rc::clone(&cmd);
     let cmd_route = Rc::clone(&cmd);
+    let usb_net_persist_error = usb_net_persist_error_message(&state.usb_net_config_persist_error);
     cards
         .item(
             "connection.usb_net",
@@ -985,19 +1008,21 @@ fn render_connection_section(
                                 .child(row_title(p, "内置 USB 网络共享（DeskMateUsbNetHelper）"))
                                 .child(status_badge(
                                     p,
-                                    if state.usb_net_installed && state.usb_net_enabled {
+                                    if needs_persist_retry {
+                                        Tone::Warning
+                                    } else if state.usb_net_installed && state.usb_net_enabled {
                                         Tone::Positive
                                     } else {
                                         Tone::Neutral
                                     },
-                                    if state.usb_net_installed {
-                                        if state.usb_net_enabled {
-                                            "后台就绪"
-                                        } else {
-                                            "已暂停"
-                                        }
-                                    } else {
+                                    if !state.usb_net_installed {
                                         "未安装"
+                                    } else if needs_persist_retry {
+                                        "配置未保存"
+                                    } else if state.usb_net_enabled {
+                                        "后台就绪"
+                                    } else {
+                                        "已暂停"
                                     },
                                 )),
                         )
@@ -1022,6 +1047,43 @@ fn render_connection_section(
                             }),
                         ),
                 )
+                .when(needs_persist_retry, |el| {
+                    el.child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .rounded(Radii::TILE)
+                            .bg(p.warning_soft)
+                            .border_1()
+                            .border_color(p.warning_border)
+                            .child(
+                                flex_between(8.0, true)
+                                    .child(
+                                        flex_row(6.0)
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(glyph("warning", px(13.0), p.warning))
+                                            .child(
+                                                txt_plain_style(11.5, p.text2)
+                                                    .min_w_0()
+                                                    .child(usb_net_persist_error),
+                                            ),
+                                    )
+                                    .child(
+                                        secondary_button(
+                                            "usbnet-retry-persist",
+                                            p,
+                                            "重试保存",
+                                            state.reduced_motion,
+                                        )
+                                        .flex_shrink_0()
+                                        .on_click(move |_, _, _| {
+                                            cmd_retry("usb_net.retry_persist", "{}");
+                                        }),
+                                    ),
+                            ),
+                    )
+                })
                 .child(
                     flex_between(8.0, true)
                         .child(
@@ -2628,5 +2690,31 @@ mod tests {
             Some(LAN_CLEAR_TRUSTED_SUCCESS_TOAST)
         );
         assert!(!should_show_clear_lan_trusted_button(0, persist_failed.get()));
+    }
+
+    #[test]
+    fn usb_net_persist_retry_visibility_and_error_formatting() {
+        assert!(!should_show_usb_net_persist_retry(false, true));
+        assert!(!should_show_usb_net_persist_retry(false, false));
+        assert!(!should_show_usb_net_persist_retry(true, true));
+        assert!(should_show_usb_net_persist_retry(true, false));
+
+        assert_eq!(
+            usb_net_persist_error_message(""),
+            USB_NET_CONFIG_PERSIST_FAILED_FALLBACK
+        );
+        assert_eq!(
+            usb_net_persist_error_message("   "),
+            USB_NET_CONFIG_PERSIST_FAILED_FALLBACK
+        );
+        assert_eq!(
+            usb_net_persist_error_message("EACCES"),
+            "配置已在当前会话生效，但写入磁盘失败（重启后台服务后将恢复旧配置）：EACCES"
+        );
+        let already_wrapped = "配置已在当前会话生效，但写入磁盘失败（重启后台服务后将恢复旧配置）：Is a directory";
+        assert_eq!(
+            usb_net_persist_error_message(already_wrapped),
+            already_wrapped
+        );
     }
 }

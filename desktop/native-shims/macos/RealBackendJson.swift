@@ -319,6 +319,8 @@ enum RealBackendJson {
                 "installed": state.usbNet.installed,
                 "enabled": state.usbNet.enabled,
                 "routing_mode": state.usbNet.routingMode.rawValue,
+                "config_persisted": state.usbNet.configPersisted,
+                "config_persist_error": state.usbNet.configPersistError,
                 "status": state.usbNet.statusMessage,
                 "error": state.usbNet.lastError.map { $0 as Any } ?? NSNull(),
             ],

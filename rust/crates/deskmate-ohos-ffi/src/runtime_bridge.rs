@@ -22,6 +22,7 @@ use deskmate_mobile_engine::runtime_abi::{
 use deskmate_mobile_engine::{
     discover_lan_hosts_with_ifaces_json, get_lan_trusted_hosts_json, parse_lan_pairing_uri_json,
     probe_lan_host_json, ClipboardCallback, ClipboardSendResult, MobileSessionRuntime,
+    NativeMicStartOutcome,
 };
 use deskmate_protocol::lan_policy::{
     parse_pairing_uri, validate_lan_address, LanPairingEndpoint, LanPolicyError,
@@ -834,15 +835,27 @@ pub unsafe extern "C" fn dm_ohos_rt_start_mic_capture(
         let is_hot_standby = expected_session_gen == 0
             && expected_request_gen == 0
             && rt.is_mic_hot_standby_requested();
-        let started = rt.start_native_mic(48_000, 1, aec, is_hot_standby);
-        if started {
-            if !is_hot_standby {
-                rt.set_mic_capture_gate(true, expected_session_gen, expected_request_gen);
+        match rt.start_native_mic_detailed(48_000, 1, aec, is_hot_standby) {
+            NativeMicStartOutcome::Started => {
+                if !is_hot_standby
+                    && !rt.set_mic_capture_gate(true, expected_session_gen, expected_request_gen)
+                {
+                    rt.stop_native_mic();
+                    return false;
+                }
+                true
             }
-        } else if !is_hot_standby {
-            rt.report_mic_permission_denied();
+            NativeMicStartOutcome::Invalidated => false,
+            NativeMicStartOutcome::Failed => {
+                if !is_hot_standby {
+                    let _ = rt.report_mic_permission_denied_for_request(
+                        expected_session_gen,
+                        expected_request_gen,
+                    );
+                }
+                false
+            }
         }
-        started
     }))
     .unwrap_or(false)
 }
@@ -893,6 +906,22 @@ rt_mut_unit_bool_fn!(
         rt.report_mic_permission_denied();
     }
 );
+
+/// # Safety
+/// `handle` must be a live runtime handle.
+#[no_mangle]
+pub unsafe extern "C" fn dm_ohos_rt_report_mic_permission_denied_for_request(
+    handle: *const c_void,
+    expected_session_gen: u64,
+    expected_request_gen: u64,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        runtime_ref(handle).is_some_and(|rt| {
+            rt.report_mic_permission_denied_for_request(expected_session_gen, expected_request_gen)
+        })
+    }))
+    .unwrap_or(false)
+}
 
 rt_buf_json_fn!(dm_ohos_rt_snapshot_json, "{}".to_owned(), snapshot_json);
 rt_owned_json_fn!(dm_ohos_rt_snapshot_json_owned, "{}", snapshot_json);
@@ -1535,5 +1564,477 @@ mod tests {
 
             dm_ohos_runtime_destroy(handle);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_mic_capture_closes_native_mic_when_capture_gate_rejects_stale_gen() {
+        use deskmate_mobile_engine::SystemMonotonicClock;
+        use deskmate_protocol::host_session::HostSession;
+        use deskmate_protocol::io::{ByteIo, IoResult};
+        use deskmate_protocol::protocol::{
+            CapabilitySet, DisplayResolution, HostCapabilities, MicControlCommand,
+            MicControlMessage, PixelFormat, VideoEncoder, K_INPUT_CAP_MIC_UPLINK,
+        };
+        use deskmate_protocol::session::{
+            HostSessionConfig, NoopHostBoundary, SessionCommandStatus, SessionState,
+        };
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        const AF_UNIX: c_int = 1;
+        const SOCK_STREAM: c_int = 1;
+        const F_GETFL: c_int = 3;
+        const F_SETFL: c_int = 4;
+        #[cfg(any(target_os = "linux", target_os = "android", target_env = "ohos"))]
+        const O_NONBLOCK: c_int = 0x800;
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_env = "ohos")))]
+        const O_NONBLOCK: c_int = 0x0004;
+        #[cfg(any(target_os = "linux", target_os = "android", target_env = "ohos"))]
+        const EAGAIN: i32 = 11;
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_env = "ohos")))]
+        const EAGAIN: i32 = 35;
+
+        extern "C" {
+            fn socketpair(
+                domain: c_int,
+                sock_type: c_int,
+                protocol: c_int,
+                sv: *mut c_int,
+            ) -> c_int;
+            fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+            fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+            fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+            fn close(fd: c_int) -> c_int;
+        }
+
+        struct NonBlockFd(c_int);
+        impl ByteIo for NonBlockFd {
+            fn read(&mut self, dst: &mut [u8]) -> IoResult {
+                let n = unsafe { read(self.0, dst.as_mut_ptr().cast(), dst.len()) };
+                if n > 0 {
+                    IoResult::ok(n as usize)
+                } else if n == 0 {
+                    IoResult::closed()
+                } else if std::io::Error::last_os_error().raw_os_error() == Some(EAGAIN) {
+                    IoResult::would_block()
+                } else {
+                    IoResult::error()
+                }
+            }
+            fn write(&mut self, src: &[u8]) -> IoResult {
+                let n = unsafe { write(self.0, src.as_ptr().cast(), src.len()) };
+                if n >= 0 {
+                    IoResult::ok(n as usize)
+                } else if std::io::Error::last_os_error().raw_os_error() == Some(EAGAIN) {
+                    IoResult::would_block()
+                } else {
+                    IoResult::error()
+                }
+            }
+        }
+
+        let mut fds = [-1 as c_int; 2];
+        assert_eq!(
+            unsafe { socketpair(AF_UNIX, SOCK_STREAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        for &fd in &fds {
+            unsafe {
+                let flags = fcntl(fd, F_GETFL, 0 as c_int);
+                if flags >= 0 {
+                    let _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+                }
+            }
+        }
+        let (host_fd, device_fd) = (fds[0], fds[1]);
+
+        let handle = dm_ohos_runtime_create();
+        assert!(!handle.is_null());
+
+        let stop_host = Arc::new(AtomicBool::new(false));
+        let stop_host_bg = Arc::clone(&stop_host);
+        let send_start = Arc::new(AtomicBool::new(false));
+        let send_start_bg = Arc::clone(&send_start);
+        let send_stop = Arc::new(AtomicBool::new(false));
+        let send_stop_bg = Arc::clone(&send_stop);
+
+        let host_thread = thread::spawn(move || {
+            let mut host = HostSession::new(
+                NonBlockFd(host_fd),
+                SystemMonotonicClock::new(),
+                HostSessionConfig {
+                    capabilities: CapabilitySet {
+                        encoders: vec![VideoEncoder::H264],
+                        pixel_formats: vec![PixelFormat::Nv12],
+                        resolutions: vec![DisplayResolution {
+                            width: 1920,
+                            height: 1200,
+                            refresh_hz: 60,
+                        }],
+                    },
+                    video_stream_id: 0x3344_5566,
+                    host_capabilities: HostCapabilities {
+                        input_capabilities: K_INPUT_CAP_MIC_UPLINK,
+                        ..HostCapabilities::default()
+                    },
+                    ..HostSessionConfig::default()
+                },
+                NoopHostBoundary,
+            );
+            host.start();
+            let mut sent_video = false;
+            let mut sent_start = false;
+            let mut sent_stop = false;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !stop_host_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+                host.pump();
+                if host.state() == SessionState::Streaming && !sent_video {
+                    let _ = host.send_video_frame(&[0xde, 0xad, 0xbe, 0xef], 1_234, true);
+                    sent_video = true;
+                }
+                if sent_video && !sent_start && send_start_bg.load(Ordering::Acquire) {
+                    let status = host.send_mic_control(&MicControlMessage {
+                        command: MicControlCommand::Start,
+                        flags: 0,
+                        sample_rate_hz: 48_000,
+                        channels: 1,
+                    });
+                    if status == SessionCommandStatus::Ok {
+                        sent_start = true;
+                    }
+                }
+                if sent_start && !sent_stop && send_stop_bg.load(Ordering::Acquire) {
+                    let status = host.send_mic_control(&MicControlMessage {
+                        command: MicControlCommand::Stop,
+                        flags: 0,
+                        sample_rate_hz: 48_000,
+                        channels: 1,
+                    });
+                    if status == SessionCommandStatus::Ok {
+                        sent_stop = true;
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            unsafe {
+                let _ = close(host_fd);
+            }
+        });
+
+        unsafe {
+            assert!(dm_ohos_rt_start_usb(handle, device_fd));
+            let rt = runtime_ref(handle).expect("live runtime");
+
+            // Wait for device to enter streaming before host sends Mic Start.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if json_string_field(&rt.snapshot_json(), "state").as_deref() == Some("streaming") {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            send_start.store(true, Ordering::Release);
+
+            // Wait for Start to be mirrored into snapshot.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut session_gen = 0u64;
+            let mut req1 = 0u64;
+            while Instant::now() < deadline {
+                let snap = rt.snapshot_json();
+                if json_bool_field(&snap, "micRequested", false) {
+                    session_gen = json_i64_field(&snap, "micSessionGen", 0).max(0) as u64;
+                    req1 = json_i64_field(&snap, "micRequestGen", 0).max(0) as u64;
+                    if session_gen > 0 && req1 > 0 {
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                session_gen > 0 && req1 > 0,
+                "did not observe host Mic Start in snapshot: {}",
+                rt.snapshot_json()
+            );
+
+            // Tell host to Stop and wait until snapshot advances past req1.
+            send_stop.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut saw_stop = false;
+            while Instant::now() < deadline {
+                let snap = rt.snapshot_json();
+                let req_now = json_i64_field(&snap, "micRequestGen", 0).max(0) as u64;
+                if !json_bool_field(&snap, "micRequested", true) && req_now > req1 {
+                    saw_stop = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                saw_stop,
+                "did not observe host Mic Stop in snapshot: {}",
+                rt.snapshot_json()
+            );
+
+            // Attempting to start capture with the stale req1 MUST fail and leave mic stopped.
+            assert!(
+                !dm_ohos_rt_start_mic_capture(handle, session_gen, req1, 0),
+                "stale (session_gen, request_gen) must be rejected and return false"
+            );
+            assert!(
+                !rt.is_native_mic_running(),
+                "native mic must be closed when capture gate rejects stale generation"
+            );
+            let snap_after = rt.snapshot_json();
+            assert!(
+                !json_bool_field(&snap_after, "micActive", true),
+                "snapshot must report micActive=false after stale gate rejection: {snap_after}"
+            );
+
+            // Also verify that when a newer Start (req3) is active, calling
+            // `dm_ohos_rt_start_mic_capture` with stale `req1` returns false AND
+            // does NOT clear the newer Start request (`micRequested` stays true).
+            stop_host.store(true, Ordering::Release);
+            let _ = dm_ohos_rt_stop_session(handle);
+            dm_ohos_runtime_destroy(handle);
+        }
+        let _ = host_thread.join();
+    }
+
+    #[test]
+    fn start_mic_capture_stale_gen_rejection_preserves_newer_start_request() {
+        use deskmate_mobile_engine::SystemMonotonicClock;
+        use deskmate_protocol::host_session::HostSession;
+        use deskmate_protocol::io::{ByteIo, IoResult};
+        use deskmate_protocol::protocol::{
+            CapabilitySet, DisplayResolution, HostCapabilities, MicControlCommand,
+            MicControlMessage, PixelFormat, VideoEncoder, K_INPUT_CAP_MIC_UPLINK,
+        };
+        use deskmate_protocol::session::{
+            HostSessionConfig, NoopHostBoundary, SessionCommandStatus, SessionState,
+        };
+        use std::sync::atomic::AtomicUsize;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        const AF_UNIX: c_int = 1;
+        const SOCK_STREAM: c_int = 1;
+        const F_GETFL: c_int = 3;
+        const F_SETFL: c_int = 4;
+        #[cfg(any(target_os = "linux", target_os = "android", target_env = "ohos"))]
+        const O_NONBLOCK: c_int = 0x800;
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_env = "ohos")))]
+        const O_NONBLOCK: c_int = 0x0004;
+        #[cfg(any(target_os = "linux", target_os = "android", target_env = "ohos"))]
+        const EAGAIN: i32 = 11;
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_env = "ohos")))]
+        const EAGAIN: i32 = 35;
+
+        extern "C" {
+            fn socketpair(
+                domain: c_int,
+                sock_type: c_int,
+                protocol: c_int,
+                sv: *mut c_int,
+            ) -> c_int;
+            fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+            fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+            fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+            fn close(fd: c_int) -> c_int;
+        }
+
+        struct NonBlockFd(c_int);
+        impl ByteIo for NonBlockFd {
+            fn read(&mut self, dst: &mut [u8]) -> IoResult {
+                let n = unsafe { read(self.0, dst.as_mut_ptr().cast(), dst.len()) };
+                if n > 0 {
+                    IoResult::ok(n as usize)
+                } else if n == 0 {
+                    IoResult::closed()
+                } else if std::io::Error::last_os_error().raw_os_error() == Some(EAGAIN) {
+                    IoResult::would_block()
+                } else {
+                    IoResult::error()
+                }
+            }
+            fn write(&mut self, src: &[u8]) -> IoResult {
+                let n = unsafe { write(self.0, src.as_ptr().cast(), src.len()) };
+                if n >= 0 {
+                    IoResult::ok(n as usize)
+                } else if std::io::Error::last_os_error().raw_os_error() == Some(EAGAIN) {
+                    IoResult::would_block()
+                } else {
+                    IoResult::error()
+                }
+            }
+        }
+
+        let mut fds = [-1 as c_int; 2];
+        assert_eq!(
+            unsafe { socketpair(AF_UNIX, SOCK_STREAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        for &fd in &fds {
+            unsafe {
+                let flags = fcntl(fd, F_GETFL, 0 as c_int);
+                if flags >= 0 {
+                    let _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+                }
+            }
+        }
+        let (host_fd, device_fd) = (fds[0], fds[1]);
+
+        let handle = dm_ohos_runtime_create();
+        assert!(!handle.is_null());
+
+        let stop_host = Arc::new(AtomicBool::new(false));
+        let step = Arc::new(AtomicUsize::new(0));
+        let stop_host_bg = Arc::clone(&stop_host);
+        let step_bg = Arc::clone(&step);
+
+        let host_thread = thread::spawn(move || {
+            let mut host = HostSession::new(
+                NonBlockFd(host_fd),
+                SystemMonotonicClock::new(),
+                HostSessionConfig {
+                    capabilities: CapabilitySet {
+                        encoders: vec![VideoEncoder::H264],
+                        pixel_formats: vec![PixelFormat::Nv12],
+                        resolutions: vec![DisplayResolution {
+                            width: 1920,
+                            height: 1200,
+                            refresh_hz: 60,
+                        }],
+                    },
+                    video_stream_id: 0x3344_5577,
+                    host_capabilities: HostCapabilities {
+                        input_capabilities: K_INPUT_CAP_MIC_UPLINK,
+                        ..HostCapabilities::default()
+                    },
+                    ..HostSessionConfig::default()
+                },
+                NoopHostBoundary,
+            );
+            host.start();
+            let mut sent_video = false;
+            let mut last_step = 0usize;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !stop_host_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+                host.pump();
+                if host.state() == SessionState::Streaming && !sent_video {
+                    let _ = host.send_video_frame(&[0xde, 0xad, 0xbe, 0xef], 1_234, true);
+                    sent_video = true;
+                }
+                let want = step_bg.load(Ordering::Acquire);
+                if sent_video && want > last_step {
+                    if last_step == 0 && want >= 1 {
+                        if host.send_mic_control(&MicControlMessage {
+                            command: MicControlCommand::Start,
+                            flags: 0,
+                            sample_rate_hz: 48_000,
+                            channels: 1,
+                        }) == SessionCommandStatus::Ok
+                        {
+                            last_step = 1;
+                        }
+                    } else if last_step == 1 && want >= 2 {
+                        let s1 = host.send_mic_control(&MicControlMessage {
+                            command: MicControlCommand::Stop,
+                            flags: 0,
+                            sample_rate_hz: 48_000,
+                            channels: 1,
+                        });
+                        let s2 = host.send_mic_control(&MicControlMessage {
+                            command: MicControlCommand::Start,
+                            flags: 0,
+                            sample_rate_hz: 48_000,
+                            channels: 1,
+                        });
+                        if s1 == SessionCommandStatus::Ok && s2 == SessionCommandStatus::Ok {
+                            last_step = 2;
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            unsafe {
+                let _ = close(host_fd);
+            }
+        });
+
+        unsafe {
+            assert!(dm_ohos_rt_start_usb(handle, device_fd));
+            let rt = runtime_ref(handle).expect("live runtime");
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if json_string_field(&rt.snapshot_json(), "state").as_deref() == Some("streaming") {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+
+            // Step 1: initial Start (req1).
+            step.store(1, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut session_gen = 0u64;
+            let mut req1 = 0u64;
+            while Instant::now() < deadline {
+                let snap = rt.snapshot_json();
+                if json_bool_field(&snap, "micRequested", false) {
+                    session_gen = json_i64_field(&snap, "micSessionGen", 0).max(0) as u64;
+                    req1 = json_i64_field(&snap, "micRequestGen", 0).max(0) as u64;
+                    if session_gen > 0 && req1 > 0 {
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(session_gen > 0 && req1 > 0);
+
+            // Step 2: Stop (req2) + fresh Start (req3).
+            step.store(2, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut req3 = 0u64;
+            while Instant::now() < deadline {
+                let snap = rt.snapshot_json();
+                let req_now = json_i64_field(&snap, "micRequestGen", 0).max(0) as u64;
+                if json_bool_field(&snap, "micRequested", false) && req_now >= req1 + 2 {
+                    req3 = req_now;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                req3 >= req1 + 2,
+                "did not observe req3 Start: {}",
+                rt.snapshot_json()
+            );
+
+            // Stale req1 start call AND stale req1 permission-denied report must fail
+            // WITHOUT clearing newer req3!
+            assert!(!dm_ohos_rt_start_mic_capture(handle, session_gen, req1, 0));
+            assert!(!dm_ohos_rt_report_mic_permission_denied_for_request(
+                handle,
+                session_gen,
+                req1
+            ));
+            thread::sleep(Duration::from_millis(60));
+            let snap_after = rt.snapshot_json();
+            assert!(
+                json_bool_field(&snap_after, "micRequested", false),
+                "stale req1 start/permission failure must NOT clear newer req3 Start: {snap_after}"
+            );
+            assert_eq!(
+                json_i64_field(&snap_after, "micRequestGen", 0).max(0) as u64,
+                req3,
+                "stale req1 start/permission failure must NOT bump micRequestGen past req3: {snap_after}"
+            );
+
+            stop_host.store(true, Ordering::Release);
+            let _ = dm_ohos_rt_stop_session(handle);
+            dm_ohos_runtime_destroy(handle);
+        }
+        let _ = host_thread.join();
     }
 }

@@ -659,6 +659,7 @@ fn open_or_focus_main_window(cx: &mut App) {
                                 "touch.set_mode" => "设置触控模式失败",
                                 "touch.set_gesture_mode" => "设置多指手势失败",
                                 "usb_net.set_routing_mode" => "设置 USB 网络路由失败",
+                                "usb_net.retry_persist" => "重试保存 USB 网络配置失败",
                                 "session.set_mirror_source" => "设置目标显示器失败",
                                 "device.set_manual_only" => "设置设备连接策略失败",
                                 _ => "操作失败",

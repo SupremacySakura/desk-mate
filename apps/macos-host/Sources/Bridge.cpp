@@ -150,6 +150,18 @@ bool write_uplink_pcm_batch_if_owner(
   return true;
 }
 
+bool is_session_alive_for_deferred_mic_stop(
+    const deskmate::protocol::HostSession *session) noexcept {
+  if (session == nullptr || session->is_terminal()) {
+    return false;
+  }
+  const auto st = session->state();
+  return st != deskmate::protocol::SessionState::Idle &&
+         st != deskmate::protocol::SessionState::Stopping &&
+         st != deskmate::protocol::SessionState::Stopped &&
+         st != deskmate::protocol::SessionState::Failed;
+}
+
 void stop_other_active_mic_links_locked(
     DMBridge *bridge, std::uint64_t keep_link_id, std::uint32_t eff_rate,
     std::uint8_t eff_channels,
@@ -179,6 +191,8 @@ void stop_other_active_mic_links_locked(
       continue;
     }
     stopped_any_other = true;
+    bool stop_sent = false;
+    bool defer_stop = false;
     {
       std::lock_guard lock(other->session_mutex);
       if (other->session != nullptr) {
@@ -187,9 +201,16 @@ void stop_other_active_mic_links_locked(
         stop_msg.flags = 0;
         stop_msg.sample_rate_hz = eff_rate;
         stop_msg.channels = eff_channels;
-        (void)other->session->send_mic_control(stop_msg);
+        stop_sent = other->session->send_mic_control(stop_msg) ==
+                    deskmate::protocol::SessionCommandStatus::Ok;
+        if (!stop_sent &&
+            is_session_alive_for_deferred_mic_stop(other->session.get())) {
+          defer_stop = true;
+        }
       }
     }
+    other->mic_stop_pending.store(defer_stop && !stop_sent,
+                                  std::memory_order_release);
     store_link_mic_off_fields(*other);
     stopped_links_out.push_back(other);
   }
@@ -645,6 +666,7 @@ int32_t dm_bridge_send_mic_control_for_link(DMBridge *bridge, uint64_t link_id,
           std::lock_guard mic_lock(bridge->virtual_mic_mutex);
           activate_virtual_mic_owner_locked(bridge, link_id, my_gen);
         }
+        link->mic_stop_pending.store(false, std::memory_order_release);
         link->mic_owner_gen.store(my_gen, std::memory_order_release);
         link->mic_muted.store(false, std::memory_order_release);
         link->mic_permission_denied.store(false, std::memory_order_release);
@@ -674,6 +696,56 @@ int32_t dm_bridge_send_mic_control_for_link(DMBridge *bridge, uint64_t link_id,
     return result;
   }
 
+  // Stop always releases local ownership and silences the virtual mic
+  // immediately. Return codes:
+  //   0  -> Stop sent to device immediately
+  //   1  -> Stop deferred (session alive but non-Streaming; latched
+  //         mic_stop_pending to flush once session returns to Streaming)
+  //  -1  -> Stop could not be sent (session missing or terminal)
+  if (cmd == deskmate::protocol::MicControlCommand::Stop) {
+    int32_t result = -1;
+    bool sent_stop = false;
+    bool defer_stop = false;
+    {
+      std::lock_guard owner_lock(bridge->mic_owner_mutex);
+      {
+        std::lock_guard lock(link->session_mutex);
+        if (link->session != nullptr) {
+          deskmate::protocol::MicControlMessage msg{};
+          msg.command = cmd;
+          msg.flags = flags;
+          msg.sample_rate_hz = eff_rate;
+          msg.channels = eff_channels;
+          if (link->session->send_mic_control(msg) ==
+              deskmate::protocol::SessionCommandStatus::Ok) {
+            sent_stop = true;
+            result = 0;
+          } else if (is_session_alive_for_deferred_mic_stop(
+                         link->session.get())) {
+            defer_stop = true;
+            result = 1;
+          } else {
+            result = -1;
+          }
+        }
+      }
+      link->mic_stop_pending.store(defer_stop && !sent_stop,
+                                   std::memory_order_release);
+      store_link_mic_off_fields(*link);
+      if (bridge->active_mic_link_id.load(std::memory_order_acquire) ==
+          link_id) {
+        const std::uint64_t cleared_gen = ++bridge->mic_owner_gen;
+        bridge->active_mic_link_id.store(0ULL, std::memory_order_release);
+        std::lock_guard mic_lock(bridge->virtual_mic_mutex);
+        clear_virtual_mic_owner_and_silence_locked(bridge, cleared_gen);
+      }
+    }
+    if (sent_stop || defer_stop) {
+      signal_link_tx_wakeup(link);
+    }
+    return result;
+  }
+
   int32_t result = -1;
   {
     std::lock_guard owner_lock(bridge->mic_owner_mutex);
@@ -693,16 +765,7 @@ int32_t dm_bridge_send_mic_control_for_link(DMBridge *bridge, uint64_t link_id,
       }
     }
     if (result == 0) {
-      if (cmd == deskmate::protocol::MicControlCommand::Stop) {
-        store_link_mic_off_fields(*link);
-        if (bridge->active_mic_link_id.load(std::memory_order_acquire) ==
-            link_id) {
-          const std::uint64_t cleared_gen = ++bridge->mic_owner_gen;
-          bridge->active_mic_link_id.store(0ULL, std::memory_order_release);
-          std::lock_guard mic_lock(bridge->virtual_mic_mutex);
-          clear_virtual_mic_owner_and_silence_locked(bridge, cleared_gen);
-        }
-      } else if (cmd == deskmate::protocol::MicControlCommand::Mute) {
+      if (cmd == deskmate::protocol::MicControlCommand::Mute) {
         link->mic_muted.store(true, std::memory_order_release);
         link->mic_rms_level.store(0.0F, std::memory_order_release);
         if (bridge->active_mic_link_id.load(std::memory_order_acquire) ==
@@ -827,6 +890,7 @@ void dm_bridge_silence_virtual_mic(DMBridge *bridge) {
           link->mic_enabled.exchange(false, std::memory_order_acq_rel);
       if (was_enabled || link->link_id == prev_owner) {
         bool sent_stop = false;
+        bool defer_stop = false;
         {
           std::lock_guard lock(link->session_mutex);
           if (link->session != nullptr) {
@@ -837,8 +901,14 @@ void dm_bridge_silence_virtual_mic(DMBridge *bridge) {
             stop_msg.channels = 1U;
             sent_stop = link->session->send_mic_control(stop_msg) ==
                         deskmate::protocol::SessionCommandStatus::Ok;
+            if (!sent_stop &&
+                is_session_alive_for_deferred_mic_stop(link->session.get())) {
+              defer_stop = true;
+            }
           }
         }
+        link->mic_stop_pending.store(defer_stop && !sent_stop,
+                                     std::memory_order_release);
         if (sent_stop) {
           stopped_links.push_back(link);
         }

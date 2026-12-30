@@ -1597,6 +1597,10 @@ struct Index {
           }
           return;
         }
+        if (parsed.session === 'reconnecting') {
+          this.teardownNativeMicForReconnect(parsed.micActive === true);
+          return;
+        }
         if (parsed.hostOs !== undefined && parsed.hostOs.length > 0 && parsed.hostOs !== this.handshakeHostOs) {
           this.handshakeHostOs = parsed.hostOs;
         }
@@ -1640,6 +1644,9 @@ struct Index {
           }
         }
         return;
+      }
+      if (parsed.session === 'reconnecting') {
+        this.teardownNativeMicForReconnect(parsed.micActive === true);
       }
       this.updateTelemetry(parsed);
       if (this.lanSessionActive && parsed.lanError !== undefined && parsed.lanError.length > 0 && parsed.lanError !== this.lastLanErrorCode) {
@@ -2242,10 +2249,16 @@ struct Index {
     if (parsed.clientSupportsHdr10Display !== undefined) {
       this.clientSupportsHdr10Display = parsed.clientSupportsHdr10Display;
     }
-    this.micActive = parsed.micActive === true;
-    this.micMuted = parsed.micMuted === true;
-    this.micDriverUnavailable = parsed.micDriverUnavailable === true;
-    this.micHostAck = parsed.micHostAck === true;
+    if (parsed.session === 'reconnecting') {
+      this.micActive = false;
+      this.micMuted = false;
+      this.micHostAck = false;
+    } else {
+      this.micActive = parsed.micActive === true;
+      this.micMuted = parsed.micMuted === true;
+      this.micDriverUnavailable = parsed.micDriverUnavailable === true;
+      this.micHostAck = parsed.micHostAck === true;
+    }
     this.audioDownlinkActive = parsed.audioActive === true;
     this.evaluateMicGate(parsed);
     if (this.audioDownlinkActive && this.micActive && !this.micMuted && !this.micEchoHintShownThisSession) {
@@ -2496,6 +2509,25 @@ struct Index {
     }
   }
 
+  private teardownNativeMicForReconnect(micActiveFromSnapshot: boolean = false): void {
+    const hadMicState: boolean =
+      this.micActive ||
+      micActiveFromSnapshot ||
+      this.micHostAck ||
+      this.micGate.isPermissionRequestInFlight() ||
+      this.vibeMicStandbyRequested ||
+      this.vibeMicStandbyActive ||
+      this.vibeMicStandbyStartInFlight ||
+      this.vibeMicStandbyPausedForBackground;
+    this.micGate.onDisconnect();
+    if (hadMicState) {
+      this.teardownNativeMicForDisconnect();
+    }
+    this.micActive = false;
+    this.micMuted = false;
+    this.micHostAck = false;
+  }
+
   private evaluateMicGate(parsed: EngineSnapshot | undefined): void {
     if (parsed === undefined || this.isDisappeared) {
       return;
@@ -2573,7 +2605,7 @@ struct Index {
           latest.micSessionGen || 0,
           latest.micRequestGen || 0
         )) {
-          native.reportMicPermissionDenied();
+          native.reportMicPermissionDenied(token.sessionGen, token.requestGen);
         }
         return;
       }
@@ -2642,18 +2674,23 @@ struct Index {
             afterFail.micRequested === true &&
             (afterFail.micSessionGen || 0) === token.sessionGen &&
             (afterFail.micRequestGen || 0) === token.requestGen;
+          // Rust `dm_ohos_rt_start_mic_capture` already reports generation-scoped
+          // failure when the backend genuinely failed (and stays silent when the
+          // request was invalidated by Stop or a newer Start). Avoid duplicate reporting.
           if (stillCurrent) {
-            native.reportMicPermissionDenied();
             this.showToast('启动平板麦克风失败，请重试');
           }
           this.micActive = false;
           this.micMuted = false;
         }
       } else {
-        native.reportMicPermissionDenied();
+        const reported: boolean =
+          native.reportMicPermissionDenied(token.sessionGen, token.requestGen);
         this.micActive = false;
         this.micMuted = false;
-        this.showToast('未授予麦克风权限，已关闭平板麦克风');
+        if (reported) {
+          this.showToast('未授予麦克风权限，已关闭平板麦克风');
+        }
       }
     } catch (_err) {
       this.latestEngineJson = native.snapshotJson();
@@ -2666,7 +2703,7 @@ struct Index {
         latest.micSessionGen || 0,
         latest.micRequestGen || 0
       )) {
-        native.reportMicPermissionDenied();
+        native.reportMicPermissionDenied(token.sessionGen, token.requestGen);
       }
       this.micActive = false;
       this.micMuted = false;
@@ -3375,6 +3412,7 @@ struct Index {
 
   private handleDisconnectUsb(): void {
     if (this.lanSessionActive) {
+      this.teardownNativeMicForDisconnect();
       this.lanManager.stopLan();
       this.lanSessionActive = false;
       this.lanIsUsbIp = false;
@@ -3473,6 +3511,7 @@ struct Index {
     }
     this.keyboardReconnectState = 'reconnecting';
     this.keyboardReconnectAttempt = 0;
+    this.teardownNativeMicForReconnect();
     if (immediate) {
       this.bgKeepAliveSuppressedByCancel = false;
       this.runKeyboardReconnectStep();

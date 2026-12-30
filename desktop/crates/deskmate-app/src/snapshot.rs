@@ -340,14 +340,32 @@ impl Default for SnapshotLan {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SnapshotUsbNet {
     pub supported: bool,
     pub installed: bool,
     pub enabled: bool,
     pub routing_mode: String,
+    #[serde(default = "default_true")]
+    pub config_persisted: bool,
+    #[serde(default)]
+    pub config_persist_error: String,
     pub status: String,
+}
+
+impl Default for SnapshotUsbNet {
+    fn default() -> Self {
+        Self {
+            supported: false,
+            installed: false,
+            enabled: false,
+            routing_mode: String::new(),
+            config_persisted: true,
+            config_persist_error: String::new(),
+            status: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -509,6 +527,44 @@ mod tests {
         assert_eq!(snap.lan.firewall_fix_message, "正在更新防火墙规则");
         assert!(snap.audio_mic.virtual_mic_installed);
         assert!(snap.usb_net.installed);
+        assert!(snap.usb_net.config_persisted);
+        assert!(snap.usb_net.config_persist_error.is_empty());
+    }
+
+    #[test]
+    fn usb_net_config_persistence_fields_round_trip_and_default_persisted() {
+        let legacy = HostStateSnapshot::from_json(
+            r#"{
+                "schema_version": 2,
+                "platform": "windows",
+                "usb_net": { "supported": false, "installed": false, "enabled": false, "routing_mode": "auto" }
+            }"#,
+        )
+        .unwrap();
+        assert!(legacy.usb_net.config_persisted);
+        assert!(legacy.usb_net.config_persist_error.is_empty());
+
+        let unpersisted = HostStateSnapshot::from_json(
+            r#"{
+                "schema_version": 2,
+                "platform": "macos",
+                "usb_net": {
+                    "supported": true,
+                    "installed": true,
+                    "enabled": true,
+                    "routing_mode": "share_internet",
+                    "config_persisted": false,
+                    "config_persist_error": "EACCES: permission denied"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(unpersisted.usb_net.installed);
+        assert!(!unpersisted.usb_net.config_persisted);
+        assert_eq!(
+            unpersisted.usb_net.config_persist_error,
+            "EACCES: permission denied"
+        );
     }
 
     #[test]

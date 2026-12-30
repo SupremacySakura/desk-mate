@@ -47,6 +47,8 @@ struct UsbNetHelperState: Equatable {
     var busy = false
     var enabled = true
     var routingMode: UsbNetRoutingMode = .directOnly
+    var configPersisted = true
+    var configPersistError: String = ""
     var installedVersion: String = ""
     var installedBuild: Int = 0
     var activeInterfaces: [UsbNetInterfaceStatus] = []
@@ -67,6 +69,7 @@ enum UsbNetHelperError: LocalizedError {
     case cancelled
     case scriptFailed(String)
     case ipcUnavailable(String)
+    case configPersistFailed(message: String, state: UsbNetHelperState)
 
     var errorDescription: String? {
         switch self {
@@ -78,6 +81,13 @@ enum UsbNetHelperError: LocalizedError {
             return detail.isEmpty ? "执行内置 USB 网络共享组件安装命令失败。" : detail
         case .ipcUnavailable(let detail):
             return detail.isEmpty ? "无法连接内置 USB 网络共享后台服务。" : detail
+        case .configPersistFailed(let message, _):
+            if message.contains("写入磁盘失败") {
+                return message
+            }
+            return message.isEmpty
+                ? "配置已在当前会话生效，但写入磁盘失败（重启后台服务后将恢复旧配置），请重试。"
+                : "配置已在当前会话生效，但写入磁盘失败（重启后台服务后将恢复旧配置）：\(message)"
         }
     }
 }
@@ -89,6 +99,8 @@ private struct UsbNetIpcResponse: Decodable {
     let running: Bool?
     let enabled: Bool?
     let routingMode: String?
+    let configPersisted: Bool?
+    let configPersistError: String?
     let tetherKitConflict: Bool?
     let conflictProcess: String?
     let statusMessage: String?
@@ -483,13 +495,32 @@ final class UsbNetHelperClient {
         guard !respData.isEmpty else {
             return .failure(UsbNetHelperError.ipcUnavailable("empty IPC reply"))
         }
+        return decodeIpcResponse(respData)
+    }
+
+    static func decodeIpcResponse(_ respData: Data) -> Result<UsbNetHelperState, Error> {
         guard let decoded = try? JSONDecoder().decode(UsbNetIpcResponse.self, from: respData) else {
             return .failure(UsbNetHelperError.ipcUnavailable("invalid JSON reply"))
         }
-        guard decoded.ok else {
+        let hasSnapshot = decoded.version != nil ||
+            decoded.running != nil ||
+            decoded.enabled != nil ||
+            decoded.routingMode != nil ||
+            decoded.configPersisted != nil
+        if !decoded.ok {
+            if hasSnapshot && decoded.configPersisted == false {
+                let state = makeState(from: decoded)
+                let detail = !state.configPersistError.isEmpty
+                    ? state.configPersistError
+                    : (decoded.error ?? state.lastError ?? "")
+                return .failure(UsbNetHelperError.configPersistFailed(message: detail, state: state))
+            }
             return .failure(UsbNetHelperError.ipcUnavailable(decoded.error ?? "helper rejected command"))
         }
+        return .success(makeState(from: decoded))
+    }
 
+    private static func makeState(from decoded: UsbNetIpcResponse) -> UsbNetHelperState {
         var state = UsbNetHelperState()
         state.installed = true
         state.running = decoded.running ?? false
@@ -499,15 +530,21 @@ final class UsbNetHelperClient {
             (state.installedBuild != UsbNetHelperManager.expectedBuild)
         state.enabled = decoded.enabled ?? true
         state.routingMode = UsbNetRoutingMode(rawValue: decoded.routingMode ?? "") ?? .directOnly
+        state.configPersisted = decoded.configPersisted ?? true
+        state.configPersistError = decoded.configPersistError ?? ""
         state.activeInterfaces = decoded.activeInterfaces ?? []
         state.tetherKitConflict = decoded.tetherKitConflict ?? false
         state.conflictProcess = decoded.conflictProcess ?? ""
         state.statusMessage = decoded.statusMessage ?? ""
         if let err = decoded.lastError, !err.isEmpty {
             state.lastError = err
+        } else if !state.configPersisted {
+            state.lastError = state.configPersistError.isEmpty
+                ? "配置已在当前会话生效，但写入磁盘失败（重启后台服务后将恢复旧配置），请重试。"
+                : "配置已在当前会话生效，但写入磁盘失败（重启后台服务后将恢复旧配置）：\(state.configPersistError)"
         }
         state.rxBytes = decoded.rxBytes ?? 0
         state.txBytes = decoded.txBytes ?? 0
-        return .success(state)
+        return state
     }
 }

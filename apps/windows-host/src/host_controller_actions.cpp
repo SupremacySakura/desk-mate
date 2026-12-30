@@ -6,6 +6,8 @@
 #include <cctype>
 #include <chrono>
 #include <cstring>
+#include <limits>
+#include <new>
 #include <thread>
 
 #ifdef _WIN32
@@ -23,7 +25,11 @@ namespace {
 static_assert(sizeof(wchar_t) == sizeof(std::uint16_t));
 
 ClipboardWriteOps make_win32_clipboard_ops(
-    std::function<void()> before_empty, DWORD& out_last_error) {
+    std::function<void()> before_empty,
+    std::function<void(bool backup_restored,
+                       const std::vector<std::uint16_t>& backup_utf16)>
+        on_write_failed,
+    DWORD& out_last_error) {
   ClipboardWriteOps ops;
   ops.convert_to_utf16 = [&out_last_error](
                              const std::string& text,
@@ -50,18 +56,24 @@ ClipboardWriteOps make_win32_clipboard_ops(
   ops.prepare_global_mem = [&out_last_error](
                                const std::vector<std::uint16_t>& utf16) {
     if (utf16.empty() || utf16.back() != 0) {
-      out_last_error = ERROR_INVALID_PARAMETER;
+      if (out_last_error == 0) {
+        out_last_error = ERROR_INVALID_PARAMETER;
+      }
       return std::uintptr_t{0};
     }
     const std::size_t bytes = utf16.size() * sizeof(std::uint16_t);
     HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
     if (mem == nullptr) {
-      out_last_error = GetLastError();
+      if (out_last_error == 0) {
+        out_last_error = GetLastError();
+      }
       return std::uintptr_t{0};
     }
     void* ptr = GlobalLock(mem);
     if (ptr == nullptr) {
-      out_last_error = GetLastError();
+      if (out_last_error == 0) {
+        out_last_error = GetLastError();
+      }
       GlobalFree(mem);
       return std::uintptr_t{0};
     }
@@ -100,6 +112,7 @@ ClipboardWriteOps make_win32_clipboard_ops(
     }
     for (int attempt = 0; attempt < 5; ++attempt) {
       if (OpenClipboard(hwnd) != FALSE) {
+        out_last_error = 0;
         return true;
       }
       out_last_error = GetLastError();
@@ -109,7 +122,47 @@ ClipboardWriteOps make_win32_clipboard_ops(
     }
     return false;
   };
+  ops.snapshot_existing_utf16 = [](std::vector<std::uint16_t>& out_utf16) {
+    out_utf16.clear();
+    if (IsClipboardFormatAvailable(CF_UNICODETEXT) == FALSE) {
+      return false;
+    }
+    HANDLE handle = GetClipboardData(CF_UNICODETEXT);
+    if (handle == nullptr) {
+      return false;
+    }
+    const SIZE_T byte_size = GlobalSize(handle);
+    if (byte_size < sizeof(std::uint16_t)) {
+      return false;
+    }
+    const void* raw = GlobalLock(handle);
+    if (raw == nullptr) {
+      return false;
+    }
+    bool ok = false;
+    try {
+      const std::size_t max_chars = byte_size / sizeof(std::uint16_t);
+      const auto* wide = static_cast<const std::uint16_t*>(raw);
+      std::size_t len = 0;
+      while (len < max_chars && wide[len] != 0) {
+        ++len;
+      }
+      if (len < max_chars) {
+        out_utf16.assign(wide, wide + len + 1U);
+      } else {
+        out_utf16.assign(wide, wide + max_chars);
+        out_utf16.push_back(0);
+      }
+      ok = true;
+    } catch (const std::bad_alloc&) {
+      out_utf16.clear();
+      ok = false;
+    }
+    GlobalUnlock(handle);
+    return ok;
+  };
   ops.before_empty_clipboard = std::move(before_empty);
+  ops.on_write_failed = std::move(on_write_failed);
   ops.empty_clipboard = [&out_last_error]() {
     if (EmptyClipboard() != FALSE) {
       return true;
@@ -122,13 +175,27 @@ ClipboardWriteOps make_win32_clipboard_ops(
         nullptr) {
       return true;
     }
-    out_last_error = GetLastError();
+    if (out_last_error == 0) {
+      out_last_error = GetLastError();
+    }
     return false;
   };
   ops.close_clipboard = []() { CloseClipboard(); };
   return ops;
 }
 #endif
+
+bool is_session_alive_for_deferred_mic_stop(
+    const LinkSession* session) noexcept {
+  if (session == nullptr) {
+    return false;
+  }
+  const auto st = session->state();
+  return st != deskmate::protocol::SessionState::Idle &&
+         st != deskmate::protocol::SessionState::Stopping &&
+         st != deskmate::protocol::SessionState::Stopped &&
+         st != deskmate::protocol::SessionState::Failed;
+}
 
 }  // namespace
 
@@ -166,21 +233,21 @@ ClipboardWriteOutcome execute_clipboard_write_transaction(
       !ops.create_owner_window || !ops.destroy_owner_window ||
       !ops.open_clipboard || !ops.empty_clipboard || !ops.set_clipboard_data ||
       !ops.close_clipboard) {
-    return {false, "invalid_ops"};
+    return {false, "invalid_ops", true, false, false};
   }
 
   // Step 1: Convert UTF-8 to UTF-16 before touching the clipboard.
   std::vector<std::uint16_t> utf16;
   if (!ops.convert_to_utf16(utf8, utf16) || utf16.empty() ||
       utf16.back() != 0) {
-    return {false, "convert_utf16"};
+    return {false, "convert_utf16", true, false, false};
   }
 
   // Step 2: Allocate, lock, copy, and unlock global memory before touching the
   // clipboard so allocation failures never destroy existing clipboard contents.
   std::uintptr_t mem = ops.prepare_global_mem(utf16);
   if (mem == 0) {
-    return {false, "alloc_global_mem"};
+    return {false, "alloc_global_mem", true, false, false};
   }
 
   auto free_mem_if_owned = [&]() {
@@ -194,43 +261,87 @@ ClipboardWriteOutcome execute_clipboard_write_transaction(
   const std::uintptr_t owner_hwnd = ops.create_owner_window();
   if (owner_hwnd == 0) {
     free_mem_if_owned();
-    return {false, "create_owner_window"};
+    return {false, "create_owner_window", true, false, false};
   }
 
   // Step 4: Open clipboard associated with the valid owner window.
   if (!ops.open_clipboard(owner_hwnd)) {
     ops.destroy_owner_window(owner_hwnd);
     free_mem_if_owned();
-    return {false, "open_clipboard"};
+    return {false, "open_clipboard", true, false, false};
   }
 
-  // Step 5: Record loop-guard suppression right before mutating the clipboard
+  // Step 5: Snapshot existing CF_UNICODETEXT before EmptyClipboard() so a
+  // subsequent SetClipboardData() failure can restore previous text.
+  std::vector<std::uint16_t> backup_utf16;
+  bool has_backup = false;
+  if (ops.snapshot_existing_utf16) {
+    has_backup = ops.snapshot_existing_utf16(backup_utf16) &&
+                 !backup_utf16.empty() && backup_utf16.back() == 0;
+    if (!has_backup) {
+      backup_utf16.clear();
+    }
+  }
+
+  // Step 6: Record loop-guard suppression right before mutating the clipboard
   // so WM_CLIPBOARDUPDATE sees it immediately.
   if (ops.before_empty_clipboard) {
     ops.before_empty_clipboard();
   }
 
-  // Step 6: Clear and set clipboard data. Ownership of `mem` transfers to the
-  // OS only if SetClipboardData succeeds.
+  // Step 7: Clear and set clipboard data. Ownership of `mem` transfers to the
+  // OS only if SetClipboardData succeeds. If SetClipboardData fails after
+  // EmptyClipboard already cleared the clipboard, free the failed buffer and
+  // attempt to restore the previously snapshotted CF_UNICODETEXT while the
+  // clipboard is still open.
   const char* error_stage = nullptr;
+  bool original_preserved = true;
+  bool original_lost = false;
+  bool backup_restored = false;
   if (!ops.empty_clipboard()) {
     error_stage = "empty_clipboard";
+    original_preserved = true;
+    original_lost = false;
+    if (ops.on_write_failed) {
+      ops.on_write_failed(false, backup_utf16);
+    }
   } else if (!ops.set_clipboard_data(mem)) {
     error_stage = "set_clipboard_data";
+    free_mem_if_owned();
+    if (has_backup) {
+      std::uintptr_t backup_mem = ops.prepare_global_mem(backup_utf16);
+      if (backup_mem != 0) {
+        if (ops.set_clipboard_data(backup_mem)) {
+          backup_mem = 0;  // Ownership transferred to the OS.
+          backup_restored = true;
+        } else {
+          ops.free_global_mem(backup_mem);
+          backup_mem = 0;
+        }
+      }
+    }
+    original_preserved = backup_restored;
+    original_lost = !backup_restored;
+    if (ops.on_write_failed) {
+      ops.on_write_failed(backup_restored, backup_utf16);
+    }
   } else {
     mem = 0;
+    original_preserved = false;
+    original_lost = false;
   }
 
-  // Step 7: Always close clipboard before destroying owner window; free `mem`
-  // only if SetClipboardData did not take ownership.
+  // Step 8: Always close clipboard before destroying owner window; free `mem`
+  // only if SetClipboardData did not take ownership and it wasn't already freed.
   ops.close_clipboard();
   ops.destroy_owner_window(owner_hwnd);
   free_mem_if_owned();
 
   if (error_stage != nullptr) {
-    return {false, error_stage};
+    return {false, error_stage, original_preserved, original_lost,
+            backup_restored};
   }
-  return {true, nullptr};
+  return {true, nullptr, false, false, false};
 }
 
 namespace {
@@ -533,14 +644,45 @@ ClipboardWriteResult HostController::handle_remote_clipboard_text(
         clipboard_guard_.record_remote_write(utf8,
                                              monotonic_clipboard_now_ms());
       },
+      [this](bool backup_restored,
+             const std::vector<std::uint16_t>& backup_utf16) {
+        if (backup_restored && backup_utf16.size() > 1U &&
+            backup_utf16.size() - 1U <=
+                static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+          const int wide_len = static_cast<int>(backup_utf16.size() - 1U);
+          const int utf8_len = WideCharToMultiByte(
+              CP_UTF8, 0,
+              reinterpret_cast<const wchar_t*>(backup_utf16.data()), wide_len,
+              nullptr, 0, nullptr, nullptr);
+          if (utf8_len > 0) {
+            std::string restored_utf8(static_cast<std::size_t>(utf8_len), '\0');
+            const int written = WideCharToMultiByte(
+                CP_UTF8, 0,
+                reinterpret_cast<const wchar_t*>(backup_utf16.data()), wide_len,
+                restored_utf8.data(), utf8_len, nullptr, nullptr);
+            if (written > 0) {
+              restored_utf8.resize(static_cast<std::size_t>(written));
+              clipboard_guard_.record_remote_write(
+                  restored_utf8, monotonic_clipboard_now_ms());
+              return;
+            }
+          }
+        }
+        clipboard_guard_.reset();
+      },
       last_error);
   const auto outcome = execute_clipboard_write_transaction(utf8, ops);
   if (!outcome.ok) {
-    append_log(std::string("[clipboard] 写入剪贴板失败（阶段=") +
-               (outcome.error_stage != nullptr ? outcome.error_stage
-                                               : "unknown") +
-               "，错误码=" + std::to_string(last_error) +
-               "），已保留原有剪贴板内容");
+    const std::string stage =
+        outcome.error_stage != nullptr ? outcome.error_stage : "unknown";
+    const char* preservation_msg = outcome.backup_restored
+                                       ? "已恢复原有剪贴板文本"
+                                       : (outcome.original_preserved
+                                              ? "已保留原有剪贴板内容"
+                                              : "原有剪贴板内容可能已丢失");
+    append_log("[clipboard] 写入剪贴板失败（阶段=" + stage +
+               "，错误码=" + std::to_string(last_error) + "），" +
+               preservation_msg);
     return ClipboardWriteResult::Failed;
   }
   show_clipboard_toast("已同步移动设备剪贴板", false);
@@ -598,11 +740,31 @@ HostController::MicAcquireResult HostController::acquire_mic_ownership_for_link(
     result.skipped_silenced = true;
     return result;
   }
+  if (ch->session->state() != deskmate::protocol::SessionState::Streaming) {
+    ch->mic_enabled.store(false, std::memory_order_release);
+    ch->mic_muted.store(false, std::memory_order_release);
+    ch->mic_owner_gen.store(0, std::memory_order_release);
+    ch->mic_rms_level.store(0.0F, std::memory_order_release);
+    if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
+      active_mic_link_id_.store(0, std::memory_order_release);
+      ++mic_owner_gen_;
+      virtual_mic_.clear_owner_and_silence();
+      virtual_mic_.stop();
+    }
+    result.send_failed = true;
+    result.start_error = "当前会话未处于传输状态，无法开启麦克风";
+    return result;
+  }
 
   std::string start_err;
   if (!virtual_mic_.start(&start_err)) {
     ch->mic_enabled.store(false, std::memory_order_release);
     ch->mic_owner_gen.store(0, std::memory_order_release);
+    if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
+      active_mic_link_id_.store(0, std::memory_order_release);
+      ++mic_owner_gen_;
+      virtual_mic_.clear_owner_and_silence();
+    }
     result.start_error = std::move(start_err);
     return result;
   }
@@ -629,23 +791,51 @@ HostController::MicAcquireResult HostController::acquire_mic_ownership_for_link(
     if (previous->session != nullptr) {
       deskmate::protocol::MicControlMessage stop_prev{};
       stop_prev.command = deskmate::protocol::MicControlCommand::Stop;
-      (void)previous->session->send_mic_control(stop_prev);
+      if (previous->session->send_mic_control(stop_prev)) {
+        previous->mic_stop_pending.store(false, std::memory_order_release);
+      } else if (is_session_alive_for_deferred_mic_stop(
+                     previous->session.get())) {
+        previous->mic_stop_pending.store(true, std::memory_order_release);
+        result.preempted_stop_deferred = true;
+      } else {
+        previous->mic_stop_pending.store(false, std::memory_order_release);
+      }
+    } else {
+      previous->mic_stop_pending.store(false, std::memory_order_release);
     }
+    active_mic_link_id_.store(0, std::memory_order_release);
+    virtual_mic_.clear_owner_and_silence();
     result.preempted = previous;
+  }
+
+  if (!ch->session->send_mic_control(control_msg)) {
+    // Roll back cleanly so host ownership/UI state stays consistent with the
+    // device (which did not receive Start/Ack).
+    ch->mic_enabled.store(false, std::memory_order_release);
+    ch->mic_muted.store(false, std::memory_order_release);
+    ch->mic_owner_gen.store(0, std::memory_order_release);
+    ch->mic_rms_level.store(0.0F, std::memory_order_release);
+    active_mic_link_id_.store(0, std::memory_order_release);
+    ++mic_owner_gen_;
+    virtual_mic_.clear_owner_and_silence();
+    virtual_mic_.stop();
+    result.send_failed = true;
+    result.start_error = "发送麦克风控制指令失败（会话未就绪）";
+    return result;
   }
 
   const std::uint64_t new_gen = ++mic_owner_gen_;
   // Atomically switch writer owner/generation and purge any residual PCM from
-  // the previous owner before advertising the new owner or sending Start/Ack.
+  // the previous owner before advertising the new owner.
   virtual_mic_.set_owner_and_clear(ch->link_id, new_gen);
   active_mic_link_id_.store(ch->link_id, std::memory_order_release);
   result.generation = new_gen;
+  ch->mic_stop_pending.store(false, std::memory_order_release);
   ch->mic_owner_gen.store(new_gen, std::memory_order_release);
   ch->mic_muted.store(false, std::memory_order_release);
   ch->mic_permission_denied.store(false, std::memory_order_release);
   ch->mic_rms_level.store(0.0F, std::memory_order_release);
   ch->mic_enabled.store(true, std::memory_order_release);
-  (void)ch->session->send_mic_control(control_msg);
   result.active_device_name = virtual_mic_.active_device_name();
   result.acquired = true;
   return result;
@@ -663,6 +853,7 @@ void HostController::release_mic_ownership_for_link(
   ch->mic_muted.store(false, std::memory_order_release);
   ch->mic_owner_gen.store(0, std::memory_order_release);
   ch->mic_rms_level.store(0.0F, std::memory_order_release);
+  ch->mic_stop_pending.store(false, std::memory_order_release);
   if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
     active_mic_link_id_.store(0, std::memory_order_release);
     ++mic_owner_gen_;
@@ -671,6 +862,87 @@ void HostController::release_mic_ownership_for_link(
   } else if (ch_gen != 0) {
     (void)virtual_mic_.clear_owner_if_matches(ch->link_id, ch_gen);
   }
+}
+
+bool HostController::release_mic_ownership_and_send_stop(
+    const std::shared_ptr<LinkChannel>& ch, bool* stop_deferred_out) {
+  if (stop_deferred_out != nullptr) {
+    *stop_deferred_out = false;
+  }
+  if (ch == nullptr) {
+    return false;
+  }
+  std::lock_guard mic_lock(mic_owner_mutex_);
+  const std::uint64_t ch_gen =
+      ch->mic_owner_gen.load(std::memory_order_acquire);
+  // Always immediately stop local consumption and release local ownership.
+  ch->mic_enabled.store(false, std::memory_order_release);
+  ch->mic_muted.store(false, std::memory_order_release);
+  ch->mic_owner_gen.store(0, std::memory_order_release);
+  ch->mic_rms_level.store(0.0F, std::memory_order_release);
+  if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
+    active_mic_link_id_.store(0, std::memory_order_release);
+    ++mic_owner_gen_;
+    virtual_mic_.clear_owner_and_silence();
+    virtual_mic_.stop();
+  } else if (ch_gen != 0) {
+    (void)virtual_mic_.clear_owner_if_matches(ch->link_id, ch_gen);
+  }
+
+  if (ch->session == nullptr) {
+    ch->mic_stop_pending.store(false, std::memory_order_release);
+    return false;
+  }
+  deskmate::protocol::MicControlMessage stop_msg{};
+  stop_msg.command = deskmate::protocol::MicControlCommand::Stop;
+  if (ch->session->send_mic_control(stop_msg)) {
+    ch->mic_stop_pending.store(false, std::memory_order_release);
+    return true;
+  }
+  if (is_session_alive_for_deferred_mic_stop(ch->session.get())) {
+    ch->mic_stop_pending.store(true, std::memory_order_release);
+    if (stop_deferred_out != nullptr) {
+      *stop_deferred_out = true;
+    }
+    return false;
+  }
+  ch->mic_stop_pending.store(false, std::memory_order_release);
+  return false;
+}
+
+bool HostController::flush_pending_mic_stop_for_channel(
+    const std::shared_ptr<LinkChannel>& ch) {
+  if (ch == nullptr || !ch->mic_stop_pending.load(std::memory_order_acquire)) {
+    return false;
+  }
+  std::lock_guard mic_lock(mic_owner_mutex_);
+  if (!ch->mic_stop_pending.load(std::memory_order_acquire)) {
+    return false;
+  }
+  if (ch->mic_enabled.load(std::memory_order_acquire)) {
+    ch->mic_stop_pending.store(false, std::memory_order_release);
+    return false;
+  }
+  if (ch->session == nullptr) {
+    ch->mic_stop_pending.store(false, std::memory_order_release);
+    return false;
+  }
+  if (ch->session->state() != deskmate::protocol::SessionState::Streaming) {
+    if (!is_session_alive_for_deferred_mic_stop(ch->session.get())) {
+      ch->mic_stop_pending.store(false, std::memory_order_release);
+    }
+    return false;
+  }
+  deskmate::protocol::MicControlMessage stop_msg{};
+  stop_msg.command = deskmate::protocol::MicControlCommand::Stop;
+  if (ch->session->send_mic_control(stop_msg)) {
+    ch->mic_stop_pending.store(false, std::memory_order_release);
+    return true;
+  }
+  if (!is_session_alive_for_deferred_mic_stop(ch->session.get())) {
+    ch->mic_stop_pending.store(false, std::memory_order_release);
+  }
+  return false;
 }
 
 void HostController::clear_all_mic_ownership(bool reset_channels) {
@@ -686,6 +958,7 @@ void HostController::clear_all_mic_ownership(bool reset_channels) {
       ch->mic_enabled.store(false, std::memory_order_release);
       ch->mic_muted.store(false, std::memory_order_release);
       ch->mic_owner_gen.store(0, std::memory_order_release);
+      ch->mic_stop_pending.store(false, std::memory_order_release);
       ch->mic_rms_level.store(0.0F, std::memory_order_release);
     }
   }
@@ -753,16 +1026,23 @@ void HostController::toggle_link_mic(std::uint64_t link_id) {
   }
 
   if (currently_enabled) {
-    release_mic_ownership_for_link(target);
-    deskmate::protocol::MicControlMessage stop_msg{};
-    stop_msg.command = deskmate::protocol::MicControlCommand::Stop;
-    (void)target->session->send_mic_control(stop_msg);
+    bool stop_deferred = false;
+    const bool stop_sent =
+        release_mic_ownership_and_send_stop(target, &stop_deferred);
     {
       std::lock_guard wlock(target->wake_mutex);
       target->wakeup = true;
     }
     wake_channel(target);
-    append_log("[link " + std::to_string(link_id) + "] 已关闭设备麦克风");
+    if (stop_sent) {
+      append_log("[link " + std::to_string(link_id) + "] 已关闭设备麦克风");
+    } else if (stop_deferred) {
+      append_log("[link " + std::to_string(link_id) +
+                 "] 已停止本地麦克风采集；会话暂未就绪，将在恢复传输后补发停止指令");
+    } else {
+      append_log("[link " + std::to_string(link_id) +
+                 "] 已停止本地麦克风采集（停止指令未能送达，会话已结束或不可用）");
+    }
     return;
   }
 
@@ -793,13 +1073,21 @@ void HostController::toggle_link_mic(std::uint64_t link_id) {
       acq.preempted->wakeup = true;
     }
     wake_channel(acq.preempted);
+    if (acq.preempted_stop_deferred) {
+      append_log("[link " + std::to_string(acq.preempted->link_id) +
+                 "] 已被抢占并停止本地采集；会话暂未就绪，将在恢复传输后补发停止指令");
+    }
   }
   if (!acq.acquired) {
     show_clipboard_toast(
-        acq.start_error.empty() ? "启动 VB-Cable 虚拟麦克风失败"
+        acq.start_error.empty() ? (acq.send_failed
+                                       ? "发送麦克风开启指令失败（会话未就绪）"
+                                       : "启动 VB-Cable 虚拟麦克风失败")
                                 : acq.start_error,
         true);
-    append_log("[mic] 启动 VB-Cable 失败: " + acq.start_error);
+    append_log(std::string("[mic] ") +
+               (acq.send_failed ? "开启指令发送失败: " : "启动 VB-Cable 失败: ") +
+               acq.start_error);
     return;
   }
   if (is_mic_owner_current(link_id, acq.generation)) {

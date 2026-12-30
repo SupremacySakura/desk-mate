@@ -10,12 +10,12 @@ use std::sync::Arc;
 use deskmate_protocol::protocol::{
     decode_touch_bar_lyric_state, decode_touch_bar_media_art, decode_touch_bar_media_state,
     decode_touch_bar_spectrum, decode_touch_bar_subscribe, decode_touch_bar_system_state,
-    AudioCodec, AudioFrame, ColorProfileMessage, ColorProfileMode, ControlOpcode, DynamicRangeMode,
-    InputEvent, InputKind, MicControlCommand, MicControlMessage, PenInputEvent, PenPhase,
-    StreamQualityMessage, StreamQualityPreset, TouchBarArtFormat, TouchBarLyricStateMessage,
-    TouchBarMediaArtMessage, TouchBarMediaStateMessage, TouchBarSpectrumMessage,
-    TouchBarSystemStateMessage, WorkMode, K_AUDIO_FLAG_UPLINK_MIC, K_DEFAULT_MIC_CHANNELS,
-    K_DEFAULT_MIC_SAMPLE_RATE_HZ, K_INPUT_FLAG_FRAME_COMMIT, K_INPUT_FLAG_MULTI_TOUCH_FRAME,
+    is_multi_touch_frame_commit, is_multi_touch_frame_event, AudioCodec, AudioFrame,
+    ColorProfileMessage, ColorProfileMode, ControlOpcode, DynamicRangeMode, InputEvent, InputKind,
+    MicControlCommand, MicControlMessage, PenInputEvent, PenPhase, StreamQualityMessage,
+    StreamQualityPreset, TouchBarArtFormat, TouchBarLyricStateMessage, TouchBarMediaArtMessage,
+    TouchBarMediaStateMessage, TouchBarSpectrumMessage, TouchBarSystemStateMessage, WorkMode,
+    K_AUDIO_FLAG_UPLINK_MIC, K_DEFAULT_MIC_CHANNELS, K_DEFAULT_MIC_SAMPLE_RATE_HZ,
     K_MIC_CONTROL_FLAG_ACK, K_MIC_CONTROL_FLAG_DRIVER_UNAVAILABLE, K_TB_SPECTRUM_FLAG_SILENT,
 };
 use deskmate_protocol::session::ReceivedTouchBarMessage;
@@ -86,15 +86,15 @@ fn find_input_frame_end(queue: &VecDeque<(u64, InputEvent)>, start: usize) -> us
     if start >= queue.len() {
         return queue.len();
     }
-    if (queue[start].1.flags & K_INPUT_FLAG_MULTI_TOUCH_FRAME) == 0 {
+    if !is_multi_touch_frame_event(&queue[start].1) {
         return start + 1;
     }
     let mut idx = start;
     while idx < queue.len() {
-        if (queue[idx].1.flags & K_INPUT_FLAG_MULTI_TOUCH_FRAME) == 0 {
+        if !is_multi_touch_frame_event(&queue[idx].1) {
             return idx;
         }
-        if (queue[idx].1.flags & K_INPUT_FLAG_FRAME_COMMIT) != 0 {
+        if is_multi_touch_frame_commit(&queue[idx].1) {
             return idx + 1;
         }
         idx += 1;
@@ -988,7 +988,27 @@ impl MicOrchestrator {
     }
 
     pub fn enqueue_control(&mut self, msg: MicControlMessage) {
+        let _ = self.enqueue_control_for_request(msg, 0, 0);
+    }
+
+    /// Enqueues an outbound `MicControlMessage`, optionally gated to an expected
+    /// `(session_gen, request_gen)` pair. When either expected generation is non-zero,
+    /// stale reports whose request was already stopped or superseded by a newer Start
+    /// are rejected without mutating state or sending a control frame.
+    pub fn enqueue_control_for_request(
+        &mut self,
+        msg: MicControlMessage,
+        expected_session_gen: u64,
+        expected_request_gen: u64,
+    ) -> bool {
         let mut state = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if (expected_session_gen != 0 || expected_request_gen != 0)
+            && (!state.requested
+                || state.session_gen != expected_session_gen
+                || state.request_gen != expected_request_gen)
+        {
+            return false;
+        }
         if msg.command == MicControlCommand::StatusReport
             && (msg.flags & K_MIC_CONTROL_FLAG_ACK) == 0
         {
@@ -1005,6 +1025,7 @@ impl MicOrchestrator {
             self.stop_epoch.fetch_add(1, Ordering::AcqRel);
         }
         enqueue_mic_control_message_locked(&mut state, &self.ctx.has_pending_control, msg);
+        true
     }
 
     pub fn enqueue_uplink_pcm(
@@ -1068,6 +1089,9 @@ impl MicOrchestrator {
                 MicControlCommand::Start => {
                     state.requested = true;
                     self.remote_muted = false;
+                    self.driver_flags
+                        .driver_unavailable
+                        .store(false, Ordering::Release);
                     if !self.hot_standby {
                         state.muted = false;
                         state.rt.muted.store(false, Ordering::Release);
@@ -1487,5 +1511,105 @@ mod tests {
         assert!(mic.set_capture_gate(true, 3, req2, true));
         assert!(mic.enqueue_uplink_pcm(&[9, 10, 11, 12], K_DEFAULT_MIC_SAMPLE_RATE_HZ, 1, 0));
         assert_eq!(mic.drain_outbound_uplink(false).len(), 1);
+    }
+
+    #[test]
+    fn mic_orchestrator_start_clears_driver_unavailable_in_same_session() {
+        let mut mic = MicOrchestrator::new();
+        mic.set_session_gen(9);
+
+        // Initial Start -> DriverUnavailable latches flag and clears gate/requested.
+        mic.handle_inbound_control(MicControlMessage {
+            command: MicControlCommand::Start,
+            flags: 0,
+            sample_rate_hz: K_DEFAULT_MIC_SAMPLE_RATE_HZ,
+            channels: K_DEFAULT_MIC_CHANNELS,
+        });
+        let req1 = mic.telemetry().request_gen;
+        assert!(mic.set_capture_gate(true, 9, req1, true));
+
+        mic.handle_inbound_control(MicControlMessage {
+            command: MicControlCommand::StatusReport,
+            flags: K_MIC_CONTROL_FLAG_DRIVER_UNAVAILABLE,
+            sample_rate_hz: 0,
+            channels: 0,
+        });
+        let tel_unavail = mic.telemetry();
+        assert!(tel_unavail.driver_unavailable);
+        assert!(!tel_unavail.requested);
+        assert!(!tel_unavail.capture_active);
+
+        // After driver recovery, a fresh Start in the same session clears driver_unavailable.
+        mic.handle_inbound_control(MicControlMessage {
+            command: MicControlCommand::Start,
+            flags: 0,
+            sample_rate_hz: K_DEFAULT_MIC_SAMPLE_RATE_HZ,
+            channels: K_DEFAULT_MIC_CHANNELS,
+        });
+        let tel_restarted = mic.telemetry();
+        assert!(!tel_restarted.driver_unavailable);
+        assert!(tel_restarted.requested);
+        assert!(!tel_restarted.muted);
+        assert!(tel_restarted.request_gen > req1);
+
+        // Capture gate binds to the new generation and uplink PCM passes.
+        assert!(mic.set_capture_gate(true, 9, tel_restarted.request_gen, true));
+        assert!(mic.enqueue_uplink_pcm(&[21, 22, 23, 24], K_DEFAULT_MIC_SAMPLE_RATE_HZ, 1, 0));
+        assert_eq!(mic.drain_outbound_uplink(false).len(), 1);
+    }
+
+    #[test]
+    fn ordered_input_queue_does_not_treat_key_repeat_or_consumer_flags_as_multitouch() {
+        use deskmate_protocol::protocol::{
+            K_INPUT_FLAG_FRAME_COMMIT, K_INPUT_FLAG_MULTI_TOUCH_FRAME, K_KEY_FLAG_CONSUMER_PAGE,
+            K_KEY_FLAG_DOWN, K_KEY_FLAG_REPEAT,
+        };
+
+        let mut q = OrderedInputQueue::new();
+        // Fill queue with 256 keyboard repeat / consumer-page events sharing bits 0x0002 / 0x0004.
+        for i in 0..MAX_QUEUED_INPUT {
+            let flags = if i % 2 == 0 {
+                K_KEY_FLAG_DOWN | K_KEY_FLAG_REPEAT
+            } else {
+                K_KEY_FLAG_DOWN | K_KEY_FLAG_CONSUMER_PAGE
+            };
+            assert!(q.push_input(InputEvent {
+                kind: InputKind::Key,
+                flags,
+                keycode: 0x04 + (i as u32 % 20),
+                timestamp_us: 100 + i as u64,
+                ..InputEvent::default()
+            }));
+        }
+        // Push a 2-finger MT frame: must evict exactly 2 single key events (not wipe all 256 as one MT frame).
+        let mt_frame = [
+            InputEvent {
+                kind: InputKind::TouchDown,
+                pointer_id: 0,
+                flags: K_INPUT_FLAG_MULTI_TOUCH_FRAME,
+                timestamp_us: 5_000,
+                ..InputEvent::default()
+            },
+            InputEvent {
+                kind: InputKind::TouchMove,
+                pointer_id: 1,
+                flags: K_INPUT_FLAG_MULTI_TOUCH_FRAME | K_INPUT_FLAG_FRAME_COMMIT,
+                timestamp_us: 5_000,
+                ..InputEvent::default()
+            },
+        ];
+        assert_eq!(q.push_input_frame(&mt_frame), 2);
+        assert_eq!(
+            q.input_rejected(),
+            2,
+            "keyboard events with Repeat/Consumer flags must be evicted individually, not grouped as one MT frame"
+        );
+        let items = q.drain_ordered();
+        assert_eq!(items.len(), MAX_QUEUED_INPUT);
+        let key_count = items
+            .iter()
+            .filter(|item| matches!(item, OrderedInputItem::Input(ev) if ev.kind == InputKind::Key))
+            .count();
+        assert_eq!(key_count, MAX_QUEUED_INPUT - 2);
     }
 }

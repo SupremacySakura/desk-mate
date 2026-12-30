@@ -1360,8 +1360,13 @@ impl Session {
     }
 }
 
+const CONFIG_PERSIST_ERROR_PREFIX: &str =
+    "配置已在当前会话生效，但写入磁盘失败（重启后台服务后将恢复旧配置）：";
+
 struct ManagerState {
     config: HelperConfig,
+    config_persisted: bool,
+    config_persist_error: String,
     tether_kit_conflict: bool,
     conflict_process: String,
     status_message: String,
@@ -1372,6 +1377,17 @@ struct ManagerState {
 }
 
 impl ManagerState {
+    fn clear_transient_error(&mut self) {
+        if self.config_persisted {
+            self.last_error.clear();
+        } else if !self.config_persist_error.is_empty() {
+            self.last_error = format!(
+                "{}{}",
+                CONFIG_PERSIST_ERROR_PREFIX, self.config_persist_error
+            );
+        }
+    }
+
     fn refresh_status_summary(&mut self, running: bool) {
         if !running {
             self.status_message = "未启动".to_string();
@@ -1379,25 +1395,28 @@ impl ManagerState {
         }
         if self.tether_kit_conflict {
             self.status_message = format!("检测到第三方 {}，已避让", self.conflict_process);
-            return;
-        }
-        if !self.config.enabled {
+        } else if !self.config.enabled {
             self.status_message = "已暂停".to_string();
-            return;
-        }
-        if self.sessions.is_empty() {
+        } else if self.sessions.is_empty() {
             self.status_message = if self.last_error.is_empty() {
                 "等待 RNDIS 设备接入".to_string()
             } else {
                 self.last_error.clone()
             };
-            return;
+        } else {
+            let mode_label = match self.config.routing_mode {
+                RoutingMode::ShareInternet => "共享手机上网",
+                RoutingMode::DirectOnly => "仅副屏直连",
+            };
+            self.status_message = format!("已桥接 {} 台设备（{}）", self.sessions.len(), mode_label);
         }
-        let mode_label = match self.config.routing_mode {
-            RoutingMode::ShareInternet => "共享手机上网",
-            RoutingMode::DirectOnly => "仅副屏直连",
-        };
-        self.status_message = format!("已桥接 {} 台设备（{}）", self.sessions.len(), mode_label);
+        if !self.config_persisted
+            && !self.status_message.contains("未写入磁盘")
+            && !self.status_message.contains("写入磁盘失败")
+        {
+            self.status_message
+                .push_str("（配置未写入磁盘，重启后将恢复，请重试）");
+        }
     }
 }
 
@@ -1774,7 +1793,7 @@ impl Inner {
 
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.sessions.insert(key, session);
-            st.last_error.clear();
+            st.clear_transient_error();
             st.refresh_status_summary(self.running.load(Ordering::Acquire));
         }
     }
@@ -1840,7 +1859,7 @@ impl Inner {
                 if st.tether_kit_conflict {
                     st.tether_kit_conflict = false;
                     st.conflict_process.clear();
-                    st.last_error.clear();
+                    st.clear_transient_error();
                 }
                 let en = st.config.enabled;
                 st.refresh_status_summary(self.running.load(Ordering::Acquire));
@@ -1902,6 +1921,8 @@ impl UsbRndisManager {
             running: AtomicBool::new(false),
             state: Mutex::new(ManagerState {
                 config,
+                config_persisted: true,
+                config_persist_error: String::new(),
                 tether_kit_conflict: false,
                 conflict_process: String::new(),
                 status_message: "未启动".to_string(),
@@ -2007,6 +2028,8 @@ impl HelperIpcHandlers for ManagerHandlers {
                 running: self.inner.running.load(Ordering::Acquire),
                 enabled: st.config.enabled,
                 routing_mode: st.config.routing_mode,
+                config_persisted: st.config_persisted,
+                config_persist_error: st.config_persist_error.clone(),
                 tether_kit_conflict: st.tether_kit_conflict,
                 conflict_process: st.conflict_process.clone(),
                 status_message: st.status_message.clone(),
@@ -2031,7 +2054,20 @@ impl HelperIpcHandlers for ManagerHandlers {
         let current: Vec<Arc<Session>> = {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             st.config = next_config;
-            let _ = save_helper_config(&self.inner.config_path, next_config);
+            match save_helper_config(&self.inner.config_path, next_config) {
+                Ok(()) => {
+                    st.config_persisted = true;
+                    st.config_persist_error.clear();
+                    if st.last_error.starts_with(CONFIG_PERSIST_ERROR_PREFIX) {
+                        st.last_error.clear();
+                    }
+                }
+                Err(err) => {
+                    st.config_persisted = false;
+                    st.last_error = format!("{}{}", CONFIG_PERSIST_ERROR_PREFIX, err);
+                    st.config_persist_error = err;
+                }
+            }
             let list: Vec<Arc<Session>> = st.sessions.values().cloned().collect();
             st.refresh_status_summary(self.inner.running.load(Ordering::Acquire));
             list
@@ -2240,5 +2276,83 @@ mod tests {
         );
         assert!(res2.is_err());
         assert_eq!(no_dev_calls, 1);
+    }
+
+    #[test]
+    fn set_config_tracks_persistence_failure_and_recovers_on_same_config_retry() {
+        let dir = format!(
+            "/tmp/deskmate-usbnet-manager-persist-test-{}",
+            crate::sys::current_pid()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = format!("{}/config.json", dir);
+        let tmp_path = format!("{}.tmp", cfg_path);
+        let managed_path = format!("{}/managed_interfaces.txt", dir);
+
+        // Replace config path with a directory so rename fails even as root.
+        std::fs::create_dir_all(&cfg_path).unwrap();
+
+        let manager = UsbRndisManager::new(cfg_path.clone(), managed_path, true);
+        manager.inner.running.store(true, Ordering::Release);
+        let handlers = manager.handlers();
+
+        let initial = handlers.get_status();
+        assert!(initial.config_persisted);
+        assert!(initial.config_persist_error.is_empty());
+
+        let desired = HelperConfig {
+            enabled: false,
+            routing_mode: RoutingMode::ShareInternet,
+        };
+        let failed = handlers.set_config(desired);
+        // Applied in memory for current session, but persistence failure is surfaced.
+        assert!(!failed.enabled);
+        assert_eq!(failed.routing_mode, RoutingMode::ShareInternet);
+        assert!(!failed.config_persisted);
+        assert!(!failed.config_persist_error.is_empty());
+        assert!(failed.last_error.contains("写入磁盘失败"));
+        assert!(failed.status_message.contains("未写入磁盘"));
+        assert!(std::fs::symlink_metadata(&tmp_path).is_err());
+
+        // IPC dispatch reports ok=false with snapshot fields intact for set_config,
+        // and ok=true with configPersisted=false for status.
+        let status_json = crate::ipc::dispatch_command("{\"cmd\":\"status\"}\n", handlers.as_ref());
+        assert!(status_json.contains("\"ok\":true"));
+        assert!(status_json.contains("\"configPersisted\":false"));
+        let retry_fail_json = crate::ipc::dispatch_command(
+            "{\"cmd\":\"set_config\",\"enabled\":false,\"routingMode\":\"share_internet\"}\n",
+            handlers.as_ref(),
+        );
+        assert!(retry_fail_json.contains("\"ok\":false"));
+        assert!(retry_fail_json.contains("\"configPersisted\":false"));
+        assert!(retry_fail_json.contains("\"enabled\":false"));
+        assert!(retry_fail_json.contains("\"routingMode\":\"share_internet\""));
+
+        // Transient error cleanup must not hide an active persistence failure.
+        {
+            let mut st = manager.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.clear_transient_error();
+            assert!(st.last_error.contains("写入磁盘失败"));
+        }
+
+        // Restore writability and retry set_config with the exact same config.
+        std::fs::remove_dir_all(&cfg_path).unwrap();
+        let retry_ok_json = crate::ipc::dispatch_command(
+            "{\"cmd\":\"set_config\",\"enabled\":false,\"routingMode\":\"share_internet\"}\n",
+            handlers.as_ref(),
+        );
+        assert!(retry_ok_json.contains("\"ok\":true"));
+        assert!(retry_ok_json.contains("\"configPersisted\":true"));
+        assert!(retry_ok_json.contains("\"configPersistError\":\"\""));
+
+        let recovered = handlers.get_status();
+        assert!(recovered.config_persisted);
+        assert!(recovered.config_persist_error.is_empty());
+        assert!(recovered.last_error.is_empty());
+        assert!(!recovered.status_message.contains("未写入磁盘"));
+        assert_eq!(load_helper_config(&cfg_path), desired);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

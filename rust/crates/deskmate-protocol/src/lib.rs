@@ -33,6 +33,7 @@ pub use lifecycle::{
     SurfaceReferenceOps,
 };
 pub use message_stream::{MessageStreamDecoder, StreamDecoderConfig, StreamEvent, StreamEventKind};
+pub use protocol::{is_multi_touch_frame_commit, is_multi_touch_frame_event, is_touch_input_kind};
 pub use recovery::{
     decode_recovery_id, encode_recovery_id, DeviceRecoveryConfig, DeviceRecoveryGate,
     RecoveryFrameAction, K_RECOVERY_RETRY_NS,

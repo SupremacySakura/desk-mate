@@ -150,6 +150,17 @@ struct HostControllerDisplayTestAccess {
     controller.release_mic_ownership_for_link(ch);
   }
 
+  static bool release_mic_and_send_stop(HostController& controller,
+                                        const std::shared_ptr<Channel>& ch,
+                                        bool* stop_deferred_out = nullptr) {
+    return controller.release_mic_ownership_and_send_stop(ch, stop_deferred_out);
+  }
+
+  static bool flush_pending_mic_stop(HostController& controller,
+                                     const std::shared_ptr<Channel>& ch) {
+    return controller.flush_pending_mic_stop_for_channel(ch);
+  }
+
   static std::uint64_t active_mic_link_id(const HostController& controller) {
     return controller.active_mic_link_id_.load(std::memory_order_acquire);
   }
@@ -17941,6 +17952,15 @@ void test_p1_07_clipboard_write_transaction_safety() {
     std::uintptr_t last_set_mem{0};
     std::uintptr_t last_free_mem{0};
     std::uintptr_t last_destroy_hwnd{0};
+    std::uintptr_t next_mem{0xBEEF};
+    std::vector<std::uintptr_t> freed_mems;
+    std::vector<std::uint16_t> backup_text_utf16;
+    std::vector<std::uint16_t> last_failed_backup_utf16;
+    bool has_backup_text{true};
+    bool fail_backup_alloc{false};
+    bool fail_backup_set{false};
+    bool on_write_failed_called{false};
+    bool on_write_failed_backup_restored{false};
     int alloc_count{0};
     int free_count{0};
     int create_owner_count{0};
@@ -17949,6 +17969,7 @@ void test_p1_07_clipboard_write_transaction_safety() {
     int close_count{0};
     int empty_count{0};
     int set_count{0};
+    int snapshot_count{0};
     bool fail_convert{false};
     bool fail_alloc{false};
     bool fail_create_owner{false};
@@ -17970,16 +17991,22 @@ void test_p1_07_clipboard_write_transaction_safety() {
         out.push_back(0);
         return true;
       };
-      ops.prepare_global_mem = [this](const std::vector<std::uint16_t>&) {
+      ops.prepare_global_mem = [this](const std::vector<std::uint16_t>& utf16) {
         trace.push_back("alloc");
         ++alloc_count;
-        if (fail_alloc) {
+        const bool is_backup = (alloc_count > 1);
+        if (fail_alloc || (is_backup && fail_backup_alloc)) {
           return std::uintptr_t{0};
         }
-        return std::uintptr_t{0xBEEF};
+        if (is_backup) {
+          backup_text_utf16 = utf16;
+          return std::uintptr_t{0xCAFE0001};
+        }
+        return next_mem;
       };
       ops.free_global_mem = [this](std::uintptr_t mem) {
         last_free_mem = mem;
+        freed_mems.push_back(mem);
         trace.push_back("free");
         ++free_count;
       };
@@ -18005,9 +18032,30 @@ void test_p1_07_clipboard_write_transaction_safety() {
         }
         return hwnd != 0;
       };
+      ops.snapshot_existing_utf16 = [this](std::vector<std::uint16_t>& out) {
+        trace.push_back("snapshot");
+        ++snapshot_count;
+        if (!has_backup_text) {
+          return false;
+        }
+        out.clear();
+        for (unsigned char c : contents) {
+          out.push_back(static_cast<std::uint16_t>(c));
+        }
+        out.push_back(0);
+        return true;
+      };
       ops.before_empty_clipboard = [this]() {
         trace.push_back("before_empty");
       };
+      ops.on_write_failed =
+          [this](bool backup_restored,
+                 const std::vector<std::uint16_t>& backup_utf16) {
+            trace.push_back("on_write_failed");
+            on_write_failed_called = true;
+            on_write_failed_backup_restored = backup_restored;
+            last_failed_backup_utf16 = backup_utf16;
+          };
       ops.empty_clipboard = [this]() {
         trace.push_back("empty");
         ++empty_count;
@@ -18021,6 +18069,20 @@ void test_p1_07_clipboard_write_transaction_safety() {
         last_set_mem = mem;
         trace.push_back("set");
         ++set_count;
+        if (mem == 0xCAFE0001) {
+          if (fail_backup_set) {
+            return false;
+          }
+          std::string restored;
+          for (std::uint16_t ch : backup_text_utf16) {
+            if (ch == 0) {
+              break;
+            }
+            restored.push_back(static_cast<char>(ch));
+          }
+          contents = std::move(restored);
+          return true;
+        }
         if (fail_set) {
           return false;
         }
@@ -18044,6 +18106,9 @@ void test_p1_07_clipboard_write_transaction_safety() {
         execute_clipboard_write_transaction("new-remote-text", st.make_ops());
     CHECK(res.ok);
     CHECK(res.error_stage == nullptr);
+    CHECK(!res.original_lost);
+    CHECK(!res.backup_restored);
+    CHECK(!st.on_write_failed_called);
     CHECK(st.contents == "new-remote-text");
     CHECK(st.last_open_hwnd == 0xCAFE);
     CHECK(st.last_set_mem == 0xBEEF);
@@ -18054,7 +18119,7 @@ void test_p1_07_clipboard_write_transaction_safety() {
     CHECK(st.create_owner_count == 1);
     CHECK(st.destroy_owner_count == 1);
     const std::vector<std::string> expected{
-        "convert", "alloc", "create_owner", "open",
+        "convert", "alloc", "create_owner", "open", "snapshot",
         "before_empty", "empty", "set", "close", "destroy_owner"};
     CHECK(st.trace == expected);
   }
@@ -18067,6 +18132,9 @@ void test_p1_07_clipboard_write_transaction_safety() {
         execute_clipboard_write_transaction("bad", st.make_ops());
     CHECK(!res.ok);
     CHECK(std::string_view(res.error_stage) == "convert_utf16");
+    CHECK(res.original_preserved);
+    CHECK(!res.original_lost);
+    CHECK(!res.backup_restored);
     CHECK(st.contents == "previous-user-text");
     CHECK(st.alloc_count == 0);
     CHECK(st.open_count == 0);
@@ -18083,6 +18151,9 @@ void test_p1_07_clipboard_write_transaction_safety() {
         execute_clipboard_write_transaction("hello", st.make_ops());
     CHECK(!res.ok);
     CHECK(std::string_view(res.error_stage) == "alloc_global_mem");
+    CHECK(res.original_preserved);
+    CHECK(!res.original_lost);
+    CHECK(!res.backup_restored);
     CHECK(st.contents == "previous-user-text");
     CHECK(st.open_count == 0);
     CHECK(st.empty_count == 0);
@@ -18099,6 +18170,9 @@ void test_p1_07_clipboard_write_transaction_safety() {
         execute_clipboard_write_transaction("hello", st.make_ops());
     CHECK(!res.ok);
     CHECK(std::string_view(res.error_stage) == "create_owner_window");
+    CHECK(res.original_preserved);
+    CHECK(!res.original_lost);
+    CHECK(!res.backup_restored);
     CHECK(st.contents == "previous-user-text");
     CHECK(st.free_count == 1);
     CHECK(st.open_count == 0);
@@ -18115,6 +18189,9 @@ void test_p1_07_clipboard_write_transaction_safety() {
         execute_clipboard_write_transaction("hello", st.make_ops());
     CHECK(!res.ok);
     CHECK(std::string_view(res.error_stage) == "open_clipboard");
+    CHECK(res.original_preserved);
+    CHECK(!res.original_lost);
+    CHECK(!res.backup_restored);
     CHECK(st.contents == "previous-user-text");
     CHECK(st.empty_count == 0);
     CHECK(st.close_count == 0);
@@ -18122,7 +18199,8 @@ void test_p1_07_clipboard_write_transaction_safety() {
     CHECK(st.free_count == 1);
   }
 
-  // EmptyClipboard failure: closes clipboard, destroys owner, frees memory.
+  // EmptyClipboard failure: original content was never emptied, rolls back
+  // loop guard suppression, closes clipboard, destroys owner, frees memory.
   {
     FakeClipboardState st;
     st.fail_empty = true;
@@ -18130,6 +18208,11 @@ void test_p1_07_clipboard_write_transaction_safety() {
         execute_clipboard_write_transaction("hello", st.make_ops());
     CHECK(!res.ok);
     CHECK(std::string_view(res.error_stage) == "empty_clipboard");
+    CHECK(res.original_preserved);
+    CHECK(!res.original_lost);
+    CHECK(!res.backup_restored);
+    CHECK(st.on_write_failed_called);
+    CHECK(!st.on_write_failed_backup_restored);
     CHECK(st.contents == "previous-user-text");
     CHECK(st.set_count == 0);
     CHECK(st.close_count == 1);
@@ -18137,8 +18220,10 @@ void test_p1_07_clipboard_write_transaction_safety() {
     CHECK(st.free_count == 1);
   }
 
-  // SetClipboardData failure: closes clipboard, destroys owner, frees memory,
-  // and reports failure to caller.
+  // SetClipboardData failure WITH text backup: failed remote buffer is freed,
+  // previous CF_UNICODETEXT is restored via SetClipboardData while clipboard is
+  // still open, original_preserved == true, backup_restored == true, and
+  // on_write_failed(true, backup_utf16) rolls back remote suppression.
   {
     FakeClipboardState st;
     st.fail_set = true;
@@ -18146,16 +18231,74 @@ void test_p1_07_clipboard_write_transaction_safety() {
         execute_clipboard_write_transaction("hello", st.make_ops());
     CHECK(!res.ok);
     CHECK(std::string_view(res.error_stage) == "set_clipboard_data");
+    CHECK(res.original_preserved);
+    CHECK(!res.original_lost);
+    CHECK(res.backup_restored);
+    CHECK(st.contents == "previous-user-text");
+    CHECK(st.snapshot_count == 1);
+    CHECK(st.alloc_count == 2);
+    CHECK(st.set_count == 2);
     CHECK(st.close_count == 1);
     CHECK(st.destroy_owner_count == 1);
     CHECK(st.free_count == 1);
-    CHECK(st.last_set_mem == 0xBEEF);
-    CHECK(st.last_free_mem == 0xBEEF);
+    CHECK(st.freed_mems == std::vector<std::uintptr_t>{0xBEEF});
     CHECK(st.last_destroy_hwnd == 0xCAFE);
+    CHECK(st.on_write_failed_called);
+    CHECK(st.on_write_failed_backup_restored);
+    CHECK(!st.last_failed_backup_utf16.empty());
     const std::vector<std::string> expected{
-        "convert", "alloc", "create_owner", "open", "before_empty",
-        "empty", "set", "close", "destroy_owner", "free"};
+        "convert", "alloc", "create_owner", "open", "snapshot",
+        "before_empty", "empty", "set", "free", "alloc", "set",
+        "on_write_failed", "close", "destroy_owner"};
     CHECK(st.trace == expected);
+  }
+
+  // SetClipboardData failure when backup restore ALSO fails: reports
+  // original_preserved == false, original_lost == true, frees both remote and
+  // backup global buffers, and notifies on_write_failed(false, ...).
+  {
+    FakeClipboardState st;
+    st.fail_set = true;
+    st.fail_backup_set = true;
+    const auto res =
+        execute_clipboard_write_transaction("hello", st.make_ops());
+    CHECK(!res.ok);
+    CHECK(std::string_view(res.error_stage) == "set_clipboard_data");
+    CHECK(!res.original_preserved);
+    CHECK(res.original_lost);
+    CHECK(!res.backup_restored);
+    CHECK(st.contents.empty());
+    CHECK(st.set_count == 2);
+    CHECK(st.free_count == 2);
+    CHECK(st.freed_mems ==
+          (std::vector<std::uintptr_t>{0xBEEF, 0xCAFE0001}));
+    CHECK(st.on_write_failed_called);
+    CHECK(!st.on_write_failed_backup_restored);
+    CHECK(st.close_count == 1);
+    CHECK(st.destroy_owner_count == 1);
+  }
+
+  // SetClipboardData failure with NO text backup (e.g. image/non-text data):
+  // reports original_preserved == false, original_lost == true.
+  {
+    FakeClipboardState st;
+    st.fail_set = true;
+    st.has_backup_text = false;
+    const auto res =
+        execute_clipboard_write_transaction("hello", st.make_ops());
+    CHECK(!res.ok);
+    CHECK(std::string_view(res.error_stage) == "set_clipboard_data");
+    CHECK(!res.original_preserved);
+    CHECK(res.original_lost);
+    CHECK(!res.backup_restored);
+    CHECK(st.alloc_count == 1);
+    CHECK(st.set_count == 1);
+    CHECK(st.free_count == 1);
+    CHECK(st.freed_mems == std::vector<std::uintptr_t>{0xBEEF});
+    CHECK(st.on_write_failed_called);
+    CHECK(!st.on_write_failed_backup_restored);
+    CHECK(st.close_count == 1);
+    CHECK(st.destroy_owner_count == 1);
   }
 
   // HostController validation & result propagation checks.
@@ -18506,6 +18649,192 @@ void test_p1_06_dual_device_mic_preemption_no_stale_pcm() {
 #endif
 }
 
+#ifndef _WIN32
+void test_p0_02_mic_start_stop_send_failure_and_deferred_stop() {
+  using namespace deskmate::windows;
+  using namespace deskmate::protocol;
+
+  struct ControllableMicSession final : public LinkSession {
+    explicit ControllableMicSession(std::uint64_t id) : id_(id) {
+      identity_.serial = "p0-02-mic-" + std::to_string(id);
+    }
+    std::uint64_t id() const override { return id_; }
+    const deskmate::platform::AoaIdentity& identity() const override {
+      return identity_;
+    }
+    SessionState state() const override {
+      return state_.load(std::memory_order_acquire);
+    }
+    std::string negotiated_summary() const override { return {}; }
+    LinkStats stats() const override { return {}; }
+    void submit_video(std::vector<std::uint8_t>, std::uint64_t, bool) override {}
+    std::vector<InputEvent> take_input() override { return {}; }
+    std::uint32_t take_keyframe_request() override { return 0; }
+    bool capture_requested() const override { return true; }
+    bool input_requested() const override { return true; }
+    std::optional<StreamProfile> negotiated_profile() const override {
+      return std::nullopt;
+    }
+    WorkMode work_mode() const override { return WorkMode::ExtendedDisplay; }
+    void pump() override {}
+    void stop() override {}
+    bool send_mic_control(MicControlMessage msg) override {
+      std::lock_guard lock(mu_);
+      if (force_fail_send_.load(std::memory_order_acquire) ||
+          state_.load(std::memory_order_acquire) != SessionState::Streaming) {
+        rejected_.push_back(msg);
+        return false;
+      }
+      sent_.push_back(msg);
+      return true;
+    }
+
+    std::uint64_t id_{0};
+    deskmate::platform::AoaIdentity identity_;
+    std::atomic<SessionState> state_{SessionState::Streaming};
+    std::atomic<bool> force_fail_send_{false};
+    std::mutex mu_;
+    std::vector<MicControlMessage> sent_;
+    std::vector<MicControlMessage> rejected_;
+  };
+
+  HostController controller;
+  auto& vm = HostControllerDisplayTestAccess::virtual_mic(controller);
+  auto ch_a = std::make_shared<HostControllerDisplayTestAccess::Channel>();
+  ch_a->link_id = 801;
+  auto sess_a = std::make_shared<ControllableMicSession>(ch_a->link_id);
+  ch_a->session = sess_a;
+  auto ch_b = std::make_shared<HostControllerDisplayTestAccess::Channel>();
+  ch_b->link_id = 802;
+  auto sess_b = std::make_shared<ControllableMicSession>(ch_b->link_id);
+  ch_b->session = sess_b;
+  HostControllerDisplayTestAccess::add(controller, ch_a);
+  HostControllerDisplayTestAccess::add(controller, ch_b);
+
+  MicControlMessage start_msg{};
+  start_msg.command = MicControlCommand::Start;
+  start_msg.channels = kDefaultMicChannels;
+  start_msg.sample_rate_hz = kDefaultMicSampleRateHz;
+
+  // 1) Start in non-Streaming state (Paused) must fail cleanly without claiming
+  // ownership or setting mic_enabled.
+  sess_a->state_.store(SessionState::Paused, std::memory_order_release);
+  const auto paused_start =
+      HostControllerDisplayTestAccess::acquire_mic(controller, ch_a, start_msg);
+  CHECK(!paused_start.acquired);
+  CHECK(paused_start.send_failed);
+  CHECK(!ch_a->mic_enabled.load(std::memory_order_acquire));
+  CHECK(ch_a->mic_owner_gen.load(std::memory_order_acquire) == 0);
+  CHECK(HostControllerDisplayTestAccess::active_mic_link_id(controller) == 0);
+
+  // 2) Start when state() is Streaming but send_mic_control returns false must
+  // roll back ownership and keep virtual mic stopped/silenced.
+  sess_a->state_.store(SessionState::Streaming, std::memory_order_release);
+  sess_a->force_fail_send_.store(true, std::memory_order_release);
+  const auto fail_send_start =
+      HostControllerDisplayTestAccess::acquire_mic(controller, ch_a, start_msg);
+  CHECK(!fail_send_start.acquired);
+  CHECK(fail_send_start.send_failed);
+  CHECK(!ch_a->mic_enabled.load(std::memory_order_acquire));
+  CHECK(ch_a->mic_owner_gen.load(std::memory_order_acquire) == 0);
+  CHECK(HostControllerDisplayTestAccess::active_mic_link_id(controller) == 0);
+  CHECK(vm.available_frames() == 0);
+  sess_a->force_fail_send_.store(false, std::memory_order_release);
+
+  // 3) Valid Start succeeds; write PCM sample to confirm active owner.
+  const auto ok_start =
+      HostControllerDisplayTestAccess::acquire_mic(controller, ch_a, start_msg);
+  CHECK(ok_start.acquired);
+  CHECK(!ok_start.send_failed);
+  CHECK(ch_a->mic_enabled.load(std::memory_order_acquire));
+  std::vector<std::uint8_t> pcm(128 * sizeof(std::int16_t), 0x20);
+  CHECK(vm.write_pcm_s16_if_owner(ch_a->link_id, ok_start.generation,
+                                  pcm.data(), pcm.size(), 1, false, nullptr));
+  CHECK(vm.available_frames() == 128);
+
+  // 4) Non-Streaming Start on B must NOT preempt active owner A.
+  sess_b->state_.store(SessionState::Reconfiguring, std::memory_order_release);
+  const auto bad_b =
+      HostControllerDisplayTestAccess::acquire_mic(controller, ch_b, start_msg);
+  CHECK(!bad_b.acquired);
+  CHECK(bad_b.send_failed);
+  CHECK(HostControllerDisplayTestAccess::active_mic_link_id(controller) ==
+        ch_a->link_id);
+  CHECK(ch_a->mic_enabled.load(std::memory_order_acquire));
+
+  // 5) Stop on A while transiently Reconfiguring: immediately releases local
+  // ownership & silences virtual mic, latches mic_stop_pending, and flushes
+  // Stop once session returns to Streaming.
+  sess_a->state_.store(SessionState::Reconfiguring, std::memory_order_release);
+  bool stop_deferred = false;
+  CHECK(!HostControllerDisplayTestAccess::release_mic_and_send_stop(
+      controller, ch_a, &stop_deferred));
+  CHECK(stop_deferred);
+  CHECK(!ch_a->mic_enabled.load(std::memory_order_acquire));
+  CHECK(ch_a->mic_owner_gen.load(std::memory_order_acquire) == 0);
+  CHECK(HostControllerDisplayTestAccess::active_mic_link_id(controller) == 0);
+  CHECK(vm.available_frames() == 0);
+  CHECK(!vm.write_pcm_s16_if_owner(ch_a->link_id, ok_start.generation,
+                                   pcm.data(), pcm.size(), 1, false, nullptr));
+  CHECK(ch_a->mic_stop_pending.load(std::memory_order_acquire));
+  // Still Reconfiguring -> flush does not send yet.
+  CHECK(!HostControllerDisplayTestAccess::flush_pending_mic_stop(controller,
+                                                                 ch_a));
+  CHECK(ch_a->mic_stop_pending.load(std::memory_order_acquire));
+  // Return to Streaming -> deferred Stop is sent and flag cleared.
+  sess_a->state_.store(SessionState::Streaming, std::memory_order_release);
+  CHECK(HostControllerDisplayTestAccess::flush_pending_mic_stop(controller,
+                                                                ch_a));
+  CHECK(!ch_a->mic_stop_pending.load(std::memory_order_acquire));
+  {
+    std::lock_guard lock(sess_a->mu_);
+    CHECK(!sess_a->sent_.empty());
+    CHECK(sess_a->sent_.back().command == MicControlCommand::Stop);
+  }
+
+  // 6) Preemption when old owner A is non-Streaming: immediately releases A's
+  // local ownership, latches A's mic_stop_pending, starts B, and flushes A's
+  // deferred Stop once A returns to Streaming.
+  const auto a2 =
+      HostControllerDisplayTestAccess::acquire_mic(controller, ch_a, start_msg);
+  CHECK(a2.acquired);
+  sess_a->state_.store(SessionState::Paused, std::memory_order_release);
+  sess_b->state_.store(SessionState::Streaming, std::memory_order_release);
+  const auto b_ok =
+      HostControllerDisplayTestAccess::acquire_mic(controller, ch_b, start_msg);
+  CHECK(b_ok.acquired);
+  CHECK(b_ok.preempted == ch_a);
+  CHECK(b_ok.preempted_stop_deferred);
+  CHECK(!ch_a->mic_enabled.load(std::memory_order_acquire));
+  CHECK(ch_a->mic_stop_pending.load(std::memory_order_acquire));
+  CHECK(ch_b->mic_enabled.load(std::memory_order_acquire));
+  CHECK(HostControllerDisplayTestAccess::active_mic_link_id(controller) ==
+        ch_b->link_id);
+  {
+    std::lock_guard lock(sess_a->mu_);
+    sess_a->sent_.clear();
+  }
+  sess_a->state_.store(SessionState::Streaming, std::memory_order_release);
+  CHECK(HostControllerDisplayTestAccess::flush_pending_mic_stop(controller,
+                                                                ch_a));
+  CHECK(!ch_a->mic_stop_pending.load(std::memory_order_acquire));
+  {
+    std::lock_guard lock(sess_a->mu_);
+    CHECK(sess_a->sent_.size() == 1);
+    CHECK(sess_a->sent_[0].command == MicControlCommand::Stop);
+  }
+
+  // 7) Fresh Start success clears any stale mic_stop_pending on that link.
+  ch_b->mic_stop_pending.store(true, std::memory_order_release);
+  const auto b_refresh =
+      HostControllerDisplayTestAccess::acquire_mic(controller, ch_b, start_msg);
+  CHECK(b_refresh.acquired);
+  CHECK(!ch_b->mic_stop_pending.load(std::memory_order_acquire));
+
+  HostControllerDisplayTestAccess::release_mic(controller, ch_b);
+}
+#endif
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
   if (argc == 2 && std::string_view(argv[1]) == "--strict-dxgi-probe") {
@@ -18666,6 +18995,9 @@ int main(int argc, char** argv) {
   test_p1_07_clipboard_write_transaction_safety();
   test_p0_05_lan_trust_revocation_persist_failure();
   test_p1_06_dual_device_mic_preemption_no_stale_pcm();
+#ifndef _WIN32
+  test_p0_02_mic_start_stop_send_failure_and_deferred_stop();
+#endif
 
   if (failures != 0) {
     return 1;

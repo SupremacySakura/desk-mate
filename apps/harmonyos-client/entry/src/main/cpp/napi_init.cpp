@@ -1103,8 +1103,24 @@ napi_value MicRmsLevel(napi_env env, napi_callback_info)
     return Double(env, static_cast<double>(dm_ohos_rt_mic_rms_level(EnsureRuntime())));
 }
 
-napi_value ReportMicPermissionDenied(napi_env env, napi_callback_info)
+napi_value ReportMicPermissionDenied(napi_env env, napi_callback_info info)
 {
+    const auto argv = OptionalArgs<2>(env, info);
+    std::uint64_t expected_session_gen = 0;
+    std::uint64_t expected_request_gen = 0;
+    std::int64_t val = 0;
+    if (argv[0] != nullptr && ReadArg(env, argv[0], val) && val > 0) {
+        expected_session_gen = static_cast<std::uint64_t>(val);
+    }
+    if (argv[1] != nullptr && ReadArg(env, argv[1], val) && val > 0) {
+        expected_request_gen = static_cast<std::uint64_t>(val);
+    }
+    if (expected_session_gen > 0 || expected_request_gen > 0) {
+        return Boolean(
+            env,
+            dm_ohos_rt_report_mic_permission_denied_for_request(
+                EnsureRuntime(), expected_session_gen, expected_request_gen));
+    }
     return Boolean(
         env,
         dm_ohos_rt_report_mic_permission_denied(EnsureRuntime()));
