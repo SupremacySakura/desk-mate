@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -189,6 +190,94 @@ double priority_tier_weight(const std::string& tier) noexcept {
     return 0.55;
   }
   return 1.0;
+}
+
+std::uint32_t resolve_user_max_bitrate_kbps(
+    deskmate::protocol::StreamQualityPreset preset,
+    std::uint16_t max_bitrate_mbps,
+    bool usb_high_speed_cap) noexcept {
+  if (max_bitrate_mbps > 0) {
+    return static_cast<std::uint32_t>(std::clamp<int>(max_bitrate_mbps, 5, 120)) *
+           1000U;
+  }
+  const bool text_sharp =
+      preset == deskmate::protocol::StreamQualityPreset::TextSharp;
+  return text_sharp ? (usb_high_speed_cap ? 36000U : 60000U) : 24000U;
+}
+
+std::uint32_t compute_constrained_bitrate_kbps(
+    const BitrateConstraintInput& input) noexcept {
+  const std::uint32_t min_kbps =
+      input.encoder_min_kbps > 0 ? input.encoder_min_kbps
+                                 : kMinDynamicBitrateKbps;
+  const std::uint32_t max_kbps =
+      std::max(min_kbps, input.encoder_max_kbps > 0 ? input.encoder_max_kbps
+                                                    : kMaxDynamicBitrateKbps);
+  std::uint32_t result = max_kbps;
+  if (input.user_max_bitrate_kbps > 0) {
+    result = std::min(result, input.user_max_bitrate_kbps);
+  }
+  if (input.link_abr_target_kbps > 0) {
+    result = std::min(result, input.link_abr_target_kbps);
+  }
+  if (input.multi_device_budget_kbps > 0) {
+    result = std::min(result, input.multi_device_budget_kbps);
+  }
+  return std::clamp(result, min_kbps, max_kbps);
+}
+
+std::vector<PriorityBudgetAllocation> allocate_priority_bitrate_budgets(
+    const std::vector<PriorityBudgetEntry>& entries) {
+  std::vector<PriorityBudgetAllocation> out;
+  out.reserve(entries.size());
+  if (entries.empty()) {
+    return out;
+  }
+  double weight_sum = 0.0;
+  for (const auto& entry : entries) {
+    if (entry.priority_weight > 0.0) {
+      weight_sum += entry.priority_weight;
+    }
+  }
+  const double count = static_cast<double>(entries.size());
+  for (const auto& entry : entries) {
+    const double safe_weight =
+        entry.priority_weight > 0.0 ? entry.priority_weight : 1.0;
+    const double rel_share =
+        (entries.size() == 1U || weight_sum <= 0.0)
+            ? 1.0
+            : std::clamp((safe_weight * count) / weight_sum, 0.45, 1.8);
+    const std::uint32_t min_kbps =
+        entry.encoder_min_kbps > 0 ? entry.encoder_min_kbps
+                                   : kMinDynamicBitrateKbps;
+    const std::uint32_t max_kbps =
+        std::max(min_kbps, entry.encoder_max_kbps > 0 ? entry.encoder_max_kbps
+                                                      : kMaxDynamicBitrateKbps);
+    const std::uint32_t effective_base_kbps = compute_constrained_bitrate_kbps(
+        BitrateConstraintInput{
+            entry.user_max_bitrate_kbps,
+            entry.link_abr_target_kbps,
+            entry.base_bitrate_kbps,
+            min_kbps,
+            max_kbps,
+        });
+    const std::uint32_t multi_device_budget_kbps = static_cast<std::uint32_t>(
+        std::clamp<std::int64_t>(
+            std::llround(static_cast<double>(effective_base_kbps) * rel_share),
+            static_cast<std::int64_t>(min_kbps),
+            static_cast<std::int64_t>(max_kbps)));
+    const std::uint32_t final_kbps = compute_constrained_bitrate_kbps(
+        BitrateConstraintInput{
+            entry.user_max_bitrate_kbps,
+            entry.link_abr_target_kbps,
+            multi_device_budget_kbps,
+            min_kbps,
+            max_kbps,
+        });
+    out.push_back(PriorityBudgetAllocation{rel_share, multi_device_budget_kbps,
+                                           final_kbps});
+  }
+  return out;
 }
 
 std::optional<PerformancePresetSpec> performance_preset_spec(

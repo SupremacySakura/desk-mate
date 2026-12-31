@@ -1098,7 +1098,7 @@ extension AppController {
 
             if abs(ch.lastAppliedAllocatedBitrateKbps - targetKbps) >= 250 {
                 ch.lastAppliedAllocatedBitrateKbps = targetKbps
-                ch.capture?.updateDynamicBitrate(kbps: targetKbps)
+                ch.capture?.updateMultiDeviceBudget(kbps: targetKbps)
             }
         }
     }

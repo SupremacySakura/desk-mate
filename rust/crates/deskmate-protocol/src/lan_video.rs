@@ -651,6 +651,7 @@ pub struct LanReassembleResult {
     pub frame: Option<LanReassembledFrame>,
     pub extra_frames: Vec<LanReassembledFrame>,
     pub should_request_idr: bool,
+    pub reference_loss_detected: bool,
     pub used_fast_path: bool,
 }
 
@@ -782,6 +783,8 @@ pub struct LanVideoReassembler {
     pending: [PendingReceipt; 16],
     next_receipt: usize,
     last_idr_request_us: Option<u64>,
+    pending_deferred_idr: bool,
+    last_reference_loss_detected: bool,
 
     has_prev_transit: bool,
     prev_transit_us: i64,
@@ -817,6 +820,8 @@ impl LanVideoReassembler {
             pending: std::array::from_fn(|_| PendingReceipt::default()),
             next_receipt: 0,
             last_idr_request_us: None,
+            pending_deferred_idr: false,
+            last_reference_loss_detected: false,
             has_prev_transit: false,
             prev_transit_us: 0,
             jitter_ewma_us: 0.0,
@@ -842,6 +847,8 @@ impl LanVideoReassembler {
         self.next_receipt = 0;
         self.last_retired_seq = None;
         self.tcp_since_last_udp = false;
+        self.pending_deferred_idr = false;
+        self.last_reference_loss_detected = false;
         self.win_received_shards = 0;
         self.win_expected_shards = 0;
         self.win_fec_recovered = 0;
@@ -916,11 +923,51 @@ impl LanVideoReassembler {
         false
     }
 
+    fn record_reference_loss(
+        &mut self,
+        now_us: u64,
+        request_idr: &mut bool,
+        reference_loss: &mut bool,
+    ) {
+        *reference_loss = true;
+        self.last_reference_loss_detected = true;
+        if self.maybe_trigger_idr(now_us) {
+            self.pending_deferred_idr = false;
+            *request_idr = true;
+        } else {
+            self.pending_deferred_idr = true;
+        }
+    }
+
+    #[must_use]
+    pub fn take_reference_loss_detected(&mut self) -> bool {
+        std::mem::take(&mut self.last_reference_loss_detected)
+    }
+
+    #[must_use]
+    pub const fn has_pending_deferred_idr(&self) -> bool {
+        self.pending_deferred_idr
+    }
+
+    /// Emits a deferred IDR request once the 250ms throttle window has elapsed
+    /// and no recovery keyframe has resolved the pending reference loss.
+    pub fn poll_deferred_idr(&mut self, now_us: u64) -> bool {
+        if !self.pending_deferred_idr {
+            return false;
+        }
+        if self.maybe_trigger_idr(now_us) {
+            self.pending_deferred_idr = false;
+            return true;
+        }
+        false
+    }
+
     fn drop_slot_unrecoverable(
         &mut self,
         slot_idx: usize,
         now_us: u64,
         request_idr: &mut bool,
+        reference_loss: &mut bool,
         suppress_idr: bool,
     ) {
         if !self.slots[slot_idx].active {
@@ -934,8 +981,8 @@ impl LanVideoReassembler {
         self.account_shards(expected, received);
         self.stats.unrecoverable_frames += 1;
         self.win_unrecoverable += 1;
-        if !suppress_idr && self.maybe_trigger_idr(now_us) {
-            *request_idr = true;
+        if !suppress_idr {
+            self.record_reference_loss(now_us, request_idr, reference_loss);
         }
     }
 
@@ -967,6 +1014,7 @@ impl LanVideoReassembler {
         is_keyframe: bool,
         now_us: u64,
         request_idr: &mut bool,
+        reference_loss: &mut bool,
         pre_cleared_held: u32,
     ) {
         let gap = if !self.tcp_since_last_udp {
@@ -989,15 +1037,18 @@ impl LanVideoReassembler {
                 if released_seq.wrapping_sub(self.slots[i].frame_seq) <= gap {
                     missing = missing.saturating_sub(1);
                 }
-                self.drop_slot_unrecoverable(i, now_us, request_idr, suppress_idr);
+                self.drop_slot_unrecoverable(i, now_us, request_idr, reference_loss, suppress_idr);
             }
         }
         if missing != 0 {
             self.stats.unrecoverable_frames += missing as u64;
             self.win_unrecoverable += missing;
-            if !is_keyframe && self.maybe_trigger_idr(now_us) {
-                *request_idr = true;
+            if !is_keyframe {
+                self.record_reference_loss(now_us, request_idr, reference_loss);
             }
+        }
+        if is_keyframe {
+            self.pending_deferred_idr = false;
         }
     }
 
@@ -1007,6 +1058,7 @@ impl LanVideoReassembler {
         force_flush_all: bool,
         out: &mut Vec<LanReassembledFrame>,
         request_idr: &mut bool,
+        reference_loss: &mut bool,
     ) {
         while !self.held_frames.is_empty() {
             let expired = now_us >= self.held_frames[0].held_at_us
@@ -1016,7 +1068,14 @@ impl LanVideoReassembler {
                 break;
             }
             let hf = self.held_frames.remove(0).frame;
-            self.commit_released_frame(hf.frame_seq, hf.is_keyframe, now_us, request_idr, 0);
+            self.commit_released_frame(
+                hf.frame_seq,
+                hf.is_keyframe,
+                now_us,
+                request_idr,
+                reference_loss,
+                0,
+            );
             out.push(hf);
         }
     }
@@ -1027,10 +1086,19 @@ impl LanVideoReassembler {
         should_request_idr: &mut bool,
     ) -> Vec<LanReassembledFrame> {
         let mut out = Vec::new();
-        if self.held_frames.is_empty() {
-            return out;
+        let mut reference_loss = false;
+        if !self.held_frames.is_empty() {
+            self.append_ready_held_frames(
+                now_us,
+                false,
+                &mut out,
+                should_request_idr,
+                &mut reference_loss,
+            );
         }
-        self.append_ready_held_frames(now_us, false, &mut out, should_request_idr);
+        if self.poll_deferred_idr(now_us) {
+            *should_request_idr = true;
+        }
         out
     }
 
@@ -1231,6 +1299,7 @@ impl LanVideoReassembler {
                     oldest_idx,
                     now_us,
                     &mut result.should_request_idr,
+                    &mut result.reference_loss_detected,
                     false,
                 );
                 target_idx = Some(oldest_idx);
@@ -1379,8 +1448,17 @@ impl LanVideoReassembler {
         if self.slots[slot_idx].initialized_block_bytes
             != self.slots[slot_idx].frame_total_bytes as usize
         {
-            self.drop_slot_unrecoverable(slot_idx, now_us, &mut result.should_request_idr, false);
+            self.drop_slot_unrecoverable(
+                slot_idx,
+                now_us,
+                &mut result.should_request_idr,
+                &mut result.reference_loss_detected,
+                false,
+            );
             result.status = LanReassembleStatus::Dropped;
+            if self.poll_deferred_idr(now_us) {
+                result.should_request_idr = true;
+            }
             return result;
         }
 
@@ -1490,6 +1568,7 @@ impl LanVideoReassembler {
                 true,
                 now_us,
                 &mut result.should_request_idr,
+                &mut result.reference_loss_detected,
                 cleared_held,
             );
             emitted.push(frame);
@@ -1499,6 +1578,7 @@ impl LanVideoReassembler {
                     false,
                     &mut emitted,
                     &mut result.should_request_idr,
+                    &mut result.reference_loss_detected,
                 );
             }
         } else {
@@ -1522,6 +1602,7 @@ impl LanVideoReassembler {
                     hf.is_keyframe,
                     now_us,
                     &mut result.should_request_idr,
+                    &mut result.reference_loss_detected,
                     0,
                 );
                 emitted.push(hf);
@@ -1531,6 +1612,7 @@ impl LanVideoReassembler {
                 false,
                 now_us,
                 &mut result.should_request_idr,
+                &mut result.reference_loss_detected,
                 0,
             );
             emitted.push(frame);
@@ -1540,10 +1622,14 @@ impl LanVideoReassembler {
                     false,
                     &mut emitted,
                     &mut result.should_request_idr,
+                    &mut result.reference_loss_detected,
                 );
             }
         }
 
+        if self.poll_deferred_idr(now_us) {
+            result.should_request_idr = true;
+        }
         result.status = LanReassembleStatus::Completed;
         let first = emitted.remove(0);
         result.used_fast_path = !first.recovered_by_fec;
@@ -1569,6 +1655,7 @@ impl LanVideoReassembler {
                 .clamp(25_000, 35_000)
         };
         let mut request_idr = false;
+        let mut reference_loss = false;
         for i in 0..self.slots.len() {
             if !self.slots[i].active {
                 continue;
@@ -1583,8 +1670,17 @@ impl LanVideoReassembler {
             if now_us >= self.slots[i].first_arrival_us
                 && (now_us - self.slots[i].first_arrival_us) > effective_wait
             {
-                self.drop_slot_unrecoverable(i, now_us, &mut request_idr, false);
+                self.drop_slot_unrecoverable(
+                    i,
+                    now_us,
+                    &mut request_idr,
+                    &mut reference_loss,
+                    false,
+                );
             }
+        }
+        if self.poll_deferred_idr(now_us) {
+            request_idr = true;
         }
         request_idr
     }

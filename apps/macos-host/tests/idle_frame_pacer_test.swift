@@ -1378,12 +1378,103 @@ private func testAutoSmartIdleScheduleAndInstantWake() {
     print("PASS auto smart idle schedule (0.5s->target, 2s->30, 10s->10, 35s->2) and instant wake")
 }
 
+private func testOffModeRecoverySnapshotGenerationFence() {
+    let pacer = IdleFramePacer(targetFrameRate: 60.0, policy: .off)
+    let src = makeNV12Buffer(
+        width: 16,
+        height: 16,
+        yBytesPerRow: 32,
+        uvBytesPerRow: 32,
+        primaries: kCVImageBufferColorPrimaries_ITU_R_709_2,
+        seed: 23
+    )
+    defer {
+        src.backingY.deallocate()
+        src.backingUV.deallocate()
+    }
+
+    _ = pacer.recordLiveFrame(
+        pixelBuffer: src.pixelBuffer,
+        presentationTime: CMTime(value: 1_000, timescale: 1000),
+        now: 1.0,
+        generation: 7
+    )
+    expect(!pacer.hasPendingLiveBuffer && !pacer.hasIdleSnapshot,
+           "off mode must keep idle pacing slots empty")
+    expect(pacer.nextIdleFrame(now: 2.0, hostTime: CMTime(value: 2_000, timescale: 1000)) == nil,
+           "off mode must emit zero periodic idle frames")
+    expect(pacer.hasRecoveryFrame && pacer.currentRecoverySnapshotGeneration == 7,
+           "off mode must retain one generation-tagged recovery frame")
+    expect(pacer.recoveryCopyCount == 0,
+           "recordLiveFrame in off mode must stay zero-copy during motion")
+
+    // Mismatched generation must be rejected and discard the stale snapshot.
+    expect(pacer.makeRecoveryKeyframeFrame(expectedGeneration: 6, now: 2.0, hostTime: CMTime(value: 2_000, timescale: 1000)) == nil,
+           "mismatched generation recovery request must return nil")
+    expect(!pacer.hasRecoveryFrame, "mismatched generation must invalidate stale recovery snapshot")
+
+    // Matching generation materializes snapshot once, respects cooldown, and keeps monotonic PTS.
+    _ = pacer.recordLiveFrame(
+        pixelBuffer: src.pixelBuffer,
+        presentationTime: CMTime(value: 2_500, timescale: 1000),
+        now: 2.5,
+        generation: 8
+    )
+    expect(pacer.materializeRecoverySnapshot(expectedGeneration: 8),
+           "materializeRecoverySnapshot must succeed for matching generation")
+    expect(pacer.hasMaterializedRecoverySnapshot && pacer.recoveryCopyCount == 1,
+           "expected one independent recovery copy")
+    let r1 = pacer.makeRecoveryKeyframeFrame(
+        expectedGeneration: 8,
+        now: 2.6,
+        hostTime: CMTime(value: 2_600, timescale: 1000)
+    )
+    expect(r1 != nil && CMTimeCompare(r1!.presentationTime, CMTime(value: 2_500, timescale: 1000)) > 0,
+           "matching generation recovery request must return monotonic recovery frame")
+    expect(pacer.makeRecoveryKeyframeFrame(
+        expectedGeneration: 8,
+        now: 2.65,
+        hostTime: CMTime(value: 2_650, timescale: 1000)
+    ) == nil, "recovery request within cooldown must be throttled")
+    let r2 = pacer.makeRecoveryKeyframeFrame(
+        expectedGeneration: 8,
+        now: 2.75,
+        hostTime: CMTime(value: 2_750, timescale: 1000)
+    )
+    expect(r2 != nil && CMTimeCompare(r2!.presentationTime, r1!.presentationTime) > 0,
+           "recovery request after cooldown must succeed with monotonic PTS")
+
+    // Switching active -> off promotes existing idle snapshot without extra copy.
+    pacer.updatePolicy(.fixed(60), now: 3.0)
+    expect(!pacer.hasRecoveryFrame, "switching off -> active must clear recovery snapshot")
+    _ = pacer.recordLiveFrame(
+        pixelBuffer: src.pixelBuffer,
+        presentationTime: CMTime(value: 3_000, timescale: 1000),
+        now: 3.0,
+        generation: 9
+    )
+    let idleTime = 3.0 + pacer.idleGraceSeconds + 0.005
+    expect(pacer.nextIdleFrame(now: idleTime, hostTime: CMTime(seconds: idleTime, preferredTimescale: 1000)) != nil,
+           "expected idle snapshot before switching to off")
+    let copiesBeforeOff = pacer.copyCount
+    pacer.updatePolicy(.off, now: idleTime + 0.01)
+    expect(!pacer.hasPendingLiveBuffer && !pacer.hasIdleSnapshot,
+           "active -> off must clear idle pacing slots")
+    expect(pacer.copyCount == copiesBeforeOff && pacer.hasMaterializedRecoverySnapshot && pacer.currentRecoverySnapshotGeneration == 9,
+           "active -> off must promote existing independent idle snapshot for recovery")
+
+    pacer.invalidateCachedFrames()
+    expect(!pacer.hasRecoveryFrame, "invalidateCachedFrames must clear recovery snapshot")
+    print("PASS off-mode recovery snapshot generation fence (P1-09)")
+}
+
 @main
 private enum IdleFramePacerTest {
     static func main() {
         testIdleFpsPolicy()
         testCustomPolicyClampingAndTargetCapping()
         testOffPolicyBehavior()
+        testOffModeRecoverySnapshotGenerationFence()
         testAutoSmartIdleScheduleAndInstantWake()
         testHighRefresh120FpsCadence()
         testLiveHotPolicyUpdates()

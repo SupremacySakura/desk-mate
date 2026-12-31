@@ -1351,6 +1351,96 @@ pub const fn is_multi_touch_frame_commit(ev: &InputEvent) -> bool {
     is_multi_touch_frame_event(ev) && (ev.flags & K_INPUT_FLAG_FRAME_COMMIT) != 0
 }
 
+/// Returns `true` for events whose eviction could leave a touch contact,
+/// mouse button, or keyboard key/modifier stuck down on the host.
+#[must_use]
+pub const fn is_critical_release_input_event(ev: &InputEvent) -> bool {
+    match ev.kind {
+        InputKind::TouchUp | InputKind::TouchCancel => true,
+        InputKind::Key => {
+            (ev.flags & K_KEY_FLAG_DOWN) == 0 || (ev.flags & K_KEY_FLAG_RELEASE_ALL) != 0
+        }
+        InputKind::Mouse => matches!(
+            ev.pointer_id,
+            K_MOUSE_ACTION_BUTTON_UP | K_MOUSE_ACTION_RELEASE_ALL
+        ),
+        _ => false,
+    }
+}
+
+/// Returns `true` for continuous motion/scroll input events that can be
+/// coalesced or shed before critical press/release transitions on backlog.
+#[must_use]
+pub const fn is_coalescable_input_event(ev: &InputEvent) -> bool {
+    match ev.kind {
+        InputKind::TouchMove | InputKind::Scroll => true,
+        InputKind::Mouse => {
+            matches!(ev.pointer_id, K_MOUSE_ACTION_MOVE | K_MOUSE_ACTION_SCROLL)
+        }
+        _ => false,
+    }
+}
+
+/// Attempts to fold a consecutive `next` mouse move or mouse scroll event into
+/// `prev` in-place:
+/// - Absolute mouse move (`!K_MOUSE_FLAG_RELATIVE`): replaces coordinates with latest.
+/// - Relative mouse move (`K_MOUSE_FLAG_RELATIVE`): accumulates `dx`/`dy`.
+/// - Mouse scroll (`K_MOUSE_ACTION_SCROLL`) with matching flags/buttons: accumulates `dx`/`dy`.
+///
+/// Returns `true` if `next` was folded into `prev`.
+#[must_use]
+pub fn try_coalesce_mouse_input_event(prev: &mut InputEvent, next: &InputEvent) -> bool {
+    if prev.kind != InputKind::Mouse || next.kind != InputKind::Mouse {
+        return false;
+    }
+    if prev.pointer_id != next.pointer_id
+        || prev.flags != next.flags
+        || prev.keycode != next.keycode
+    {
+        return false;
+    }
+    match next.pointer_id {
+        K_MOUSE_ACTION_MOVE => {
+            if (next.flags & K_MOUSE_FLAG_RELATIVE) != 0 {
+                let sum_dx = prev.dx + next.dx;
+                let sum_dy = prev.dy + next.dy;
+                if !sum_dx.is_finite() || !sum_dy.is_finite() {
+                    return false;
+                }
+                prev.dx = sum_dx;
+                prev.dy = sum_dy;
+                if (next.flags & K_MOUSE_FLAG_HAS_POSITION) != 0 {
+                    prev.x = next.x;
+                    prev.y = next.y;
+                }
+            } else {
+                prev.x = next.x;
+                prev.y = next.y;
+                prev.dx = next.dx;
+                prev.dy = next.dy;
+            }
+            prev.timestamp_us = next.timestamp_us;
+            true
+        }
+        K_MOUSE_ACTION_SCROLL => {
+            let sum_dx = prev.dx + next.dx;
+            let sum_dy = prev.dy + next.dy;
+            if !sum_dx.is_finite() || !sum_dy.is_finite() {
+                return false;
+            }
+            prev.dx = sum_dx;
+            prev.dy = sum_dy;
+            if (next.flags & K_MOUSE_FLAG_HAS_POSITION) != 0 {
+                prev.x = next.x;
+                prev.y = next.y;
+            }
+            prev.timestamp_us = next.timestamp_us;
+            true
+        }
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct PenInputEvent {
     pub phase: PenPhase,

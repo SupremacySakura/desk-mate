@@ -1351,7 +1351,9 @@ fn render_stall_uses_real_decoder_progress_and_rebuilds_decoder_with_idr() {
 struct ControllableP010Decoder {
     opened: bool,
     fail_10bit_open: bool,
+    reopen_on_color_change: bool,
     opens: Vec<VideoDecoderConfig>,
+    color_profile_updates: Vec<(i32, i32, bool)>,
     keyframe_request: bool,
     rendered: u64,
     errors: u64,
@@ -1384,6 +1386,17 @@ impl VideoDecoderBackend for ControllableP010Decoder {
 
     fn close(&mut self) {
         self.opened = false;
+    }
+
+    fn apply_color_profile(
+        &mut self,
+        color_mode: i32,
+        dynamic_range_mode: i32,
+        is_10bit: bool,
+    ) -> bool {
+        self.color_profile_updates
+            .push((color_mode, dynamic_range_mode, is_10bit));
+        !self.reopen_on_color_change
     }
 
     fn flush(&mut self) -> Result<(), String> {
@@ -1705,5 +1718,435 @@ fn clipboard_repeats_previous_remote_value_after_local_change() {
     assert_eq!(
         *received.lock().unwrap(),
         vec!["A".to_owned(), "A".to_owned()]
+    );
+}
+
+#[test]
+fn p1_01_hot_switch_8bit_to_main10_ignores_prior_cumulative_counters() {
+    let host_to_dev = Rc::new(RefCell::new(Pipe::default()));
+    let dev_to_host = Rc::new(RefCell::new(Pipe::default()));
+    let clock = Arc::new(ManualClock::new(1_000_000_000));
+    let caps = CapabilitySet {
+        encoders: vec![VideoEncoder::Hevc],
+        pixel_formats: vec![PixelFormat::Nv12, PixelFormat::P010],
+        resolutions: vec![DisplayResolution {
+            width: 1920,
+            height: 1200,
+            refresh_hz: 60,
+        }],
+    };
+    let mut host = HostSession::new(
+        DirectedIo {
+            inbound: Rc::clone(&dev_to_host),
+            outbound: Rc::clone(&host_to_dev),
+        },
+        Arc::clone(&clock),
+        HostSessionConfig {
+            capabilities: caps.clone(),
+            video_stream_id: 0x1111_2222,
+            host_capabilities: HostCapabilities {
+                host_os: HostOs::MacOS,
+                trackpad_backend: TrackpadBackend::NativeVirtualHid,
+                input_capabilities: K_INPUT_CAP_COLOR_PROFILE | K_INPUT_CAP_HDR10,
+            },
+            ..HostSessionConfig::default()
+        },
+        NoopHostBoundary,
+    );
+    let mut engine = MobileEngine::new(
+        DirectedIo {
+            inbound: host_to_dev,
+            outbound: dev_to_host,
+        },
+        Arc::clone(&clock),
+        DeviceSessionConfig {
+            capabilities: caps,
+            session_nonce: 0xabcd_1001,
+            supports_clipboard_sync: true,
+            ..DeviceSessionConfig::default()
+        },
+        ControllableP010Decoder::default(),
+        FakeAudioOutput::default(),
+        None,
+    );
+    unsafe {
+        engine.set_surface(0x4444usize as *mut c_void).unwrap();
+    }
+    engine.set_client_hdr_capabilities(true, true, "c2.test.hevc.decoder");
+
+    host.start();
+    engine.start();
+    for _ in 0..6 {
+        engine.pump();
+        host.pump();
+    }
+    assert_eq!(
+        host.send_video_frame(&[0, 0, 0, 1, 0x40, 0x01], 1000, true),
+        VideoSendStatus::Sent
+    );
+    host.pump();
+    engine.pump();
+    assert_eq!(engine.session().state(), SessionState::Streaming);
+    assert!(
+        !engine
+            .session()
+            .boundary()
+            .decoder()
+            .opens
+            .last()
+            .unwrap()
+            .is_10bit
+    );
+
+    // Simulate 8-bit session accumulating 10,000 rendered frames AND 5 prior errors
+    // (like HarmonyOS VideoDecoder's cumulative lifetime counters).
+    {
+        let dec = engine.session_mut().boundary_mut().decoder_mut();
+        dec.rendered = 10_000;
+        dec.errors = 5;
+    }
+    engine.pump();
+    assert!(!engine.snapshot().runtime_main10_fallback);
+
+    // Hot-switch Host stream to 10-bit P010 (cumulative counters remain 10_000 / 5!).
+    assert_eq!(
+        host.reconfigure(
+            deskmate_protocol::protocol::StreamProfile {
+                pixel_format: PixelFormat::P010,
+                ..host.negotiated_stream().unwrap().profile
+            },
+            2,
+            0x1111_2223,
+        ),
+        SessionCommandStatus::Ok
+    );
+    for _ in 0..6 {
+        host.pump();
+        engine.pump();
+    }
+    assert!(
+        engine
+            .session()
+            .boundary()
+            .decoder()
+            .opens
+            .last()
+            .unwrap()
+            .is_10bit
+    );
+
+    // Prior 5 errors from 8-bit MUST NOT falsely trigger Main10 fallback immediately!
+    engine.pump();
+    assert!(
+        !engine.snapshot().runtime_main10_fallback,
+        "historical 8-bit error count must not falsely trigger Main10 fallback"
+    );
+
+    // 3 NEW errors on the 10-bit stream (with 0 new rendered frames, despite cumulative rendered=10_000)
+    // MUST trigger runtime Main10 fallback!
+    {
+        let dec = engine.session_mut().boundary_mut().decoder_mut();
+        dec.errors = 8; // +3 delta errors, +0 delta rendered
+    }
+    engine.pump();
+    assert!(
+        engine.snapshot().runtime_main10_fallback,
+        "Main10 fallback must trigger when delta_rendered == 0 and delta_errors >= 3 despite prior 8-bit rendered count"
+    );
+}
+
+#[test]
+fn p1_02_live_color_profile_hot_switch_syncs_decoder_in_place_and_reopen() {
+    // Subcase A: Backend supports in-place surface color space updates (HarmonyOS).
+    let (mut host, mut engine, _clock) =
+        p010_session_pair(K_INPUT_CAP_COLOR_PROFILE | K_INPUT_CAP_HDR10, false);
+    host.start();
+    engine.start();
+    for _ in 0..6 {
+        engine.pump();
+        host.pump();
+    }
+    assert_eq!(
+        host.send_video_frame(&[0, 0, 0, 1, 0x40, 0x01], 1000, true),
+        VideoSendStatus::Sent
+    );
+    host.pump();
+    engine.pump();
+    let opens_before = engine.session().boundary().decoder().opens.len();
+
+    // Host ACKs Display P3 + HDR10 PQ while streaming — NO surface detach!
+    assert_eq!(
+        host.send_color_profile(&ColorProfileMessage {
+            flags: 0,
+            color_mode: ColorProfileMode::DisplayP3,
+            dynamic_range_mode: DynamicRangeMode::HDR10_PQ,
+        }),
+        SessionCommandStatus::Ok
+    );
+    host.pump();
+    engine.pump();
+    assert_eq!(
+        engine.session().boundary().decoder().color_profile_updates,
+        vec![(
+            i32::from(ColorProfileMode::DisplayP3 as u8),
+            i32::from(DynamicRangeMode::HDR10_PQ.as_u8()),
+            true
+        )]
+    );
+    assert_eq!(
+        engine.session().boundary().decoder().opens.len(),
+        opens_before,
+        "in-place backend must not reopen decoder unnecessarily"
+    );
+
+    // Subcase B: Backend requires controlled reopen (Android MediaCodec).
+    engine
+        .session_mut()
+        .boundary_mut()
+        .decoder_mut()
+        .reopen_on_color_change = true;
+    assert_eq!(
+        host.send_color_profile(&ColorProfileMessage {
+            flags: 0,
+            color_mode: ColorProfileMode::StandardSrgb,
+            dynamic_range_mode: DynamicRangeMode::SDR_10_BIT,
+        }),
+        SessionCommandStatus::Ok
+    );
+    host.pump();
+    engine.pump();
+    engine.pump(); // Flush the IDR request queued while applying the profile.
+    host.pump();
+    assert_eq!(
+        engine.session().boundary().decoder().opens.len(),
+        opens_before + 1,
+        "reopen-required backend must reopen decoder with updated color config"
+    );
+    let reopened_cfg = engine.session().boundary().decoder().opens.last().unwrap();
+    assert_eq!(
+        reopened_cfg.color_mode,
+        i32::from(ColorProfileMode::StandardSrgb as u8)
+    );
+    assert_eq!(
+        reopened_cfg.dynamic_range_mode,
+        i32::from(DynamicRangeMode::SDR_10_BIT.as_u8())
+    );
+    assert!(
+        host.pending_idr_request().is_some(),
+        "controlled reopen on color hot-switch must request fresh IDR"
+    );
+}
+
+#[test]
+fn p1_08_mobile_input_backlog_protects_key_mouse_releases_coalesces_motion_and_resyncs() {
+    use deskmate_mobile_engine::OrderedInputQueue;
+    use deskmate_protocol::protocol::{
+        K_KEY_FLAG_DOWN, K_KEY_FLAG_RELEASE_ALL, K_MOUSE_ACTION_BUTTON_DOWN,
+        K_MOUSE_ACTION_BUTTON_UP, K_MOUSE_ACTION_MOVE, K_MOUSE_ACTION_RELEASE_ALL,
+        K_MOUSE_ACTION_SCROLL, K_MOUSE_BUTTON_LEFT, K_MOUSE_FLAG_RELATIVE,
+    };
+
+    // 1) Coalescing consecutive mouse moves (absolute latest, relative sum) and scroll sum.
+    let mut q = OrderedInputQueue::new();
+    assert!(q.push_input(InputEvent {
+        kind: InputKind::Mouse,
+        pointer_id: K_MOUSE_ACTION_MOVE,
+        x: 0.1,
+        y: 0.2,
+        timestamp_us: 1,
+        ..InputEvent::default()
+    }));
+    assert!(q.push_input(InputEvent {
+        kind: InputKind::Mouse,
+        pointer_id: K_MOUSE_ACTION_MOVE,
+        x: 0.8,
+        y: 0.9,
+        timestamp_us: 2,
+        ..InputEvent::default()
+    }));
+    assert!(q.push_input(InputEvent {
+        kind: InputKind::Mouse,
+        pointer_id: K_MOUSE_ACTION_MOVE,
+        flags: K_MOUSE_FLAG_RELATIVE,
+        dx: 3.0,
+        dy: -2.0,
+        timestamp_us: 3,
+        ..InputEvent::default()
+    }));
+    assert!(q.push_input(InputEvent {
+        kind: InputKind::Mouse,
+        pointer_id: K_MOUSE_ACTION_MOVE,
+        flags: K_MOUSE_FLAG_RELATIVE,
+        dx: 4.5,
+        dy: 1.5,
+        timestamp_us: 4,
+        ..InputEvent::default()
+    }));
+    assert!(q.push_input(InputEvent {
+        kind: InputKind::Mouse,
+        pointer_id: K_MOUSE_ACTION_SCROLL,
+        dx: 1.0,
+        dy: -2.0,
+        timestamp_us: 5,
+        ..InputEvent::default()
+    }));
+    assert!(q.push_input(InputEvent {
+        kind: InputKind::Mouse,
+        pointer_id: K_MOUSE_ACTION_SCROLL,
+        dx: 0.5,
+        dy: -3.0,
+        timestamp_us: 6,
+        ..InputEvent::default()
+    }));
+    assert_eq!(q.input_queue_len(), 3);
+    let drained: Vec<_> = q
+        .drain_ordered()
+        .into_iter()
+        .map(|item| match item {
+            deskmate_mobile_engine::OrderedInputItem::Input(ev) => ev,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert!((drained[0].x - 0.8).abs() < 1e-5 && (drained[0].y - 0.9).abs() < 1e-5);
+    assert!((drained[1].dx - 7.5).abs() < 1e-5 && (drained[1].dy + 0.5).abs() < 1e-5);
+    assert!((drained[2].dx - 1.5).abs() < 1e-5 && (drained[2].dy + 5.0).abs() < 1e-5);
+
+    let movement = InputEvent {
+        kind: InputKind::Mouse,
+        pointer_id: K_MOUSE_ACTION_MOVE,
+        timestamp_us: 7,
+        ..InputEvent::default()
+    };
+    assert!(q.push_input(movement));
+    assert!(q.push_text("a".to_owned()));
+    assert!(q.push_input(InputEvent {
+        timestamp_us: 8,
+        ..movement
+    }));
+    assert!(matches!(
+        q.drain_ordered().as_slice(),
+        [
+            deskmate_mobile_engine::OrderedInputItem::Input(before),
+            deskmate_mobile_engine::OrderedInputItem::Text(text),
+            deskmate_mobile_engine::OrderedInputItem::Input(after),
+        ] if before.timestamp_us == 7 && text == "a" && after.timestamp_us == 8
+    ));
+
+    // 2) Under backlog overflow, KeyUp and MouseButtonUp are protected over KeyDown/MouseButtonDown,
+    //    and evicting KeyDown/MouseButtonDown raises both key and mouse resync flags.
+    let mut q2 = OrderedInputQueue::new();
+    let key_up = InputEvent {
+        kind: InputKind::Key,
+        flags: 0,
+        keycode: 0x04,
+        timestamp_us: 10,
+        ..InputEvent::default()
+    };
+    let mouse_up = InputEvent {
+        kind: InputKind::Mouse,
+        pointer_id: K_MOUSE_ACTION_BUTTON_UP,
+        keycode: K_MOUSE_BUTTON_LEFT,
+        timestamp_us: 11,
+        ..InputEvent::default()
+    };
+    assert!(q2.push_input(key_up));
+    assert!(q2.push_input(mouse_up));
+    for i in 2..deskmate_mobile_engine::engine_state::MAX_QUEUED_INPUT {
+        if i % 2 == 0 {
+            assert!(q2.push_input(InputEvent {
+                kind: InputKind::Key,
+                flags: K_KEY_FLAG_DOWN,
+                keycode: 0x04 + (i as u32 % 20),
+                timestamp_us: 100 + i as u64,
+                ..InputEvent::default()
+            }));
+        } else {
+            assert!(q2.push_input(InputEvent {
+                kind: InputKind::Mouse,
+                pointer_id: K_MOUSE_ACTION_BUTTON_DOWN,
+                keycode: K_MOUSE_BUTTON_LEFT,
+                timestamp_us: 100 + i as u64,
+                ..InputEvent::default()
+            }));
+        }
+    }
+    // Push two more button/key events -> evicts non-terminal KeyDown and MouseButtonDown, keeping KeyUp + MouseButtonUp!
+    assert!(q2.push_input(InputEvent {
+        kind: InputKind::Key,
+        flags: K_KEY_FLAG_DOWN,
+        keycode: 0x1E,
+        timestamp_us: 900,
+        ..InputEvent::default()
+    }));
+    assert!(q2.push_input(InputEvent {
+        kind: InputKind::Mouse,
+        pointer_id: K_MOUSE_ACTION_BUTTON_DOWN,
+        keycode: K_MOUSE_BUTTON_LEFT,
+        timestamp_us: 901,
+        ..InputEvent::default()
+    }));
+    let flags = q2.take_input_resync_flags();
+    assert!(
+        flags.key,
+        "evicted KeyDown must trigger key ReleaseAll resync"
+    );
+    assert!(
+        flags.mouse,
+        "evicted MouseButtonDown must trigger mouse ReleaseAll resync"
+    );
+    let kept: Vec<_> = q2
+        .drain_ordered()
+        .into_iter()
+        .map(|item| match item {
+            deskmate_mobile_engine::OrderedInputItem::Input(ev) => ev,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert!(kept
+        .iter()
+        .any(|e| e.timestamp_us == 10 && e.kind == InputKind::Key));
+    assert!(kept
+        .iter()
+        .any(|e| e.timestamp_us == 11 && e.kind == InputKind::Mouse));
+
+    // 3) End-to-end through MobileEngine -> HostSession: key/mouse resync emits Key ReleaseAll + Mouse ReleaseAll.
+    let (mut host, mut engine, _clock) = session_pair_with_caps();
+    drive_to_streaming(&mut host, &mut engine);
+    for i in 0..(deskmate_mobile_engine::engine_state::MAX_QUEUED_INPUT + 2) {
+        engine.send_input(InputEvent {
+            kind: if i % 2 == 0 {
+                InputKind::Key
+            } else {
+                InputKind::Mouse
+            },
+            pointer_id: if i % 2 == 0 {
+                0
+            } else {
+                K_MOUSE_ACTION_BUTTON_DOWN
+            },
+            flags: if i % 2 == 0 { K_KEY_FLAG_DOWN } else { 0 },
+            keycode: if i % 2 == 0 {
+                0x04
+            } else {
+                K_MOUSE_BUTTON_LEFT
+            },
+            timestamp_us: 1000 + i as u64,
+            ..InputEvent::default()
+        });
+    }
+    engine.pump();
+    host.pump();
+    let host_events = host.take_input_events();
+    assert!(
+        host_events
+            .iter()
+            .any(|e| e.kind == InputKind::Key && (e.flags & K_KEY_FLAG_RELEASE_ALL) != 0),
+        "MobileEngine must emit Key ReleaseAll on key eviction"
+    );
+    assert!(
+        host_events
+            .iter()
+            .any(|e| e.kind == InputKind::Mouse && e.pointer_id == K_MOUSE_ACTION_RELEASE_ALL),
+        "MobileEngine must emit Mouse ReleaseAll on mouse eviction"
     );
 }

@@ -1500,9 +1500,10 @@ extension AppController {
                        !(snap.lanSilenced ?? false),
                        let targetKbps = snap.lanTargetBitrateKbps,
                        targetKbps > 0 {
-                        // The encoder enforces maxBitrateMbps/preset caps and deduplicates.
-                        // A channel can outlive (or still be waiting for) its encoder.
-                        channel.capture?.updateDynamicBitrate(kbps: Int(targetKbps))
+                        // Converges with userCap and multiDeviceBudget inside CapturePipeline.
+                        channel.capture?.updateLanAbrBitrate(kbps: Int(targetKbps))
+                    } else {
+                        channel.capture?.updateLanAbrBitrate(kbps: nil)
                     }
                     let isLanSilenced = (dm_bridge_is_lan_silenced_for_link(bridge, channel.linkID) != 0) ||
                         (channel.lastBridgeLinkSnapshot?.lanSilenced ?? false)

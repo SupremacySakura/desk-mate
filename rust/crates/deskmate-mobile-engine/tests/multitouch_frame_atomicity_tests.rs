@@ -13,7 +13,8 @@ use deskmate_protocol::host_session::HostSession;
 use deskmate_protocol::io::{ByteIo, IoResult, ManualClock};
 use deskmate_protocol::protocol::{
     CapabilitySet, DisplayResolution, InputEvent, InputKind, PixelFormat, VideoEncoder,
-    K_INPUT_FLAG_FRAME_COMMIT, K_INPUT_FLAG_MULTI_TOUCH_FRAME,
+    K_INPUT_FLAG_FRAME_COMMIT, K_INPUT_FLAG_MULTI_TOUCH_FRAME, K_KEY_FLAG_DOWN,
+    K_KEY_FLAG_RELEASE_ALL,
 };
 use deskmate_protocol::session::{
     DeviceSessionConfig, HostSessionConfig, NoopHostBoundary, SessionState,
@@ -259,6 +260,7 @@ fn push_input_frame_exact_255_plus_2_boundary_never_splits() {
     for i in 0..255u64 {
         assert!(q3.push_input(InputEvent {
             kind: InputKind::Key,
+            flags: K_KEY_FLAG_DOWN,
             keycode: 0x04 + (i as u32 % 20),
             timestamp_us: 3000 + i,
             ..InputEvent::default()
@@ -373,6 +375,7 @@ fn engine_send_input_frame_emits_resync_and_complete_wire_frames() {
     for i in 0..255u64 {
         assert!(engine.send_input(InputEvent {
             kind: InputKind::Key,
+            flags: K_KEY_FLAG_DOWN,
             keycode: 0x04 + (i as u32 % 16),
             timestamp_us: 100 + i,
             ..InputEvent::default()
@@ -404,9 +407,10 @@ fn engine_send_input_frame_emits_resync_and_complete_wire_frames() {
     assert_eq!(received.len(), 257);
     assert_eq!(
         received[0].kind,
-        InputKind::TouchCancel,
-        "non-coalescable eviction must emit TouchCancel resync first"
+        InputKind::Key,
+        "evicting a keyboard event must reset keys before replay"
     );
+    assert_ne!(received[0].flags & K_KEY_FLAG_RELEASE_ALL, 0);
     assert_no_split_multitouch_frames(&received);
     assert!(received.iter().all(|e| e.timestamp_us != 6666));
     assert_eq!(

@@ -105,6 +105,18 @@ pub trait VideoDecoderBackend {
     fn pump(&mut self) {}
     fn flush(&mut self) -> Result<(), String>;
     fn close(&mut self);
+    /// Applies updated color profile / dynamic range metadata to a live decoder.
+    /// Returns `true` if applied in-place (e.g. native surface color space update),
+    /// or `false` if the backend requires a controlled decoder reopen at a keyframe
+    /// boundary to activate the new configuration.
+    fn apply_color_profile(
+        &mut self,
+        _color_mode: i32,
+        _dynamic_range_mode: i32,
+        _is_10bit: bool,
+    ) -> bool {
+        true
+    }
     fn consume_keyframe_request(&mut self) -> bool;
     /// Returns `true` if the backend detected buffer/codec loss requiring a
     /// full decoder reopen and fresh IDR keyframe.
@@ -152,6 +164,14 @@ impl<T: VideoDecoderBackend + ?Sized> VideoDecoderBackend for Box<T> {
     }
     fn close(&mut self) {
         (**self).close();
+    }
+    fn apply_color_profile(
+        &mut self,
+        color_mode: i32,
+        dynamic_range_mode: i32,
+        is_10bit: bool,
+    ) -> bool {
+        (**self).apply_color_profile(color_mode, dynamic_range_mode, is_10bit)
     }
     fn consume_keyframe_request(&mut self) -> bool {
         (**self).consume_keyframe_request()

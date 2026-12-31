@@ -2253,6 +2253,21 @@ dm_handle_mut! {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn dm_lan_udp_sender_take_pending_fallback_config(
+    sender: *const DmLanUdpVideoSender,
+    out_ack: *mut DmLanVideoConfigMessage,
+) -> bool {
+    if sender.is_null() || out_ack.is_null() {
+        return false;
+    }
+    let Some(ack) = (unsafe { &*sender }).inner.take_pending_fallback_config() else {
+        return false;
+    };
+    unsafe { *out_ack = DmLanVideoConfigMessage::from(ack) };
+    true
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn dm_lan_udp_sender_on_transport_feedback(
     sender: *mut DmLanUdpVideoSender,
     feedback: *const DmLanTransportFeedbackMessage,

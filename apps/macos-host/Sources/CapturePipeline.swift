@@ -446,10 +446,22 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     private var nextEncoderTokenCounter: UInt64 = 0
     // Token representing ONLY the currently active self.encoder.
     private var encoderToken: UInt64 = 0
-    // Latest valid ABR target bitrate (kbps) persisted across candidate rebuilds.
+    // Independent bitrate constraint slots (all in kbps; nil = unconstrained).
+    // Effective dynamic target = min(userCap, multiDeviceBudget, lanAbrCap, directOverride, encoder ceiling).
+    private var multiDeviceBudgetKbps: UInt32? = nil
+    private var lanAbrCapKbps: UInt32? = nil
+    private var dynamicBitrateCapKbps: UInt32? = nil
+    // Latest effective ABR target bitrate (kbps) persisted across candidate rebuilds.
     private var lastAbrTargetKbps: UInt32 = 0
+    // Monotonic config/encoder generation used to fence off-mode recovery snapshots.
+    private var configGeneration: UInt64 = 1
     private var stream: SCStream?
     private var idleTimer: DispatchSourceTimer?
+    private var lastLiveFrameUptime: Double = 0
+    private var recoverySnapshotWorkItem: DispatchWorkItem?
+    private var recoveryKeyframeWorkItem: DispatchWorkItem?
+    private static let recoverySnapshotDelaySeconds: Double = 0.05
+    private static let recoveryKeyframeLiveGraceSeconds: Double = 0.03
     private var started = false
     private var stopping = false
     private var outputRegistered = false
@@ -591,6 +603,10 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     deinit {
         idleTimer?.cancel()
         idleTimer = nil
+        recoverySnapshotWorkItem?.cancel()
+        recoverySnapshotWorkItem = nil
+        recoveryKeyframeWorkItem?.cancel()
+        recoveryKeyframeWorkItem = nil
         firstFrameWatchdogTimer?.cancel()
         firstFrameWatchdogTimer = nil
     }
@@ -626,18 +642,55 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         nextEncoderToken()
     }
 
+    internal var currentConfigGenerationForTesting: UInt64 {
+        locked { configGeneration }
+    }
+
+    internal var hasRecoveryFrameForTesting: Bool {
+        captureQueue.sync { idlePacer.hasRecoveryFrame }
+    }
+
+    internal func recordLiveFrameForTesting(
+        pixelBuffer: CVPixelBuffer,
+        presentationTime: CMTime,
+        now: Double = ProcessInfo.processInfo.systemUptime
+    ) -> CMTime {
+        captureQueue.sync {
+            let gen = locked { configGeneration }
+            cancelRecoveryKeyframeOnCaptureQueue()
+            lastLiveFrameUptime = now
+            let pts = idlePacer.recordLiveFrame(
+                pixelBuffer: pixelBuffer,
+                presentationTime: presentationTime,
+                now: now,
+                generation: gen
+            )
+            if !idlePacer.isEnabled {
+                scheduleRecoverySnapshotMaterializationOnCaptureQueue(expectedGeneration: gen)
+            }
+            return pts
+        }
+    }
+
     internal func installEncoderForTesting(_ testEncoder: VideoEncoderCore, started: Bool = true) -> UInt64 {
-        return locked {
+        let token = locked { () -> UInt64 in
             nextEncoderTokenCounter &+= 1
             if nextEncoderTokenCounter == 0 { nextEncoderTokenCounter = 1 }
             let token = nextEncoderTokenCounter
             self.encoder = testEncoder
             self.encoderToken = token
+            self.configGeneration &+= 1
+            self.pendingEncodeFrame = nil
             self.consecutiveIdleFrames = 0
             self.started = started
             self.stopping = false
             return token
         }
+        captureQueue.sync {
+            self.cancelRecoveryWorkOnCaptureQueue()
+            self.idlePacer.invalidateCachedFrames()
+        }
+        return token
     }
 
     private func nextEncoderToken() -> UInt64 {
@@ -853,8 +906,13 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func requestKeyframe() {
-        let active = locked { stopping ? nil : encoder }
-        active?.requestKeyframe()
+        let activeInfo = locked { () -> (VideoEncoderCore, UInt64)? in
+            guard !stopping, let encoder else { return nil }
+            return (encoder, encoderToken)
+        }
+        guard let (active, token) = activeInfo else { return }
+        active.requestKeyframe()
+        scheduleRecoveryKeyframeIfIdleOff(expectedEncoderToken: token)
     }
 
     func requestKeyframeForBacklog(expectedEncoderToken: UInt64, minIntervalSeconds: Double = 0.1) {
@@ -868,30 +926,94 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             lastBacklogKeyframeUptime = now
             return encoder
         }
-        active?.requestKeyframe()
+        guard let active else { return }
+        active.requestKeyframe()
+        scheduleRecoveryKeyframeIfIdleOff(expectedEncoderToken: expectedEncoderToken)
+    }
+
+    enum BitrateConstraintSource {
+        case multiDeviceBudget
+        case lanAbr
+        case directOverride
+    }
+
+    private func resolveEffectiveDynamicBitrateKbpsLocked() -> UInt32 {
+        var candidates: [UInt32] = []
+        if desiredMaxBitrateMbps > 0 {
+            candidates.append(UInt32(clamping: desiredMaxBitrateMbps) * 1000)
+        }
+        if let budget = multiDeviceBudgetKbps, budget > 0 {
+            candidates.append(budget)
+        }
+        if let lan = lanAbrCapKbps, lan > 0 {
+            candidates.append(lan)
+        }
+        if let direct = dynamicBitrateCapKbps, direct > 0 {
+            candidates.append(direct)
+        }
+        return candidates.min() ?? 0
+    }
+
+    /// Updates the multi-device allocator budget constraint (in kbps; `nil` clears it).
+    /// Converges with user cap and LAN ABR constraints through a single decision entrypoint.
+    func updateMultiDeviceBudget(kbps: Int?) {
+        let normalized = kbps.flatMap { $0 > 0 ? UInt32(clamping: $0) : nil }
+        updateBitrateConstraint(source: .multiDeviceBudget, kbps: normalized)
+    }
+
+    /// Updates the LAN adaptive bitrate target constraint (in kbps; `nil` clears it).
+    /// Converges with user cap and multi-device budget through a single decision entrypoint.
+    func updateLanAbrBitrate(kbps: Int?) {
+        let normalized = kbps.flatMap { $0 > 0 ? UInt32(clamping: $0) : nil }
+        updateBitrateConstraint(source: .lanAbr, kbps: normalized)
     }
 
     func updateDynamicBitrate(kbps: Int) {
-        let activeEncoder = locked { () -> VideoEncoderCore? in
-            if kbps > 0 {
-                lastAbrTargetKbps = UInt32(clamping: kbps)
+        guard kbps > 0 else { return }
+        updateBitrateConstraint(source: .directOverride, kbps: UInt32(clamping: kbps))
+    }
+
+    private func updateBitrateConstraint(source: BitrateConstraintSource, kbps: UInt32?) {
+        let dispatchInfo = locked { () -> (VideoEncoderCore, UInt32)? in
+            let prevSlot: UInt32?
+            switch source {
+            case .multiDeviceBudget:
+                prevSlot = multiDeviceBudgetKbps
+                multiDeviceBudgetKbps = kbps
+            case .lanAbr:
+                prevSlot = lanAbrCapKbps
+                lanAbrCapKbps = kbps
+            case .directOverride:
+                prevSlot = dynamicBitrateCapKbps
+                dynamicBitrateCapKbps = kbps
             }
-            guard !stopping else { return nil }
-            return encoder
+            if prevSlot == kbps && lastDynamicBitrateUpdateSucceeded {
+                return nil
+            }
+            let prevEffective = lastAbrTargetKbps
+            let effective = resolveEffectiveDynamicBitrateKbpsLocked()
+            lastAbrTargetKbps = effective
+            guard effective > 0 else { return nil }
+            guard effective != prevEffective || !lastDynamicBitrateUpdateSucceeded else { return nil }
+            guard !stopping, let activeEncoder = encoder else { return nil }
+            return (activeEncoder, effective)
         }
-        guard let activeEncoder else { return }
+        guard let (activeEncoder, _) = dispatchInfo else { return }
         encodeQueue.async { [weak self] in
             guard let self else { return }
-            let isCurrent = self.locked { !self.stopping && self.encoder === activeEncoder }
-            guard isCurrent else { return }
-            let ok = activeEncoder.updateDynamicBitrate(kbps: kbps)
+            let targetKbps = self.locked { () -> UInt32 in
+                guard !self.stopping, self.encoder === activeEncoder else { return 0 }
+                return self.lastAbrTargetKbps
+            }
+            guard targetKbps > 0 else { return }
+            let ok = activeEncoder.updateDynamicBitrate(kbps: Int(targetKbps))
             self.locked {
                 if self.encoder === activeEncoder {
                     self.lastDynamicBitrateUpdateSucceeded = ok
                 }
             }
             if !ok {
-                NSLog("DeskMate: dynamic ABR bitrate update to %dkbps failed", kbps)
+                NSLog("DeskMate: dynamic ABR bitrate update to %dkbps failed", targetKbps)
             }
         }
     }
@@ -910,6 +1032,14 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             guard let self else { return }
             self.idlePacer.updatePolicy(policy)
             self.locked { self.cachedIsIdlePaced = self.idlePacer.isIdlePaced }
+            if self.idlePacer.isEnabled {
+                self.cancelRecoveryWorkOnCaptureQueue()
+            } else {
+                let gen = self.locked { self.configGeneration }
+                if self.idlePacer.hasRecoveryFrame && !self.idlePacer.hasMaterializedRecoverySnapshot {
+                    self.scheduleRecoverySnapshotMaterializationOnCaptureQueue(expectedGeneration: gen)
+                }
+            }
             self.startIdleTimerOnCaptureQueue()
         }
     }
@@ -1117,31 +1247,38 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         captureQueue.async { [weak self] in
             guard let self else { return }
             let clampedMax = max(0, nextMaxMbps)
-            let (action, activeEncoder, colorConfig) = self.locked { () -> (String, VideoEncoderCore?, ResolvedStreamColorConfig) in
+            let (action, activeEncoder, colorConfig, effectiveDynamicKbps) = self.locked { () -> (String, VideoEncoderCore?, ResolvedStreamColorConfig, UInt32) in
                 self.desiredQualityPreset = preset
                 self.desiredMaxBitrateMbps = clampedMax
+                let effective = self.resolveEffectiveDynamicBitrateKbpsLocked()
+                self.lastAbrTargetKbps = effective
                 guard !self.stopping, self.started else {
                     self.qualityPreset = preset
                     self.maxBitrateMbps = clampedMax
-                    return ("none", nil, self.resolvedColorConfig)
+                    return ("none", nil, self.resolvedColorConfig, effective)
                 }
                 if !self.colorUpdateInFlight && self.qualityPreset == preset && self.maxBitrateMbps == clampedMax {
-                    return ("none", nil, self.resolvedColorConfig)
+                    return ("none", nil, self.resolvedColorConfig, effective)
                 }
                 let prevPreset = self.qualityPreset
                 if self.encoder != nil {
-                    return (prevPreset == preset ? "hot" : "try_hot", self.encoder, self.resolvedColorConfig)
+                    return (prevPreset == preset ? "hot" : "try_hot", self.encoder, self.resolvedColorConfig, effective)
                 }
-                return ("rebuild", nil, self.resolvedColorConfig)
+                return ("rebuild", nil, self.resolvedColorConfig, effective)
             }
             guard action != "none" else { return }
             if (action == "hot" || action == "try_hot"),
                let activeEncoder,
-               activeEncoder.updateStreamBitrateConfig(preset: preset, maxBitrateMbps: clampedMax) {
+               activeEncoder.updateStreamBitrateConfig(
+                   preset: preset,
+                   maxBitrateMbps: clampedMax,
+                   dynamicTargetKbps: effectiveDynamicKbps > 0 ? Int(effectiveDynamicKbps) : nil
+               ) {
                 self.locked {
                     if !self.stopping && self.encoder === activeEncoder {
                         self.qualityPreset = preset
                         self.maxBitrateMbps = clampedMax
+                        self.lastDynamicBitrateUpdateSucceeded = true
                     }
                 }
                 return
@@ -1173,6 +1310,10 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                     (effectiveEncoder, effectiveToken, effectivePreset, effectiveMax, effectiveConfig, effectiveFallback) =
                         (rebuilt.encoder, rebuilt.token, latestPreset, latestMax, rebuilt.appliedConfig, rebuilt.runtimeMain10Fallback)
                 }
+                let latestAbrKbps = self.locked { self.resolveEffectiveDynamicBitrateKbpsLocked() }
+                if latestAbrKbps > 0 {
+                    _ = Self.applyAbrTargetBeforeCommit(candidate: effectiveEncoder, targetKbps: latestAbrKbps)
+                }
                 effectiveEncoder.requestKeyframe()
                 enum SwapOutcome {
                     case commitNow(oldEncoder: VideoEncoderCore?, configChanged: Bool, callbackRev: UInt64)
@@ -1199,10 +1340,12 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                     let prev = self.encoder
                     self.encoder = effectiveEncoder
                     self.encoderToken = effectiveToken
+                    self.configGeneration &+= 1
                     self.pendingEncodeFrame = nil
                     self.consecutiveIdleFrames = 0
                     self.qualityPreset = effectivePreset
                     self.maxBitrateMbps = effectiveMax
+                    self.lastAbrTargetKbps = latestAbrKbps
                     self.resolvedColorConfig = effectiveConfig
                     if effectiveFallback {
                         self.runtimeMain10FallbackOccurred = true
@@ -1218,9 +1361,8 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                     effectiveEncoder.stop()
                     return
                 case .commitNow(let oldEncoder, let configChanged, let cbRev):
-                    if configChanged {
-                        self.idlePacer.invalidateCachedFrames()
-                    }
+                    self.cancelRecoveryWorkOnCaptureQueue()
+                    self.idlePacer.invalidateCachedFrames()
                     self.encodeQueue.sync {}
                     oldEncoder?.stop()
                     if configChanged {
@@ -1330,7 +1472,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         updateToken: UInt64,
         effectiveRevision: UInt64
     ) -> Bool {
-        let abrTargetKbps = locked { lastAbrTargetKbps }
+        let abrTargetKbps = locked { resolveEffectiveDynamicBitrateKbpsLocked() }
         if abrTargetKbps > 0 {
             let abrApplied = Self.applyAbrTargetBeforeCommit(
                 candidate: candidate,
@@ -1351,15 +1493,18 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             let prev = encoder
             encoder = candidate
             encoderToken = candidateToken
+            configGeneration &+= 1
             pendingEncodeFrame = nil
             consecutiveIdleFrames = 0
             qualityPreset = effectivePreset
             maxBitrateMbps = effectiveMax
+            lastAbrTargetKbps = abrTargetKbps
             resolvedColorConfig = effectiveConfig
             runtimeMain10FallbackOccurred = effectiveFallback
             return (true, prev)
         }
         if committed {
+            cancelRecoveryWorkOnCaptureQueue()
             idlePacer.invalidateCachedFrames()
             encodeQueue.sync {}
             oldEncoder?.stop()
@@ -1521,6 +1666,8 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                             self.clearColorUpdateInFlightIfCurrent(updateToken)
                             return
                         }
+                        self.locked { self.configGeneration &+= 1 }
+                        self.cancelRecoveryWorkOnCaptureQueue()
                         self.idlePacer.invalidateCachedFrames()
                         let fallbackConfig = Self.makeFallback8BitConfig(from: appliedConfig)
                         do {
@@ -1653,6 +1800,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         ) {
             self.captureQueue.sync {
                 self.stopIdleTimerOnCaptureQueue()
+                self.cancelRecoveryWorkOnCaptureQueue()
                 self.idlePacer.reset()
                 self.locked { self.cachedIsIdlePaced = false }
             }
@@ -2019,6 +2167,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             nextEncoderTokenCounter &+= 1
             if nextEncoderTokenCounter == 0 { nextEncoderTokenCounter = 1 }
             encoderToken = nextEncoderTokenCounter
+            configGeneration &+= 1
             let prevEncoder = encoder
             encoder = nil
             consecutiveIdleFrames = 0
@@ -2097,7 +2246,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         }
 
         let now = ProcessInfo.processInfo.systemUptime
-        let activeEncoderInfo = locked { () -> (VideoEncoderCore, UInt64)? in
+        let activeEncoderInfo = locked { () -> (VideoEncoderCore, UInt64, UInt64)? in
             framesReceived += 1
             if windowStartUptime == 0 {
                 windowStartUptime = now
@@ -2125,19 +2274,26 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                 windowGapMaxMs = 0
             }
             guard let encoder else { return nil }
-            return (encoder, encoderToken)
+            return (encoder, encoderToken, configGeneration)
         }
 
-        guard let (activeEncoder, activeToken) = activeEncoderInfo else { return }
+        guard let (activeEncoder, activeToken, activeGen) = activeEncoderInfo else { return }
         let prevInterval = idlePacer.idleIntervalSeconds
+        cancelRecoveryKeyframeOnCaptureQueue()
+        lastLiveFrameUptime = now
         let submittedPTS = idlePacer.recordLiveFrame(
             pixelBuffer: pixelBuffer,
             presentationTime: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
-            now: now
+            now: now,
+            generation: activeGen
         )
         locked { cachedIsIdlePaced = idlePacer.isIdlePaced }
-        if idlePacer.isEnabled && abs(prevInterval - idlePacer.idleIntervalSeconds) > 0.0001 {
-            startIdleTimerOnCaptureQueue()
+        if idlePacer.isEnabled {
+            if abs(prevInterval - idlePacer.idleIntervalSeconds) > 0.0001 {
+                startIdleTimerOnCaptureQueue()
+            }
+        } else {
+            scheduleRecoverySnapshotMaterializationOnCaptureQueue(expectedGeneration: activeGen)
         }
         applyPendingKeyframeRequestIfNeeded(encoder: activeEncoder, now: now)
         enqueueEncode(
@@ -2180,6 +2336,91 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             idleTimer = nil
             timer.cancel()
         }
+    }
+
+    private func cancelRecoveryKeyframeOnCaptureQueue() {
+        recoveryKeyframeWorkItem?.cancel()
+        recoveryKeyframeWorkItem = nil
+    }
+
+    private func cancelRecoveryWorkOnCaptureQueue() {
+        recoverySnapshotWorkItem?.cancel()
+        recoverySnapshotWorkItem = nil
+        cancelRecoveryKeyframeOnCaptureQueue()
+    }
+
+    /// Schedules a single non-repeating Copy-on-Idle snapshot promotion after motion
+    /// pauses in `.off` mode so the SCStream buffer is promptly released while retaining
+    /// one generation-tagged recovery snapshot for on-demand IDR requests.
+    private func scheduleRecoverySnapshotMaterializationOnCaptureQueue(expectedGeneration: UInt64) {
+        recoverySnapshotWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.recoverySnapshotWorkItem = nil
+            guard !self.locked({ self.stopping || self.runtimeFailure != nil }),
+                  !self.idlePacer.isEnabled else { return }
+            let currentGen = self.locked { self.configGeneration }
+            guard currentGen == expectedGeneration else {
+                self.idlePacer.invalidateRecoverySnapshot()
+                return
+            }
+            self.idlePacer.materializeRecoverySnapshot(expectedGeneration: expectedGeneration)
+        }
+        recoverySnapshotWorkItem = work
+        captureQueue.asyncAfter(deadline: .now() + Self.recoverySnapshotDelaySeconds, execute: work)
+    }
+
+    /// When idle pacing is disabled (`.off`), ensures an explicit IDR recovery request
+    /// still emits a single forced keyframe from the current-generation recovery snapshot
+    /// if the desktop is static, without starting any repeating idle timer.
+    private func scheduleRecoveryKeyframeIfIdleOff(expectedEncoderToken: UInt64) {
+        captureQueue.async { [weak self] in
+            guard let self else { return }
+            guard !self.idlePacer.isEnabled else { return }
+            guard !self.locked({ self.stopping || self.runtimeFailure != nil }),
+                  self.locked({ self.started && self.encoderToken == expectedEncoderToken }) else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            let elapsedSinceLive = self.lastLiveFrameUptime > 0 ? (now - self.lastLiveFrameUptime) : .greatestFiniteMagnitude
+            if elapsedSinceLive < Self.recoveryKeyframeLiveGraceSeconds {
+                let remaining = Self.recoveryKeyframeLiveGraceSeconds - elapsedSinceLive
+                self.cancelRecoveryKeyframeOnCaptureQueue()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.recoveryKeyframeWorkItem = nil
+                    self.emitRecoveryKeyframeIfIdleOffOnCaptureQueue(expectedEncoderToken: expectedEncoderToken)
+                }
+                self.recoveryKeyframeWorkItem = work
+                self.captureQueue.asyncAfter(deadline: .now() + remaining, execute: work)
+                return
+            }
+            self.emitRecoveryKeyframeIfIdleOffOnCaptureQueue(expectedEncoderToken: expectedEncoderToken)
+        }
+    }
+
+    private func emitRecoveryKeyframeIfIdleOffOnCaptureQueue(expectedEncoderToken: UInt64) {
+        guard !idlePacer.isEnabled else { return }
+        guard let (activeEncoder, activeToken, activeGen) = locked({ () -> (VideoEncoderCore, UInt64, UInt64)? in
+            guard !stopping, runtimeFailure == nil, started,
+                  encoderToken == expectedEncoderToken,
+                  let encoder else { return nil }
+            return (encoder, encoderToken, configGeneration)
+        }) else { return }
+        guard activeEncoder.hasPendingKeyframeRequest else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let recoveryFrame = idlePacer.makeRecoveryKeyframeFrame(
+            expectedGeneration: activeGen,
+            now: now
+        ) else { return }
+        activeEncoder.requestKeyframe()
+        enqueueEncode(
+            pixelBuffer: recoveryFrame.pixelBuffer,
+            presentationTime: recoveryFrame.presentationTime,
+            duration: recoveryFrame.duration,
+            encoder: activeEncoder,
+            encoderToken: activeToken,
+            isIdle: true,
+            submittedUptime: now
+        )
     }
 
     private func handleIdleTimerTick() {
@@ -2343,8 +2584,10 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         watchdogToCancel?.cancel()
         if isFirst {
+            locked { configGeneration &+= 1 }
             captureQueue.async { [weak self] in
                 self?.stopIdleTimerOnCaptureQueue()
+                self?.cancelRecoveryWorkOnCaptureQueue()
                 self?.idlePacer.reset()
             }
             onFailure(message, recoverable)

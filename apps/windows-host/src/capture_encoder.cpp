@@ -3,6 +3,7 @@
 #include "winrt_wgc_abi.hpp"
 #include "deskmate/platform/annex_b.hpp"
 #include "deskmate/windows/color_convert.hpp"
+#include "deskmate/windows/host_state.hpp"
 #include "deskmate/windows/virtual_display.hpp"
 
 #include <algorithm>
@@ -454,8 +455,15 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     fallback_cursor_uploaded_ = false;
     monitor_dpi_ = 96U;
     last_cursor_retry_ = {};
-    has_valid_vp_input_ = false;
-    vp_frame_unencoded_ = false;
+    pending_capture_state_.reset();
+    last_cpu_src_desc_ = {};
+    last_vp_src_desc_ = {};
+    pending_dynamic_bitrate_kbps_.store(0U, std::memory_order_release);
+    {
+      std::lock_guard lock(codec_api_mutex_);
+      dynamic_bitrate_policy_ = {};
+      last_activated_bitrate_bps_ = 0U;
+    }
     has_latest_nv12_ = false;
     latest_nv12_dirty_ = false;
     last_rendered_slot_ = -1;
@@ -654,9 +662,17 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
   }
 
   void set_dynamic_bitrate_kbps(std::uint32_t kbps) override {
-    const std::uint32_t clamped = std::clamp<std::uint32_t>(kbps, 4000U, 120000U);
+    const std::uint32_t clamped =
+        std::clamp<std::uint32_t>(kbps, kMinDynamicBitrateKbps,
+                                  kMaxDynamicBitrateKbps);
     pending_dynamic_bitrate_kbps_.store(clamped, std::memory_order_release);
     signal_work();
+  }
+
+  [[nodiscard]] std::uint32_t last_applied_dynamic_bitrate_kbps()
+      const override {
+    std::lock_guard lock(codec_api_mutex_);
+    return dynamic_bitrate_policy_.last_applied_kbps;
   }
 
   bool apply_quality_live(deskmate::protocol::StreamQualityPreset preset,
@@ -722,7 +738,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     // Clear any stale queued LAN ABR target and sync the applied baseline so
     // an older ABR update does not overwrite the new quality preset.
     pending_dynamic_bitrate_kbps_.store(0, std::memory_order_release);
-    last_applied_dynamic_bitrate_kbps_ = target_bps / 1000U;
+    last_activated_bitrate_bps_ = target_bps;
+    dynamic_bitrate_policy_.sync_applied(target_bps / 1000U);
     return true;
   }
 
@@ -1082,7 +1099,9 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     vp_input_srv_.Reset();
     vp_input_rtv_.Reset();
     vp_input_.Reset();
-    has_valid_vp_input_ = false;
+    pending_capture_state_.reset();
+    last_cpu_src_desc_ = {};
+    last_vp_src_desc_ = {};
     cursor_backup_.Reset();
     cursor_sprite_srv_.Reset();
     cursor_sprite_.Reset();
@@ -1133,7 +1152,9 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     has_latest_nv12_ = false;
     latest_nv12_dirty_ = false;
     last_rendered_slot_ = -1;
-    vp_frame_unencoded_ = false;
+    pending_capture_state_.reset();
+    last_cpu_src_desc_ = {};
+    last_vp_src_desc_ = {};
     {
       std::lock_guard lock(pool_mutex_);
       transient_gpu_texture_.Reset();
@@ -2329,7 +2350,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
                   [&] {
                     std::lock_guard lock(codec_api_mutex_);
                     codec_api_.Reset();
-                    last_applied_dynamic_bitrate_kbps_ = 0;
+                    dynamic_bitrate_policy_.reset_applied();
                   },
                   [&] {
                     std::lock_guard lock(event_state_mutex_);
@@ -2419,15 +2440,29 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
 
     deskmate::protocol::StreamQualityPreset quality_preset{};
     std::uint16_t max_bitrate_mbps = 0;
+    std::uint32_t requested_dynamic_kbps = 0U;
     {
       std::lock_guard lock(codec_api_mutex_);
       quality_preset = options_.quality_preset;
       max_bitrate_mbps = options_.max_bitrate_mbps;
+      requested_dynamic_kbps = dynamic_bitrate_policy_.requested_kbps;
     }
-    const UINT32 bitrate = compute_target_bitrate_bps(
+    const std::uint32_t user_max_kbps = resolve_user_max_bitrate_kbps(
+        quality_preset, max_bitrate_mbps, options_.usb_high_speed_cap);
+    UINT32 bitrate = compute_target_bitrate_bps(
         options_.width, options_.height,
         static_cast<int>(std::lround(options_.refresh_hz)), options_.hevc,
         quality_preset, max_bitrate_mbps, options_.usb_high_speed_cap);
+    if (requested_dynamic_kbps > 0U) {
+      bitrate = compute_constrained_bitrate_kbps(BitrateConstraintInput{
+                    user_max_kbps,
+                    requested_dynamic_kbps,
+                    0U,
+                    kMinDynamicBitrateKbps,
+                    kMaxDynamicBitrateKbps,
+                }) *
+                1000U;
+    }
 
     ComPtr<IMFAttributes> attrs;
     if (SUCCEEDED(encoder_->GetAttributes(&attrs)) && attrs != nullptr) {
@@ -2691,6 +2726,11 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
                : (active_p010_ ? " [cpu-p010]" : " [cpu-nv12]")) +
           " @" + std::to_string(encoder_fps_.load(std::memory_order_acquire)) +
           "Hz";
+    }
+    {
+      std::lock_guard lock(codec_api_mutex_);
+      last_activated_bitrate_bps_ = bitrate;
+      dynamic_bitrate_policy_.last_applied_kbps = bitrate / 1000U;
     }
     encoder_ready_.store(true, std::memory_order_release);
     return true;
@@ -3033,9 +3073,10 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         }
         const bool no_cached_frame_wgc =
             (!capture_gpu_enabled_.load(std::memory_order_acquire) ||
-             (!has_valid_vp_input_ && !has_latest_nv12_ &&
-              !has_cached_slot())) &&
-            last_nv12_.empty();
+             (!pending_capture_state_.has_valid_vp_input &&
+              !has_latest_nv12_ && !has_cached_slot())) &&
+            !pending_capture_state_.vp_frame_unencoded &&
+            !pending_capture_state_.cpu_frame_unencoded && last_nv12_.empty();
         const std::uint32_t wgc_wait_ms =
             (encoded_frames_.load(std::memory_order_relaxed) == 0 &&
              no_cached_frame_wgc)
@@ -3096,16 +3137,16 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
             is_idle_paced_.store(false, std::memory_order_release);
             record_first_capture_frame();
             if (!congested && (need_immediate || spacing_ok)) {
-              if (record_capture_submit_result(
-                      last_submit_us, now_i64,
-                      encode_copied_frame(src_desc, used_gpu_vp, now_us))) {
-                vp_frame_unencoded_ = false;
+              const bool submitted = record_capture_submit_result(
+                  last_submit_us, now_i64,
+                  encode_copied_frame(src_desc, used_gpu_vp, now_us));
+              pending_capture_state_.on_encode_submitted(used_gpu_vp,
+                                                         submitted);
+              if (submitted) {
                 cursor_dirty = false;
-              } else if (used_gpu_vp) {
-                vp_frame_unencoded_ = true;
               }
-            } else if (used_gpu_vp) {
-              vp_frame_unencoded_ = true;
+            } else {
+              pending_capture_state_.on_encode_submitted(used_gpu_vp, false);
             }
           }
           continue;
@@ -3115,26 +3156,45 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
           last_activity_us_.store(now_i64, std::memory_order_release);
           is_idle_paced_.store(false, std::memory_order_release);
         }
-        if (!congested && (need_immediate || spacing_ok)) {
-          if (vp_frame_unencoded_ && has_valid_vp_input_) {
+        switch (pending_capture_state_.choose_idle_action(
+            congested, (need_immediate || spacing_ok),
+            !wgc_.cursor_capture_enabled && cursor_dirty)) {
+          case IdleCaptureRetryAction::SubmitPendingVpFrame: {
             if (!wgc_.cursor_capture_enabled && cursor_dirty) {
               restore_prev_cursor_patch();
               draw_cursor_on_vp_input();
             }
-            if (record_capture_submit_result(
-                    last_submit_us, now_i64,
-                    encode_copied_frame(last_vp_src_desc_, true, now_us))) {
-              vp_frame_unencoded_ = false;
+            const bool submitted = record_capture_submit_result(
+                last_submit_us, now_i64,
+                encode_copied_frame(last_vp_src_desc_, true, now_us));
+            pending_capture_state_.on_encode_submitted(true, submitted);
+            if (submitted) {
               cursor_dirty = false;
             }
-          } else if (!wgc_.cursor_capture_enabled && cursor_dirty &&
-                     record_capture_submit_result(
-                         last_submit_us, now_i64,
-                         encode_cursor_only_frame(now_us))) {
-            cursor_dirty = false;
-          } else {
-            submit_cached_frame_if_due(now_us, now_i64, need_immediate);
+            break;
           }
+          case IdleCaptureRetryAction::SubmitPendingCpuFrame: {
+            const bool submitted = record_capture_submit_result(
+                last_submit_us, now_i64,
+                encode_copied_frame(last_cpu_src_desc_, false, now_us));
+            pending_capture_state_.on_encode_submitted(false, submitted);
+            if (submitted) {
+              cursor_dirty = false;
+            }
+            break;
+          }
+          case IdleCaptureRetryAction::SubmitCursorOnlyFrame:
+            if (record_capture_submit_result(
+                    last_submit_us, now_i64,
+                    encode_cursor_only_frame(now_us))) {
+              cursor_dirty = false;
+            }
+            break;
+          case IdleCaptureRetryAction::SubmitCachedFrameIfDue:
+            submit_cached_frame_if_due(now_us, now_i64, need_immediate);
+            break;
+          case IdleCaptureRetryAction::None:
+            break;
         }
         continue;
       }
@@ -3153,6 +3213,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       }
       if (gdi_fallback_mode_) {
         capture_gdi_fallback();
+        pending_capture_state_.reset_cpu();
         if (!last_nv12_.empty()) {
           record_first_capture_frame();
         }
@@ -3189,8 +3250,10 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
 
       const bool no_cached_frame =
           (!capture_gpu_enabled_.load(std::memory_order_acquire) ||
-           (!has_valid_vp_input_ && !has_latest_nv12_ && !has_cached_slot())) &&
-          last_nv12_.empty();
+           (!pending_capture_state_.has_valid_vp_input && !has_latest_nv12_ &&
+            !has_cached_slot())) &&
+          !pending_capture_state_.vp_frame_unencoded &&
+          !pending_capture_state_.cpu_frame_unencoded && last_nv12_.empty();
       const UINT wait_ms =
           (encoded_frames_.load(std::memory_order_relaxed) == 0 &&
            no_cached_frame)
@@ -3307,16 +3370,15 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         if (copied) {
           record_first_capture_frame();
           if (!congested && (need_immediate || spacing_ok)) {
-            if (record_capture_submit_result(
-                    last_submit_us, now_i64,
-                    encode_copied_frame(src_desc, used_gpu_vp, now_us))) {
-              vp_frame_unencoded_ = false;
+            const bool submitted = record_capture_submit_result(
+                last_submit_us, now_i64,
+                encode_copied_frame(src_desc, used_gpu_vp, now_us));
+            pending_capture_state_.on_encode_submitted(used_gpu_vp, submitted);
+            if (submitted) {
               cursor_dirty = false;
-            } else if (used_gpu_vp) {
-              vp_frame_unencoded_ = true;
             }
-          } else if (used_gpu_vp) {
-            vp_frame_unencoded_ = true;
+          } else {
+            pending_capture_state_.on_encode_submitted(used_gpu_vp, false);
           }
         }
         continue;
@@ -3327,26 +3389,44 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         last_activity_us_.store(now_i64, std::memory_order_release);
         is_idle_paced_.store(false, std::memory_order_release);
       }
-      if (!congested && (need_immediate || spacing_ok)) {
-        if (vp_frame_unencoded_ && has_valid_vp_input_) {
+      switch (pending_capture_state_.choose_idle_action(
+          congested, (need_immediate || spacing_ok), cursor_dirty)) {
+        case IdleCaptureRetryAction::SubmitPendingVpFrame: {
           if (cursor_dirty) {
             restore_prev_cursor_patch();
             draw_cursor_on_vp_input();
           }
-          if (record_capture_submit_result(
-                  last_submit_us, now_i64,
-                  encode_copied_frame(last_vp_src_desc_, true, now_us))) {
-            vp_frame_unencoded_ = false;
+          const bool submitted = record_capture_submit_result(
+              last_submit_us, now_i64,
+              encode_copied_frame(last_vp_src_desc_, true, now_us));
+          pending_capture_state_.on_encode_submitted(true, submitted);
+          if (submitted) {
             cursor_dirty = false;
           }
-        } else if (cursor_dirty &&
-                   record_capture_submit_result(
-                       last_submit_us, now_i64,
-                       encode_cursor_only_frame(now_us))) {
-          cursor_dirty = false;
-        } else {
-          submit_cached_frame_if_due(now_us, now_i64, need_immediate);
+          break;
         }
+        case IdleCaptureRetryAction::SubmitPendingCpuFrame: {
+          const bool submitted = record_capture_submit_result(
+              last_submit_us, now_i64,
+              encode_copied_frame(last_cpu_src_desc_, false, now_us));
+          pending_capture_state_.on_encode_submitted(false, submitted);
+          if (submitted) {
+            cursor_dirty = false;
+          }
+          break;
+        }
+        case IdleCaptureRetryAction::SubmitCursorOnlyFrame:
+          if (record_capture_submit_result(
+                  last_submit_us, now_i64,
+                  encode_cursor_only_frame(now_us))) {
+            cursor_dirty = false;
+          }
+          break;
+        case IdleCaptureRetryAction::SubmitCachedFrameIfDue:
+          submit_cached_frame_if_due(now_us, now_i64, need_immediate);
+          break;
+        case IdleCaptureRetryAction::None:
+          break;
       }
     }
 
@@ -3669,7 +3749,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     vp_input_srv_.Reset();
     vp_input_rtv_.Reset();
     vp_input_.Reset();
-    has_valid_vp_input_ = false;
+    pending_capture_state_.reset_vp();
     cursor_backup_.Reset();
     cursor_sprite_srv_.Reset();
     cursor_sprite_.Reset();
@@ -3702,7 +3782,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     has_latest_nv12_ = false;
     latest_nv12_dirty_ = false;
     last_rendered_slot_ = -1;
-    vp_frame_unencoded_ = false;
+    pending_capture_state_.reset_vp();
     {
       std::lock_guard lock(pool_mutex_);
       transient_gpu_texture_.Reset();
@@ -4907,7 +4987,7 @@ float4 main_ps(VSOut i) : SV_Target {
   }
 
   bool encode_cursor_only_frame(std::uint64_t now_us) {
-    if (cursor_backup_ == nullptr || !has_valid_vp_input_ ||
+    if (cursor_backup_ == nullptr || !pending_capture_state_.has_valid_vp_input ||
         vp_input_ == nullptr || gpu_processor_failed_) {
       return false;
     }
@@ -5725,7 +5805,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
       if (copied) {
         desc_out = upright_desc;
         last_vp_src_desc_ = upright_desc;
-        has_valid_vp_input_ = true;
+        pending_capture_state_.on_vp_frame_copied();
         has_prev_cursor_patch_ = false;
         draw_cursor_on_vp_input();
         used_gpu_vp = true;
@@ -5754,6 +5834,8 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
       bgra_format_ = desc_out.Format;
     }
     device_context_->CopyResource(bgra_staging_.Get(), source);
+    last_cpu_src_desc_ = desc_out;
+    pending_capture_state_.on_cpu_frame_copied();
     return true;
   }
 
@@ -6139,7 +6221,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
     {
       std::lock_guard lock(codec_api_mutex_);
       retired->codec_api = std::move(codec_api_);
-      last_applied_dynamic_bitrate_kbps_ = 0;
+      dynamic_bitrate_policy_.reset_applied();
     }
     dxgi_reset_token_ = 0;
     {
@@ -6572,18 +6654,34 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
       }
     }
 
+    bool recreate_for_bitrate = false;
     {
+      const std::int64_t now_ms = steady_now_ms();
       std::lock_guard lock(codec_api_mutex_);
-      const std::uint32_t pending_kbps =
-          pending_dynamic_bitrate_kbps_.exchange(0, std::memory_order_acq_rel);
-      if (pending_kbps > 0 && codec_api_ != nullptr &&
-          (last_applied_dynamic_bitrate_kbps_ == 0 ||
-           (pending_kbps > last_applied_dynamic_bitrate_kbps_
-                ? (pending_kbps - last_applied_dynamic_bitrate_kbps_)
-                : (last_applied_dynamic_bitrate_kbps_ - pending_kbps)) >=
-               250U)) {
-        last_applied_dynamic_bitrate_kbps_ = pending_kbps;
-        const UINT32 target_bps = pending_kbps * 1000U;
+      const std::uint32_t incoming_kbps =
+          pending_dynamic_bitrate_kbps_.exchange(0U, std::memory_order_acq_rel);
+      if (incoming_kbps > 0U) {
+        const std::uint32_t user_max_kbps = resolve_user_max_bitrate_kbps(
+            options_.quality_preset, options_.max_bitrate_mbps,
+            options_.usb_high_speed_cap);
+        const std::uint32_t constrained_kbps = compute_constrained_bitrate_kbps(
+            BitrateConstraintInput{
+                user_max_kbps,
+                incoming_kbps,
+                0U,
+                kMinDynamicBitrateKbps,
+                kMaxDynamicBitrateKbps,
+            });
+        dynamic_bitrate_policy_.request(constrained_kbps);
+      }
+      const auto bitrate_action = dynamic_bitrate_policy_.evaluate(now_ms);
+      if (bitrate_action == DynamicBitrateAction::RecreateEncoder) {
+        recreate_for_bitrate = true;
+      } else if (bitrate_action == DynamicBitrateAction::ApplyNow &&
+                 codec_api_ != nullptr) {
+        const std::uint32_t target_kbps =
+            dynamic_bitrate_policy_.requested_kbps;
+        const UINT32 target_bps = target_kbps * 1000U;
         const bool text_sharp =
             options_.quality_preset ==
             deskmate::protocol::StreamQualityPreset::TextSharp;
@@ -6591,20 +6689,68 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
         VariantInit(&bv);
         bv.vt = VT_UI4;
         bv.ulVal = target_bps;
-        (void)codec_api_->SetValue(&kCodecApiCommonMeanBitRate, &bv);
+        const HRESULT mean_hr =
+            codec_api_->SetValue(&kCodecApiCommonMeanBitRate, &bv);
+        if (SUCCEEDED(mean_hr)) {
+          VariantInit(&bv);
+          bv.vt = VT_UI4;
+          bv.ulVal = static_cast<ULONG>(
+              static_cast<std::uint64_t>(target_bps) *
+              (text_sharp ? 135ULL : 130ULL) / 100ULL);
+          (void)codec_api_->SetValue(&kCodecApiCommonMaxBitRate, &bv);
 
-        VariantInit(&bv);
-        bv.vt = VT_UI4;
-        bv.ulVal = static_cast<ULONG>(
-            static_cast<std::uint64_t>(target_bps) *
-            (text_sharp ? 135ULL : 130ULL) / 100ULL);
-        (void)codec_api_->SetValue(&kCodecApiCommonMaxBitRate, &bv);
-
-        VariantInit(&bv);
-        bv.vt = VT_UI4;
-        bv.ulVal = static_cast<ULONG>(
-            compute_vbv_buffer_bytes(target_bps, options_.usb_high_speed_cap));
-        (void)codec_api_->SetValue(&kCodecApiCommonBufferSize, &bv);
+          VariantInit(&bv);
+          bv.vt = VT_UI4;
+          bv.ulVal = static_cast<ULONG>(
+              compute_vbv_buffer_bytes(target_bps, options_.usb_high_speed_cap));
+          (void)codec_api_->SetValue(&kCodecApiCommonBufferSize, &bv);
+          dynamic_bitrate_policy_.record_success(target_kbps);
+        } else {
+          const bool need_recreate =
+              dynamic_bitrate_policy_.record_failure(now_ms);
+          const std::uint32_t fail_count =
+              dynamic_bitrate_policy_.consecutive_failures;
+          push_diag_log("动态码率设置失败 (target=" +
+                        std::to_string(target_kbps) + "kbps, applied=" +
+                        std::to_string(dynamic_bitrate_policy_.last_applied_kbps) +
+                        "kbps, hr=" + hex_hr(mean_hr) +
+                        ", fails=" + std::to_string(fail_count) + ")" +
+                        (need_recreate ? "，达到阈值将在关键帧边界重建编码器"
+                                       : "，将退避后重试"));
+          if (need_recreate) {
+            force_keyframe_.store(true, std::memory_order_release);
+            recreate_for_bitrate = true;
+          }
+        }
+      }
+    }
+    if (recreate_for_bitrate && running_.load(std::memory_order_acquire)) {
+      std::uint32_t target_kbps = 0U;
+      {
+        std::lock_guard lock(codec_api_mutex_);
+        target_kbps = dynamic_bitrate_policy_.requested_kbps;
+      }
+      std::string recreate_err;
+      const bool recreated =
+          create_encoder(recreate_err, sync_fallback_attempted_, false);
+      std::uint32_t applied_kbps = 0U;
+      {
+        std::lock_guard lock(codec_api_mutex_);
+        applied_kbps = last_activated_bitrate_bps_ / 1000U;
+        dynamic_bitrate_policy_.record_recreate_result(recreated, applied_kbps,
+                                                       steady_now_ms());
+      }
+      if (recreated) {
+        reset_encoder_runtime_state();
+        push_diag_log("动态码率重建编码器成功 (target=" +
+                      std::to_string(target_kbps) + "kbps, applied=" +
+                      std::to_string(applied_kbps) + "kbps)");
+      } else {
+        push_diag_log("动态码率重建编码器失败 (target=" +
+                      std::to_string(target_kbps) + "kbps): " + recreate_err);
+        if (encoder_ == nullptr) {
+          return false;
+        }
       }
     }
 
@@ -6912,7 +7058,8 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
   std::atomic<bool> idle_fps_policy_enabled_{true};
   std::atomic<int> idle_fps_{15};
   std::atomic<std::uint32_t> pending_dynamic_bitrate_kbps_{0};
-  std::uint32_t last_applied_dynamic_bitrate_kbps_{0};
+  DynamicBitratePolicy dynamic_bitrate_policy_{};
+  std::uint32_t last_activated_bitrate_bps_{0};
   std::atomic<std::uint64_t> encoded_frames_{0};
   std::atomic<std::uint64_t> received_frames_{0};
   std::atomic<std::uint64_t> idle_repeat_frames_{0};
@@ -7067,8 +7214,8 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
   ComPtr<ID3D11RenderTargetView> vp_input_rtv_;
   ComPtr<ID3D11Texture2D> vp_input_;
   D3D11_TEXTURE2D_DESC last_vp_src_desc_{};
-  bool has_valid_vp_input_{false};
-  bool vp_frame_unencoded_{false};
+  D3D11_TEXTURE2D_DESC last_cpu_src_desc_{};
+  PendingCaptureFrameState pending_capture_state_{};
   static constexpr UINT kCursorPatchSize = 192;
   ComPtr<ID3D11Texture2D> cursor_backup_;
   ComPtr<ID3D11Texture2D> cursor_sprite_;

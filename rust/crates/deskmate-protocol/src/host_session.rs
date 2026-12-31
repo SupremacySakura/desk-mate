@@ -24,10 +24,9 @@ use crate::protocol::{
     SessionReadinessMessage, SetWorkModeMessage, StreamProfile, StreamQualityMessage,
     TabletTargetInfoMessage, TextInputMessage, TrackpadBackend, VideoFrameToSend, WorkMode,
     K_AUDIO_FLAG_UPLINK_MIC, K_FLAG_KEY_FRAME, K_INPUT_CAP_CLIPBOARD_SYNC, K_INPUT_CAP_INPUT_SHARE,
-    K_INPUT_CAP_READINESS_FEEDBACK, K_INPUT_CAP_TEXT_INPUT, K_KEY_FLAG_DOWN,
-    K_KEY_FLAG_RELEASE_ALL, K_MOUSE_ACTION_BUTTON_DOWN, K_MOUSE_ACTION_BUTTON_UP,
-    K_MOUSE_ACTION_RELEASE_ALL, K_STREAM_QUALITY_FLAG_ACK, K_WORK_MODE_FLAG_ACK,
-    K_WORK_MODE_FLAG_REJECTED,
+    K_INPUT_CAP_READINESS_FEEDBACK, K_INPUT_CAP_TEXT_INPUT, K_KEY_FLAG_RELEASE_ALL,
+    K_MOUSE_ACTION_BUTTON_DOWN, K_MOUSE_ACTION_BUTTON_UP, K_MOUSE_ACTION_RELEASE_ALL,
+    K_STREAM_QUALITY_FLAG_ACK, K_WORK_MODE_FLAG_ACK, K_WORK_MODE_FLAG_REJECTED,
 };
 use crate::recovery::decode_recovery_id;
 use crate::scheduler::{
@@ -85,17 +84,7 @@ const fn is_mouse_button_state_event(ev: &InputEvent) -> bool {
 /// Returns `true` for events whose eviction could leave a touch contact, primary
 /// button, mouse button, or keyboard key/modifier stuck down on the host.
 const fn is_critical_release_event(ev: &InputEvent) -> bool {
-    match ev.kind {
-        InputKind::TouchUp | InputKind::TouchCancel => true,
-        InputKind::Key => {
-            (ev.flags & K_KEY_FLAG_DOWN) == 0 || (ev.flags & K_KEY_FLAG_RELEASE_ALL) != 0
-        }
-        InputKind::Mouse => matches!(
-            ev.pointer_id,
-            K_MOUSE_ACTION_BUTTON_UP | K_MOUSE_ACTION_RELEASE_ALL
-        ),
-        _ => false,
-    }
+    crate::protocol::is_critical_release_input_event(ev)
 }
 
 fn find_input_frame_end(events: &[InputEvent], start: usize) -> usize {
@@ -3074,7 +3063,7 @@ mod tests {
     use crate::protocol::{
         decode_control_payload, decode_header, encode_capabilities, encode_control_payload,
         encode_header, encode_stream_profile, CapabilitySet, DisplayResolution, MessageType,
-        PixelFormat, VideoEncoder, K_WIRE_HEADER_SIZE,
+        PixelFormat, VideoEncoder, K_KEY_FLAG_DOWN, K_WIRE_HEADER_SIZE,
     };
     use crate::session::NoopHostBoundary;
     use std::collections::VecDeque;

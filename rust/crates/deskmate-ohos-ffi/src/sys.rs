@@ -2047,6 +2047,48 @@ mod platform {
 
 pub use platform::*;
 
+/// Returns the system monotonic clock (`CLOCK_MONOTONIC`) in nanoseconds,
+/// matching the timebase expected by `OH_VideoDecoder_RenderOutputBufferAtTime`.
+#[cfg(unix)]
+pub fn monotonic_now_ns() -> i64 {
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: std::ffi::c_long,
+        tv_nsec: std::ffi::c_long,
+    }
+    #[cfg(target_os = "macos")]
+    const CLOCK_MONOTONIC: c_int = 6;
+    #[cfg(not(target_os = "macos"))]
+    const CLOCK_MONOTONIC: c_int = 1;
+    extern "C" {
+        fn clock_gettime(clk_id: c_int, tp: *mut Timespec) -> c_int;
+    }
+    let mut ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid stack-allocated `Timespec`.
+    unsafe {
+        let _ = clock_gettime(CLOCK_MONOTONIC, &mut ts);
+    }
+    #[cfg(target_pointer_width = "64")]
+    let (seconds, nanoseconds) = (ts.tv_sec, ts.tv_nsec);
+    #[cfg(target_pointer_width = "32")]
+    let (seconds, nanoseconds) = (i64::from(ts.tv_sec), i64::from(ts.tv_nsec));
+    seconds
+        .saturating_mul(1_000_000_000)
+        .saturating_add(nanoseconds)
+}
+
+#[cfg(not(unix))]
+pub fn monotonic_now_ns() -> i64 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let start = *EPOCH.get_or_init(Instant::now);
+    start.elapsed().as_nanos().min(i64::MAX as u128) as i64
+}
+
 /// Safe wrapper invoking `OH_NativeXComponent_SetExpectedFrameRateRange` resolved via `dlsym`.
 /// Invokes the native expected-frame-rate function for a live component.
 ///

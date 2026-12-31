@@ -500,3 +500,179 @@ fn ohos_decoder_progress_and_audio_backend_parity() {
     AudioOutputBackend::set_lan_mode(&mut audio, true);
     assert!(AudioOutputBackend::diagnostics(&audio).is_some());
 }
+
+#[test]
+fn p0_01_render_timestamp_uses_system_monotonic_clock() {
+    let window = mock::create_window(false);
+    let mut decoder = VideoDecoder::new(-1);
+    let cfg = DecoderConfig {
+        mime: "video/avc".to_string(),
+        width: 1920,
+        height: 1080,
+        frame_rate: 120.0,
+        is_10bit: false,
+        dynamic_range_mode: 0,
+        ..DecoderConfig::default()
+    };
+    assert!(unsafe { decoder.open(&cfg, window, true) });
+    let codec = decoder.codec_handle_for_test();
+
+    let in_buf = mock::create_av_buffer(64 * 1024);
+    let out_buf = mock::create_av_buffer(16);
+    mock::invoke_decoder_input_ready(codec, 0, in_buf);
+    assert!(decoder.push(vec![0, 0, 0, 1, 0x65, 0x01], 1000, true));
+    assert!(wait_until(Duration::from_millis(500), || {
+        decoder.stats().input_buffers == 1
+    }));
+
+    let before_mono_ns = sys::monotonic_now_ns();
+    mock::set_av_buffer_attr(
+        out_buf,
+        OH_AVCodecBufferAttr {
+            pts: 1000,
+            size: 16,
+            offset: 0,
+            flags: 0,
+        },
+    );
+    mock::invoke_decoder_output_ready(codec, 1, out_buf);
+    assert!(wait_until(Duration::from_millis(500), || {
+        decoder.stats().frames_rendered == 1
+    }));
+    let after_mono_ns = sys::monotonic_now_ns();
+
+    let snap = mock::decoder_snapshot(codec).expect("decoder snapshot");
+    assert_eq!(snap.rendered_outputs.len(), 1);
+    let render_ts_ns = snap.rendered_outputs[0].1;
+    assert!(
+        render_ts_ns >= before_mono_ns - 5_000_000 && render_ts_ns <= after_mono_ns + 250_000_000,
+        "render timestamp {render_ts_ns} must be anchored to CLOCK_MONOTONIC [{before_mono_ns}, {after_mono_ns}]"
+    );
+
+    decoder.close();
+    mock::destroy_av_buffer(in_buf);
+    mock::destroy_av_buffer(out_buf);
+}
+
+#[test]
+fn p1_02_live_color_profile_hot_switch_updates_surface_without_detach() {
+    use deskmate_mobile_engine::{VideoDecoderBackend, VideoDecoderConfig};
+
+    let window = mock::create_window(false);
+    let mut decoder = VideoDecoder::new(-1);
+    let cfg = VideoDecoderConfig {
+        mime: "video/hevc".to_string(),
+        width: 1920,
+        height: 1080,
+        frame_rate: 60.0,
+        color_mode: 1, // StandardSrgb
+        is_10bit: true,
+        dynamic_range_mode: 1, // SDR 10-bit
+        preferred_codec_name: String::new(),
+        lan_mode: false,
+    };
+    unsafe {
+        VideoDecoderBackend::open(&mut decoder, &cfg, window.cast()).expect("open decoder");
+    }
+    assert_eq!(
+        mock::window_snapshot(window).unwrap().color_space,
+        OH_COLORSPACE_BT709_LIMIT
+    );
+
+    // Live hot-switch sRGB -> Display P3 without detaching surface.
+    assert!(VideoDecoderBackend::apply_color_profile(
+        &mut decoder,
+        2,
+        1,
+        true
+    ));
+    assert_eq!(
+        mock::window_snapshot(window).unwrap().color_space,
+        OH_COLORSPACE_P3_LIMIT
+    );
+
+    // Live hot-switch 10-bit SDR -> HDR10 PQ without detaching surface.
+    assert!(VideoDecoderBackend::apply_color_profile(
+        &mut decoder,
+        2,
+        2,
+        true
+    ));
+    assert_eq!(
+        mock::window_snapshot(window).unwrap().color_space,
+        OH_COLORSPACE_BT2020_PQ_LIMIT
+    );
+
+    // Live downgrade back to 8-bit sRGB.
+    assert!(VideoDecoderBackend::apply_color_profile(
+        &mut decoder,
+        1,
+        0,
+        false
+    ));
+    assert_eq!(
+        mock::window_snapshot(window).unwrap().color_space,
+        OH_COLORSPACE_BT709_LIMIT
+    );
+
+    VideoDecoderBackend::close(&mut decoder);
+}
+
+#[test]
+fn p1_03_pframe_input_failure_purges_queued_dependent_pframes() {
+    let window = mock::create_window(false);
+    let mut decoder = VideoDecoder::new(-1);
+    let cfg = DecoderConfig {
+        mime: "video/avc".to_string(),
+        width: 1280,
+        height: 720,
+        frame_rate: 60.0,
+        is_10bit: false,
+        dynamic_range_mode: 0,
+        ..DecoderConfig::default()
+    };
+    assert!(unsafe { decoder.open(&cfg, window, false) });
+    let codec = decoder.codec_handle_for_test();
+
+    // 1) Initial keyframe succeeds with a large buffer.
+    let big_buf = mock::create_av_buffer(64 * 1024);
+    mock::invoke_decoder_input_ready(codec, 0, big_buf);
+    assert!(decoder.push(vec![0, 0, 0, 1, 0x65, 0x01], 1000, true));
+    assert!(wait_until(Duration::from_millis(500), || {
+        decoder.stats().input_buffers == 1
+    }));
+
+    // 2) Queue 3 dependent P-frames BEFORE the next input buffer arrives:
+    //    P1 is oversized for the 8-byte buffer (triggers capacity failure),
+    //    P2 and P3 depend on P1 and MUST be purged without reaching the codec!
+    assert!(decoder.push(vec![0xAA; 32], 2000, false));
+    assert!(decoder.push(vec![0xBB; 4], 3000, false));
+    assert!(decoder.push(vec![0xCC; 4], 4000, false));
+
+    let tiny_buf = mock::create_av_buffer(8);
+    mock::invoke_decoder_input_ready(codec, 1, tiny_buf);
+    assert!(wait_until(Duration::from_millis(500), || {
+        decoder.stats().output_errors == 1 && decoder.stats().waiting_for_keyframe
+    }));
+
+    // Provide another big input buffer: P2 and P3 MUST NOT be submitted!
+    mock::invoke_decoder_input_ready(codec, 2, big_buf);
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(
+        decoder.stats().input_buffers,
+        1,
+        "dependent P-frames after failed P-frame must be purged and never submitted"
+    );
+    assert!(decoder.consume_keyframe_request());
+
+    // Subsequent P-frame while waiting is rejected; fresh keyframe resumes decoding.
+    assert!(!decoder.push(vec![0xDD; 4], 5000, false));
+    assert!(decoder.push(vec![0, 0, 0, 1, 0x65, 0x02], 6000, true));
+    assert!(wait_until(Duration::from_millis(500), || {
+        decoder.stats().input_buffers == 2
+    }));
+
+    decoder.close();
+    mock::destroy_av_buffer(big_buf);
+    mock::destroy_av_buffer(tiny_buf);
+}

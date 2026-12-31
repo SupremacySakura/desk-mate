@@ -2,8 +2,8 @@
 
 Windows 主控端：提供与 macOS 共用的 **GPUI** 工作台与 Windows 系统托盘，持续发现 USB AOA 设备、管理 **Parsec VDD / MttVDD** 独立虚拟扩展屏、以 DXGI Desktop Duplication / Media Foundation（支持 8-bit NV12 与 10-bit P010 HEVC Main10 / HDR10）硬编推流，并将 Android / HarmonyOS 回传触控通过 `CreateSyntheticPointerDevice` / `SendInput` 注入系统。
 
-局域网连接时，主机根据 [UDP 反馈](../../docs/lan-protocol-v2.md) 调整 Media Foundation 编码目标。客户端选择的最高码率同时限制自适应码率，弱网下仍可继续降档。
-客户端请求恢复时，主机通过加密 TCP 发送带请求编号的关键帧，随后继续用 UDP 传输。
+局域网连接时，主机根据 [UDP 反馈](../../docs/lan-protocol-v2.md) 调整 Media Foundation 编码目标。最终目标同时受客户端最高码率、链路目标、多设备预算和编码器上限约束。CPU 回读路径遇到拥塞时，恢复发送后优先编码最后一次桌面变化。
+客户端请求恢复时，主机优先经健康的 UDP 发送关键帧，UDP 不可用时经加密 TCP 恢复。
 
 ## 前置驱动配置（Windows 真机必读）
 

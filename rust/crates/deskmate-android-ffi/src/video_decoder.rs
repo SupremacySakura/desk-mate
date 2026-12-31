@@ -279,6 +279,7 @@ struct PendingFrame {
     bytes: Vec<u8>,
     pts_us: i64,
     keyframe: bool,
+    gop_gen: u64,
 }
 
 #[derive(Default)]
@@ -298,6 +299,8 @@ struct SharedState {
     /// write lock held exclusively by `flush()` and `set_surface()`.
     codec_op_lock: RwLock<()>,
     flush_epoch: AtomicU64,
+    gop_gen: AtomicU64,
+    corrupted_gop_gen: AtomicU64,
     codec: Mutex<Option<CodecPtr>>,
     frame_pacer: Mutex<LanFramePacer>,
     last_push_ns: AtomicI64,
@@ -325,6 +328,8 @@ impl SharedState {
             queued_depth: AtomicUsize::new(0),
             codec_op_lock: RwLock::new(()),
             flush_epoch: AtomicU64::new(0),
+            gop_gen: AtomicU64::new(0),
+            corrupted_gop_gen: AtomicU64::new(0),
             codec: Mutex::new(None),
             frame_pacer: Mutex::new(LanFramePacer::new()),
             last_push_ns: AtomicI64::new(0),
@@ -354,6 +359,38 @@ impl SharedState {
             .ok()
             .and_then(|g| g.as_ref().map(|c| c.0))
             .unwrap_or(ptr::null_mut())
+    }
+
+    fn fail_active_gop(&self, failed_gop_gen: u64, now_ns: i64, reason: KeyframeRequestReason) {
+        self.corrupted_gop_gen
+            .fetch_max(failed_gop_gen, Ordering::AcqRel);
+        let mut has_newer_keyframe = false;
+        {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut purged = 0u64;
+            while let Some(front) = q.front() {
+                if front.keyframe && front.gop_gen > failed_gop_gen {
+                    has_newer_keyframe = true;
+                    break;
+                }
+                if !front.keyframe || front.gop_gen <= failed_gop_gen {
+                    q.pop_front();
+                    purged += 1;
+                } else {
+                    break;
+                }
+            }
+            if purged > 0 {
+                self.counters.dropped.fetch_add(purged, Ordering::Relaxed);
+                self.queued_depth.store(q.len(), Ordering::Relaxed);
+            }
+            if !has_newer_keyframe {
+                self.awaiting_keyframe.store(true, Ordering::Release);
+            }
+        }
+        if !has_newer_keyframe {
+            self.request_keyframe_if_cooled(now_ns, reason);
+        }
     }
 
     fn request_keyframe_if_cooled(&self, now_ns: i64, reason: KeyframeRequestReason) {
@@ -732,6 +769,25 @@ impl VideoDecoder {
         push_to_shared(&self.shared, access_unit, pts_us, keyframe)
     }
 
+    /// Updates cached color profile / dynamic range settings.
+    /// Returns `true` if no codec reconfigure is required, or `false` when the
+    /// open `AMediaCodec` must be reopened to activate the new color standard /
+    /// transfer format.
+    pub fn apply_color_profile(
+        &mut self,
+        color_mode: i32,
+        dynamic_range_mode: i32,
+        is_10bit: bool,
+    ) -> bool {
+        let changed = self.config.color_mode != color_mode
+            || self.config.dynamic_range_mode != dynamic_range_mode
+            || self.config.is_10bit != is_10bit;
+        self.config.color_mode = color_mode;
+        self.config.dynamic_range_mode = dynamic_range_mode;
+        self.config.is_10bit = is_10bit;
+        !self.is_open() || !changed
+    }
+
     pub fn consume_keyframe_request(&self) -> bool {
         self.consume_keyframe_request_with_reason().is_some()
     }
@@ -977,7 +1033,7 @@ fn push_to_shared(shared: &SharedState, access_unit: Vec<u8>, pts_us: i64, keyfr
             shared.counters.dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        if keyframe {
+        let gop_gen = if keyframe {
             let was_awaiting = shared.awaiting_keyframe.swap(false, Ordering::AcqRel);
             shared
                 .needs_keyframe_request
@@ -991,18 +1047,23 @@ fn push_to_shared(shared: &SharedState, access_unit: Vec<u8>, pts_us: i64, keyfr
                     .fetch_add(q.len() as u64, Ordering::Relaxed);
                 q.clear();
             }
-        } else if q.len() >= MAX_QUEUED {
-            // Never pop from the front of an active GOP: drop incoming P-frames
-            // and request a recovery IDR gated by cooldown.
-            shared.awaiting_keyframe.store(true, Ordering::Release);
-            shared.request_keyframe_if_cooled(now_ns, KeyframeRequestReason::QueueOverflow);
-            shared.counters.dropped.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
+            shared.gop_gen.fetch_add(1, Ordering::AcqRel) + 1
+        } else {
+            if q.len() >= MAX_QUEUED {
+                // Never pop from the front of an active GOP: drop incoming P-frames
+                // and request a recovery IDR gated by cooldown.
+                shared.awaiting_keyframe.store(true, Ordering::Release);
+                shared.request_keyframe_if_cooled(now_ns, KeyframeRequestReason::QueueOverflow);
+                shared.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            shared.gop_gen.load(Ordering::Acquire)
+        };
         q.push_back(PendingFrame {
             bytes: access_unit,
             pts_us,
             keyframe,
+            gop_gen,
         });
         shared.queued_depth.store(q.len(), Ordering::Relaxed);
     }
@@ -1027,7 +1088,14 @@ fn input_loop(shared: Arc<SharedState>) {
             let item = q.pop_front();
             shared.queued_depth.store(q.len(), Ordering::Relaxed);
             match item {
-                Some(f) => f,
+                Some(f) => {
+                    if !f.keyframe && f.gop_gen <= shared.corrupted_gop_gen.load(Ordering::Acquire)
+                    {
+                        shared.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    f
+                }
                 None => continue,
             }
         };
@@ -1127,8 +1195,8 @@ fn input_loop(shared: Arc<SharedState>) {
                     Some((queued, push_ns)) => {
                         shared.counters.errors.fetch_add(1, Ordering::Relaxed);
                         shared.counters.dropped.fetch_add(1, Ordering::Relaxed);
-                        shared.awaiting_keyframe.store(true, Ordering::Release);
-                        shared.request_keyframe_if_cooled(
+                        shared.fail_active_gop(
+                            frame.gop_gen,
                             push_ns,
                             KeyframeRequestReason::DecoderError,
                         );
@@ -1137,8 +1205,8 @@ fn input_loop(shared: Arc<SharedState>) {
                     None => {
                         shared.counters.errors.fetch_add(1, Ordering::Relaxed);
                         shared.counters.dropped.fetch_add(1, Ordering::Relaxed);
-                        shared.awaiting_keyframe.store(true, Ordering::Release);
-                        shared.request_keyframe_if_cooled(
+                        shared.fail_active_gop(
+                            frame.gop_gen,
                             sys::monotonic_now_ns(),
                             KeyframeRequestReason::InputFailure,
                         );
@@ -1153,8 +1221,8 @@ fn input_loop(shared: Arc<SharedState>) {
             }
             shared.counters.errors.fetch_add(1, Ordering::Relaxed);
             shared.counters.dropped.fetch_add(1, Ordering::Relaxed);
-            shared.awaiting_keyframe.store(true, Ordering::Release);
-            shared.request_keyframe_if_cooled(
+            shared.fail_active_gop(
+                frame.gop_gen,
                 sys::monotonic_now_ns(),
                 KeyframeRequestReason::InputFailure,
             );

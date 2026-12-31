@@ -1267,6 +1267,17 @@ void SessionLink::pump() {
   if (!session_->is_terminal()) {
     if (lan_udp != nullptr) {
       (void)lan_udp->pump_bind_packets(now_ns);
+      if (const auto fallback = lan_udp->take_pending_fallback_config()) {
+        if (session_->send_lan_video_config(*fallback) !=
+            deskmate::protocol::SessionCommandStatus::Ok) {
+          lan_udp->record_config_ack_send_failed();
+        }
+        drop_until_keyframe_.store(true, std::memory_order_release);
+        local_keyframe_source_.store(
+            deskmate::platform::RecoveryRequestSource::StreamChange,
+            std::memory_order_release);
+        local_keyframe_pending_.store(true, std::memory_order_release);
+      }
     }
     const bool lan_silenced = local_transport->is_lan_silenced();
     for (const auto& frame : batch) {

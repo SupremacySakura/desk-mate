@@ -200,6 +200,7 @@ struct PendingFrame {
     pts_us: i64,
     enqueued_ns: i64,
     keyframe: bool,
+    gop_gen: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -243,6 +244,8 @@ struct DecoderInner {
     jitter_tracker: DecoderJitterTracker,
     queue_wait: QueueWaitTracker,
     consecutive_errors: u32,
+    gop_gen: u64,
+    corrupted_gop_gen: u64,
     decode_ema_ms: f64,
     stats: DecoderStats,
     last_error: String,
@@ -265,6 +268,8 @@ impl DecoderInner {
             jitter_tracker: DecoderJitterTracker::new(DEFAULT_DECODER_JITTER_WINDOW_NS),
             queue_wait: QueueWaitTracker::default(),
             consecutive_errors: 0,
+            gop_gen: 0,
+            corrupted_gop_gen: 0,
             decode_ema_ms: -1.0,
             stats: DecoderStats {
                 decode_avg_ms: -1.0,
@@ -303,6 +308,52 @@ impl SharedState {
         static EPOCH: OnceLock<Instant> = OnceLock::new();
         let start = *EPOCH.get_or_init(Instant::now);
         start.elapsed().as_nanos().min(i64::MAX as u128) as i64
+    }
+
+    fn render_clock_now_ns() -> i64 {
+        sys::monotonic_now_ns()
+    }
+
+    fn fail_active_gop_locked(
+        inner: &mut DecoderInner,
+        failed_gop_gen: u64,
+        now_ns: i64,
+        source: RecoveryRequestSource,
+    ) {
+        inner.corrupted_gop_gen = inner.corrupted_gop_gen.max(failed_gop_gen);
+        // Drop any queued dependent P-frames from the corrupted GOP before a
+        // newer queued keyframe (if one already arrived) can start a fresh GOP.
+        let mut purged = 0u64;
+        let mut has_newer_keyframe = false;
+        while let Some(front) = inner.queued.front() {
+            if front.keyframe && front.gop_gen > failed_gop_gen {
+                has_newer_keyframe = true;
+                break;
+            }
+            if !front.keyframe || front.gop_gen <= failed_gop_gen {
+                inner.queued.pop_front();
+                purged += 1;
+            } else {
+                break;
+            }
+        }
+        if purged > 0 {
+            inner.push_counters.frames_dropped =
+                inner.push_counters.frames_dropped.saturating_add(purged);
+            inner.push_counters.frames_dropped_waiting_keyframe = inner
+                .push_counters
+                .frames_dropped_waiting_keyframe
+                .saturating_add(purged);
+            inner.stats.frames_dropped = inner.push_counters.frames_dropped;
+            inner.stats.frames_dropped_waiting_keyframe =
+                inner.push_counters.frames_dropped_waiting_keyframe;
+        }
+        if !has_newer_keyframe {
+            inner
+                .recovery_policy
+                .enter_waiting_for_keyframe(now_ns, source);
+            inner.sync_policy_flags();
+        }
     }
 
     fn set_error(&self, message: String) {
@@ -393,12 +444,12 @@ impl SharedState {
             // Return unused input buffer slot so the decoder pool never shrinks.
             inner.input_ready.push_front((index, buffer));
             inner.stats.output_errors += 1;
-            if frame.keyframe {
-                inner
-                    .recovery_policy
-                    .enter_waiting_for_keyframe(now_ns, RecoveryRequestSource::InputFailure);
-                inner.sync_policy_flags();
-            }
+            Self::fail_active_gop_locked(
+                &mut inner,
+                frame.gop_gen,
+                now_ns,
+                RecoveryRequestSource::InputFailure,
+            );
             return false;
         }
 
@@ -410,12 +461,12 @@ impl SharedState {
             let mut inner = self.mutex.lock().unwrap_or_else(|e| e.into_inner());
             inner.input_ready.push_front((index, buffer));
             inner.stats.output_errors += 1;
-            if frame.keyframe {
-                inner
-                    .recovery_policy
-                    .enter_waiting_for_keyframe(now_ns, RecoveryRequestSource::InputFailure);
-                inner.sync_policy_flags();
-            }
+            Self::fail_active_gop_locked(
+                &mut inner,
+                frame.gop_gen,
+                now_ns,
+                RecoveryRequestSource::InputFailure,
+            );
             return false;
         }
 
@@ -445,12 +496,12 @@ impl SharedState {
                 inner.input_ready.push_front((index, buffer));
                 inner.stats.output_errors += 1;
                 inner.consecutive_errors += 1;
-                if frame.keyframe {
-                    inner
-                        .recovery_policy
-                        .enter_waiting_for_keyframe(now_ns, RecoveryRequestSource::InputFailure);
-                    inner.sync_policy_flags();
-                }
+                Self::fail_active_gop_locked(
+                    &mut inner,
+                    frame.gop_gen,
+                    now_ns,
+                    RecoveryRequestSource::InputFailure,
+                );
                 attr_res == AV_ERR_SERVICE_DIED
                     || attr_res == AV_ERR_INVALID_STATE
                     || inner.consecutive_errors >= MAX_CONSECUTIVE_ERRORS
@@ -469,12 +520,12 @@ impl SharedState {
                 let mut inner = self.mutex.lock().unwrap_or_else(|e| e.into_inner());
                 inner.stats.output_errors += 1;
                 inner.consecutive_errors += 1;
-                if frame.keyframe {
-                    inner
-                        .recovery_policy
-                        .enter_waiting_for_keyframe(now_ns, RecoveryRequestSource::InputFailure);
-                    inner.sync_policy_flags();
-                }
+                Self::fail_active_gop_locked(
+                    &mut inner,
+                    frame.gop_gen,
+                    now_ns,
+                    RecoveryRequestSource::InputFailure,
+                );
             }
             // Any failed PushInputBuffer may leave the buffer index unreturned to the
             // codec pool; request recovery immediately to prevent permanent starvation.
@@ -506,6 +557,26 @@ impl SharedState {
         loop {
             let (frame, index, buffer) = {
                 let mut inner = self.mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut dropped = 0u64;
+                while let Some(front) = inner.queued.front() {
+                    if !front.keyframe && front.gop_gen <= inner.corrupted_gop_gen {
+                        inner.queued.pop_front();
+                        dropped += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if dropped > 0 {
+                    inner.push_counters.frames_dropped =
+                        inner.push_counters.frames_dropped.saturating_add(dropped);
+                    inner.push_counters.frames_dropped_waiting_keyframe = inner
+                        .push_counters
+                        .frames_dropped_waiting_keyframe
+                        .saturating_add(dropped);
+                    inner.stats.frames_dropped = inner.push_counters.frames_dropped;
+                    inner.stats.frames_dropped_waiting_keyframe =
+                        inner.push_counters.frames_dropped_waiting_keyframe;
+                }
                 let (Some(frame), Some((index, buffer))) =
                     (inner.queued.front(), inner.input_ready.front())
                 else {
@@ -626,12 +697,24 @@ impl SharedState {
                         )
                     };
                     let now_ns = Self::now_ns();
+                    let render_now_ns = Self::render_clock_now_ns();
                     let target_ns = frame_pacer.next_render_target_ns(
-                        now_ns,
+                        render_now_ns,
                         frame_rate,
                         lan_mode,
                         queued_depth,
                     );
+                    let skew_ns = target_ns.saturating_sub(render_now_ns);
+                    if !(-50_000_000..=250_000_000).contains(&skew_ns) {
+                        hilog_warn(
+                            LOG_DOMAIN_DESKMATE,
+                            LOG_TAG,
+                            &format!(
+                                "render timestamp skew out of range: target_ns={target_ns} now_ns={render_now_ns} skew_ms={:.2}",
+                                skew_ns as f64 / 1_000_000.0
+                            ),
+                        );
+                    }
                     let render_res = unsafe {
                         sys::OH_VideoDecoder_RenderOutputBufferAtTime(codec, event.index, target_ns)
                     };
@@ -1109,11 +1192,16 @@ impl VideoDecoder {
                 inner.queue_wait.on_push(depth);
                 return false;
             }
+            if keyframe {
+                inner.gop_gen = inner.gop_gen.saturating_add(1);
+            }
+            let gop_gen = inner.gop_gen;
             inner.queued.push_back(PendingFrame {
                 bytes: access_unit,
                 pts_us,
                 enqueued_ns: push_now_ns,
                 keyframe,
+                gop_gen,
             });
             let depth = inner.queued.len();
             inner.jitter_tracker.on_push(push_now_ns);
@@ -1877,6 +1965,7 @@ mod tests {
             pts_us: 1000,
             enqueued_ns: 1,
             keyframe: true,
+            gop_gen: 1,
         };
         let ok = shared.push_one(codec, frame, 7, buf);
         assert!(!ok);
@@ -1910,6 +1999,7 @@ mod tests {
             pts_us: 2000,
             enqueued_ns: 1,
             keyframe: true,
+            gop_gen: 1,
         };
         assert!(!shared.push_one(codec, frame, 9, buf));
         {
@@ -1948,6 +2038,7 @@ mod tests {
                 pts_us: 3000,
                 enqueued_ns: 1,
                 keyframe: true,
+                gop_gen: 1,
             });
             inner.commands.push_back(ControlCommand::Flush);
         }

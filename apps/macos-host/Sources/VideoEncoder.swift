@@ -395,6 +395,18 @@ final class VideoEncoderCore {
         defer { lock.unlock() }
         return forceKeyframeNext
     }
+
+    internal var hasPendingKeyframeRequest: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !invalidated && session != nil && forceKeyframeNext
+    }
+
+    internal var isIdleBitrateClampedForTesting: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return idleBitrateClamped
+    }
     internal func clearPendingKeyframeForTesting() {
         lock.lock()
         forceKeyframeNext = false
@@ -963,7 +975,11 @@ final class VideoEncoderCore {
     }
 
     @discardableResult
-    func updateStreamBitrateConfig(preset: StreamQualityPreset, maxBitrateMbps nextMaxMbps: Int) -> Bool {
+    func updateStreamBitrateConfig(
+        preset: StreamQualityPreset,
+        maxBitrateMbps nextMaxMbps: Int,
+        dynamicTargetKbps: Int? = nil
+    ) -> Bool {
         vtSessionLock.lock()
         defer { vtSessionLock.unlock() }
 
@@ -974,6 +990,7 @@ final class VideoEncoderCore {
         let prevApplied = appliedBitRateBps
         let prevConfigured = configuredBitRate
         let prevQuality = currentQuality
+        let savedQ = savedActiveQuality
         let wasIdleClamped = idleBitrateClamped
         lock.unlock()
 
@@ -981,18 +998,32 @@ final class VideoEncoderCore {
             return false
         }
         let clampedMax = max(0, nextMaxMbps)
-        let targetBps = Self.computeTargetBitRate(
-            width: width,
-            height: height,
-            frameRate: frameRate,
-            codec: codec,
-            qualityPreset: preset,
-            maxBitrateMbps: clampedMax,
-            pixelFormat: pixelFormat
-        )
+        let targetBps: Int
+        if let dynamicTargetKbps, dynamicTargetKbps > 0 {
+            targetBps = Self.effectiveDynamicBitrateBps(
+                requestedKbps: dynamicTargetKbps,
+                width: width,
+                height: height,
+                frameRate: frameRate,
+                codec: codec,
+                qualityPreset: preset,
+                maxBitrateMbps: clampedMax,
+                pixelFormat: pixelFormat
+            )
+        } else {
+            targetBps = Self.computeTargetBitRate(
+                width: width,
+                height: height,
+                frameRate: frameRate,
+                codec: codec,
+                qualityPreset: preset,
+                maxBitrateMbps: clampedMax,
+                pixelFormat: pixelFormat
+            )
+        }
         let presetChanged = (prevPreset != preset)
         // Exact match only: never skip a necessary adjustment (e.g. 20.1 -> 20.0 Mbps)
-        // or skip when cache was invalidated after a partial VT failure or while idle-clamped.
+        // or skip when cache was invalidated after a partial VT failure.
         if !wasIdleClamped && !presetChanged && prevMax == clampedMax && prevApplied == targetBps {
             return true
         }
@@ -1004,8 +1035,48 @@ final class VideoEncoderCore {
             preset: preset
         )
         let maxQ = Self.maxQuality(for: preset)
+        if wasIdleClamped {
+            if !presetChanged && prevMax == clampedMax && prevConfigured == targetBps {
+                return true
+            }
+            let nextActiveQuality: Double
+            if presetChanged || targetBps < prevConfigured {
+                nextActiveQuality = min(maxQ, presetChanged ? estimatedQ : min(savedQ, estimatedQ))
+            } else {
+                nextActiveQuality = min(maxQ, estimatedQ)
+            }
+            if targetBps < Self.idleBitRateBps {
+                let clampedQ = min(Self.idleQuality, nextActiveQuality)
+                let ok = applyBitrateProperties(
+                    session: activeSession,
+                    targetBps: targetBps,
+                    targetQuality: clampedQ
+                )
+                if ok {
+                    lock.lock()
+                    qualityPreset = preset
+                    maxBitrateMbps = clampedMax
+                    configuredBitRate = targetBps
+                    savedActiveQuality = nextActiveQuality
+                    currentQuality = clampedQ
+                    pendingFeedbackQuality = nil
+                    rateWindowBytes = 0
+                    rateWindowStartUptime = 0
+                    lastSpikeGuardUptime = 0
+                    lock.unlock()
+                }
+                return ok
+            }
+            lock.lock()
+            qualityPreset = preset
+            maxBitrateMbps = clampedMax
+            configuredBitRate = targetBps
+            savedActiveQuality = nextActiveQuality
+            lock.unlock()
+            return true
+        }
         let targetQuality: Double
-        if wasIdleClamped || presetChanged || targetBps < prevConfigured {
+        if presetChanged || targetBps < prevConfigured {
             targetQuality = min(maxQ, estimatedQ)
         } else {
             targetQuality = min(maxQ, max(prevQuality, estimatedQ))
@@ -1034,6 +1105,7 @@ final class VideoEncoderCore {
         let prevApplied = appliedBitRateBps
         let prevConfigured = configuredBitRate
         let prevQuality = currentQuality
+        let savedQ = savedActiveQuality
         let preset = qualityPreset
         let capMbps = maxBitrateMbps
         let wasIdleClamped = idleBitrateClamped
@@ -1053,7 +1125,7 @@ final class VideoEncoderCore {
             pixelFormat: pixelFormat
         )
         // Exact match only: never skip a cap-clamping step like 20.1 -> 20.0 Mbps,
-        // and never skip when cache was invalidated after partial VT failure or while idle-clamped.
+        // and never skip when cache was invalidated after partial VT failure.
         if !wasIdleClamped && prevApplied == targetBps {
             return true
         }
@@ -1065,10 +1137,47 @@ final class VideoEncoderCore {
             preset: preset
         )
         let maxQ = Self.maxQuality(for: preset)
-        let targetQuality: Double
         if wasIdleClamped {
-            targetQuality = min(maxQ, estimatedQ)
-        } else if targetBps < prevConfigured {
+            // Preserve the idle clamp during static screen so periodic ABR updates never
+            // oscillate VideoToolbox properties. Defer the new active target until exit from
+            // idle (or forced keyframe), unless the new target is lower than the idle clamp.
+            if prevConfigured == targetBps {
+                return true
+            }
+            let nextActiveQuality: Double
+            if targetBps < prevConfigured {
+                nextActiveQuality = min(maxQ, min(savedQ, estimatedQ))
+            } else {
+                nextActiveQuality = min(maxQ, estimatedQ)
+            }
+            if targetBps < Self.idleBitRateBps {
+                let clampedQ = min(Self.idleQuality, nextActiveQuality)
+                let ok = applyBitrateProperties(
+                    session: activeSession,
+                    targetBps: targetBps,
+                    targetQuality: clampedQ
+                )
+                if ok {
+                    lock.lock()
+                    configuredBitRate = targetBps
+                    savedActiveQuality = nextActiveQuality
+                    currentQuality = clampedQ
+                    pendingFeedbackQuality = nil
+                    rateWindowBytes = 0
+                    rateWindowStartUptime = 0
+                    lastSpikeGuardUptime = 0
+                    lock.unlock()
+                }
+                return ok
+            }
+            lock.lock()
+            configuredBitRate = targetBps
+            savedActiveQuality = nextActiveQuality
+            lock.unlock()
+            return true
+        }
+        let targetQuality: Double
+        if targetBps < prevConfigured {
             targetQuality = min(maxQ, min(prevQuality, estimatedQ))
         } else {
             targetQuality = min(maxQ, max(prevQuality, estimatedQ))
@@ -1104,7 +1213,7 @@ final class VideoEncoderCore {
         lock.lock()
         let activeSession = invalidated ? nil : session
         let wasClamped = idleBitrateClamped
-        let activeTargetBps = appliedBitRateBps ?? configuredBitRate
+        let activeTargetBps = configuredBitRate > 0 ? configuredBitRate : (appliedBitRateBps ?? 0)
         let restoreQ = savedActiveQuality
         let liveQ = currentQuality
         lock.unlock()
@@ -1144,6 +1253,7 @@ final class VideoEncoderCore {
                 targetQuality: restoreQ
             ) {
                 lock.lock()
+                appliedBitRateBps = restoreBps
                 currentQuality = restoreQ
                 pendingFeedbackQuality = nil
                 idleBitrateClamped = false

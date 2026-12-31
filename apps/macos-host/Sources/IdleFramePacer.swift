@@ -194,6 +194,12 @@ final class IdleFramePacer {
 
     private var pendingLivePixelBuffer: CVPixelBuffer?
     private var idleSnapshotPixelBuffer: CVPixelBuffer?
+    private var recoveryLivePixelBuffer: CVPixelBuffer?
+    private var recoverySnapshotPixelBuffer: CVPixelBuffer?
+    private var recoverySnapshotGeneration: UInt64 = 0
+    private var lastRecoveryEmitTime: Double = 0
+    private(set) var recoveryCopyCount = 0
+    static let recoveryKeyframeMinIntervalSeconds: Double = 0.1
     private var lastSubmittedPTS: CMTime = .invalid
     private var nextIdleDueTime: Double = 0
     private var lastLiveFrameTime: Double = 0
@@ -285,6 +291,18 @@ final class IdleFramePacer {
         idleSnapshotPixelBuffer != nil
     }
 
+    var hasRecoveryFrame: Bool {
+        recoverySnapshotPixelBuffer != nil || recoveryLivePixelBuffer != nil
+    }
+
+    var hasMaterializedRecoverySnapshot: Bool {
+        recoverySnapshotPixelBuffer != nil
+    }
+
+    var currentRecoverySnapshotGeneration: UInt64 {
+        recoverySnapshotGeneration
+    }
+
     var currentLastSubmittedPTS: CMTime {
         lastSubmittedPTS
     }
@@ -305,9 +323,21 @@ final class IdleFramePacer {
         self.idleFps = resolvedIdleFps
 
         guard resolvedIdleFps > 0 else {
+            let preservedSnapshot = idleSnapshotPixelBuffer
+            let preservedLive = pendingLivePixelBuffer
+            let preservedGeneration = recoverySnapshotGeneration
             self.idleIntervalSeconds = 0.0
             self.idleGraceSeconds = 0.0
             invalidateCachedFrames()
+            if preservedGeneration > 0 {
+                if let preservedSnapshot {
+                    recoverySnapshotPixelBuffer = preservedSnapshot
+                    recoverySnapshotGeneration = preservedGeneration
+                } else if let preservedLive {
+                    recoveryLivePixelBuffer = preservedLive
+                    recoverySnapshotGeneration = preservedGeneration
+                }
+            }
             return
         }
 
@@ -327,6 +357,7 @@ final class IdleFramePacer {
         guard wasEnabled else {
             // Re-enabling from off: buffers were cleared while disabled; pacing resumes
             // cleanly as soon as the next live frame arrives.
+            invalidateRecoverySnapshot()
             return
         }
 
@@ -383,11 +414,13 @@ final class IdleFramePacer {
 
     /// Records a newly captured ScreenCaptureKit frame and returns a strictly monotonic PTS.
     /// Keeps at most 1 live `CVPixelBuffer` reference with zero copy during active motion;
-    /// when idle pacing is disabled, releases/avoids retaining any `SCStream` buffer.
+    /// when idle pacing is disabled, releases the idle-pacing buffers while retaining at most
+    /// one generation-tagged recovery frame slot for on-demand IDR recovery.
     func recordLiveFrame(
         pixelBuffer: CVPixelBuffer,
         presentationTime: CMTime,
-        now: Double
+        now: Double,
+        generation: UInt64 = 0
     ) -> CMTime {
         guard isEnabled else {
             pendingLivePixelBuffer = nil
@@ -398,10 +431,21 @@ final class IdleFramePacer {
             nextIdleDueTime = 0
             lastLiveFrameTime = 0
             lastIdleEmitTime = 0
+            if generation > 0 {
+                recoveryLivePixelBuffer = pixelBuffer
+                recoverySnapshotPixelBuffer = nil
+                recoverySnapshotGeneration = generation
+            } else {
+                invalidateRecoverySnapshot()
+            }
             return clampMonotonicPTS(presentationTime)
         }
         pendingLivePixelBuffer = pixelBuffer
         idleSnapshotPixelBuffer = nil
+        recoveryLivePixelBuffer = nil
+        recoverySnapshotPixelBuffer = nil
+        recoverySnapshotGeneration = generation
+        lastRecoveryEmitTime = 0
         inIdlePhase = false
         isIdlePaced = false
         idleElapsedSeconds = 0.0
@@ -534,11 +578,79 @@ final class IdleFramePacer {
         return false
     }
 
+    /// Promotes any retained live recovery buffer into an independent bi-planar YUV
+    /// IOSurface snapshot and immediately releases the SCStream buffer reference.
+    /// Returns true if an independent recovery snapshot matching `expectedGeneration` is ready.
+    @discardableResult
+    func materializeRecoverySnapshot(expectedGeneration: UInt64) -> Bool {
+        guard expectedGeneration > 0, recoverySnapshotGeneration == expectedGeneration else {
+            invalidateRecoverySnapshot()
+            return false
+        }
+        if recoverySnapshotPixelBuffer != nil {
+            recoveryLivePixelBuffer = nil
+            return true
+        }
+        guard let live = recoveryLivePixelBuffer else {
+            return false
+        }
+        recoveryLivePixelBuffer = nil
+        guard let copied = Self.copyBiPlanarYUVPixelBuffer(live) else {
+            recoverySnapshotGeneration = 0
+            return false
+        }
+        recoverySnapshotPixelBuffer = copied
+        recoveryCopyCount += 1
+        return true
+    }
+
+    /// Produces a single one-shot recovery frame for an explicit IDR request when
+    /// idle pacing is disabled (`.off`). Strictly enforces generation matching and
+    /// minimum cooldown spacing so callers never emit cross-generation stale frames
+    /// or spam VideoToolbox during retries.
+    func makeRecoveryKeyframeFrame(
+        expectedGeneration: UInt64,
+        now: Double,
+        hostTime: CMTime = CMClockGetTime(CMClockGetHostTimeClock()),
+        minIntervalSeconds: Double = recoveryKeyframeMinIntervalSeconds
+    ) -> PacedIdleFrame? {
+        guard !isEnabled else { return nil }
+        guard expectedGeneration > 0, recoverySnapshotGeneration == expectedGeneration else {
+            invalidateRecoverySnapshot()
+            return nil
+        }
+        if lastRecoveryEmitTime > 0 && now >= lastRecoveryEmitTime &&
+            (now - lastRecoveryEmitTime) < minIntervalSeconds {
+            return nil
+        }
+        guard materializeRecoverySnapshot(expectedGeneration: expectedGeneration),
+              let snapshot = recoverySnapshotPixelBuffer else {
+            return nil
+        }
+        lastRecoveryEmitTime = now
+        let pts = clampMonotonicPTS(hostTime)
+        let duration = CMTime(seconds: 1.0 / max(1.0, targetFrameRate), preferredTimescale: 60000)
+        return PacedIdleFrame(
+            pixelBuffer: snapshot,
+            presentationTime: pts,
+            duration: duration
+        )
+    }
+
+    /// Drops any retained recovery live buffer or snapshot immediately.
+    func invalidateRecoverySnapshot() {
+        recoveryLivePixelBuffer = nil
+        recoverySnapshotPixelBuffer = nil
+        recoverySnapshotGeneration = 0
+        lastRecoveryEmitTime = 0
+    }
+
     /// Invalidates cached pixel buffers (e.g. on color profile switch or disabling idle pacing)
     /// while preserving monotonic PTS continuity until the next live frame arrives.
     func invalidateCachedFrames() {
         pendingLivePixelBuffer = nil
         idleSnapshotPixelBuffer = nil
+        invalidateRecoverySnapshot()
         inIdlePhase = false
         isIdlePaced = false
         idleElapsedSeconds = 0.0

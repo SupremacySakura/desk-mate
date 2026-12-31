@@ -2015,6 +2015,8 @@ bool dm_lan_udp_sender_handle_video_config(
     uint64_t now_ns,
     DmLanVideoConfigMessage *out_ack);
 bool dm_lan_udp_sender_pump_bind_packets(DmLanUdpVideoSender *sender, uint64_t now_ns);
+bool dm_lan_udp_sender_take_pending_fallback_config(
+    const DmLanUdpVideoSender *sender, DmLanVideoConfigMessage *out_ack);
 uint32_t dm_lan_udp_sender_on_transport_feedback(
     DmLanUdpVideoSender *sender,
     const DmLanTransportFeedbackMessage *feedback);

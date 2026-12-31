@@ -210,6 +210,15 @@ impl VideoDecoderBackend for VideoDecoder {
         VideoDecoder::close(self);
     }
 
+    fn apply_color_profile(
+        &mut self,
+        color_mode: i32,
+        dynamic_range_mode: i32,
+        is_10bit: bool,
+    ) -> bool {
+        VideoDecoder::apply_color_profile(self, color_mode, dynamic_range_mode, is_10bit)
+    }
+
     fn consume_keyframe_request(&mut self) -> bool {
         VideoDecoder::consume_keyframe_request(self)
     }

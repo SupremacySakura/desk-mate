@@ -10,7 +10,8 @@ use std::sync::Arc;
 use deskmate_protocol::protocol::{
     decode_touch_bar_lyric_state, decode_touch_bar_media_art, decode_touch_bar_media_state,
     decode_touch_bar_spectrum, decode_touch_bar_subscribe, decode_touch_bar_system_state,
-    is_multi_touch_frame_commit, is_multi_touch_frame_event, AudioCodec, AudioFrame,
+    is_coalescable_input_event, is_critical_release_input_event, is_multi_touch_frame_commit,
+    is_multi_touch_frame_event, try_coalesce_mouse_input_event, AudioCodec, AudioFrame,
     ColorProfileMessage, ColorProfileMode, ControlOpcode, DynamicRangeMode, InputEvent, InputKind,
     MicControlCommand, MicControlMessage, PenInputEvent, PenPhase, StreamQualityMessage,
     StreamQualityPreset, TouchBarArtFormat, TouchBarLyricStateMessage, TouchBarMediaArtMessage,
@@ -47,6 +48,33 @@ pub enum OrderedInputItem {
     Text(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InputResyncFlags {
+    pub touch: bool,
+    pub key: bool,
+    pub mouse: bool,
+}
+
+impl InputResyncFlags {
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.touch || self.key || self.mouse
+    }
+
+    pub fn note_evicted(&mut self, ev: &InputEvent) {
+        match ev.kind {
+            InputKind::Key => self.key = true,
+            InputKind::Mouse => self.mouse = true,
+            InputKind::TouchDown
+            | InputKind::TouchMove
+            | InputKind::TouchUp
+            | InputKind::TouchCancel
+            | InputKind::Scroll
+            | InputKind::Pen => self.touch = true,
+        }
+    }
+}
+
 /// Queue preserving strict FIFO ordering across pointer/keyboard input and UTF-8 text.
 #[derive(Debug)]
 pub struct OrderedInputQueue {
@@ -55,7 +83,7 @@ pub struct OrderedInputQueue {
     pen_queue: VecDeque<PenInputEvent>,
     next_seq: u64,
     input_rejected: u64,
-    input_resync_pending: bool,
+    input_resync: InputResyncFlags,
     touch_enabled: bool,
     touches: TouchTracker,
 }
@@ -66,12 +94,12 @@ impl Default for OrderedInputQueue {
     }
 }
 
-pub(crate) const fn is_terminal_touch_kind(kind: InputKind) -> bool {
-    matches!(kind, InputKind::TouchUp | InputKind::TouchCancel)
+pub(crate) const fn is_terminal_input_event(ev: &InputEvent) -> bool {
+    is_critical_release_input_event(ev)
 }
 
-pub(crate) const fn is_coalescable_input_kind(kind: InputKind) -> bool {
-    matches!(kind, InputKind::TouchMove | InputKind::Scroll)
+pub(crate) const fn is_coalescable_input(ev: &InputEvent) -> bool {
+    is_coalescable_input_event(ev)
 }
 
 pub(crate) const fn is_critical_pen_phase(phase: PenPhase) -> bool {
@@ -103,13 +131,11 @@ fn find_input_frame_end(queue: &VecDeque<(u64, InputEvent)>, start: usize) -> us
 }
 
 fn frame_is_coalescable(queue: &VecDeque<(u64, InputEvent)>, start: usize, end: usize) -> bool {
-    start < end
-        && end <= queue.len()
-        && (start..end).all(|i| is_coalescable_input_kind(queue[i].1.kind))
+    start < end && end <= queue.len() && (start..end).all(|i| is_coalescable_input(&queue[i].1))
 }
 
-fn frame_has_terminal_touch(queue: &VecDeque<(u64, InputEvent)>, start: usize, end: usize) -> bool {
-    (start..end.min(queue.len())).any(|i| is_terminal_touch_kind(queue[i].1.kind))
+fn frame_has_terminal_input(queue: &VecDeque<(u64, InputEvent)>, start: usize, end: usize) -> bool {
+    (start..end.min(queue.len())).any(|i| is_terminal_input_event(&queue[i].1))
 }
 
 impl OrderedInputQueue {
@@ -121,7 +147,7 @@ impl OrderedInputQueue {
             pen_queue: VecDeque::new(),
             next_seq: 0,
             input_rejected: 0,
-            input_resync_pending: false,
+            input_resync: InputResyncFlags::default(),
             touch_enabled: false,
             touches: TouchTracker::new(10),
         }
@@ -152,17 +178,22 @@ impl OrderedInputQueue {
         self.input_rejected = self.input_rejected.saturating_add(1);
     }
 
+    pub fn take_input_resync_flags(&mut self) -> InputResyncFlags {
+        std::mem::take(&mut self.input_resync)
+    }
+
     pub fn take_input_resync_pending(&mut self) -> bool {
-        std::mem::replace(&mut self.input_resync_pending, false)
+        self.take_input_resync_flags().any()
     }
 
     fn evict_input_range(&mut self, start: usize, end: usize, non_coalescable: bool) {
         let count = end.saturating_sub(start);
-        self.input_queue.drain(start..end);
-        self.input_rejected = self.input_rejected.saturating_add(count as u64);
-        if non_coalescable && count > 0 {
-            self.input_resync_pending = true;
+        for (_, ev) in self.input_queue.drain(start..end) {
+            if non_coalescable {
+                self.input_resync.note_evicted(&ev);
+            }
         }
+        self.input_rejected = self.input_rejected.saturating_add(count as u64);
     }
 
     pub fn push_input(&mut self, event: InputEvent) -> bool {
@@ -177,8 +208,21 @@ impl OrderedInputQueue {
         if frame.is_empty() {
             return 0;
         }
-        let incoming_coalescable = frame.iter().all(|e| is_coalescable_input_kind(e.kind));
-        let incoming_terminal = frame.iter().any(|e| is_terminal_touch_kind(e.kind));
+        if frame.len() > MAX_QUEUED_INPUT {
+            self.input_rejected = self.input_rejected.saturating_add(frame.len() as u64);
+            return 0;
+        }
+        if frame.len() == 1 {
+            if let Some((seq, last)) = self.input_queue.back_mut() {
+                if seq.wrapping_add(1) == self.next_seq
+                    && try_coalesce_mouse_input_event(last, &frame[0])
+                {
+                    return 1;
+                }
+            }
+        }
+        let incoming_coalescable = frame.iter().all(is_coalescable_input);
+        let incoming_terminal = frame.iter().any(is_terminal_input_event);
 
         if incoming_coalescable && self.input_queue.len() + frame.len() > MAX_QUEUED_INPUT {
             self.input_rejected = self.input_rejected.saturating_add(frame.len() as u64);
@@ -205,7 +249,7 @@ impl OrderedInputQueue {
             pos = 0;
             while pos < self.input_queue.len() {
                 let end = find_input_frame_end(&self.input_queue, pos);
-                if !frame_has_terminal_touch(&self.input_queue, pos, end) {
+                if !frame_has_terminal_input(&self.input_queue, pos, end) {
                     self.evict_input_range(pos, end, true);
                     evicted = true;
                     break;
@@ -215,9 +259,11 @@ impl OrderedInputQueue {
             if evicted {
                 continue;
             }
-            // Pass 3: all queued frames contain terminal touch events; preserve incoming terminal frames.
-            if incoming_terminal || self.input_queue.is_empty() {
-                break;
+            // All queued frames contain releases. Only a new release can
+            // displace one, with a host reset covering any lost release.
+            if !incoming_terminal || self.input_queue.is_empty() {
+                self.input_rejected = self.input_rejected.saturating_add(frame.len() as u64);
+                return 0;
             }
             let first_end = find_input_frame_end(&self.input_queue, 0);
             self.evict_input_range(0, first_end, true);
@@ -322,7 +368,7 @@ impl OrderedInputQueue {
         self.pen_queue.clear();
         self.touches.reset();
         self.next_seq = 0;
-        self.input_resync_pending = false;
+        self.input_resync = InputResyncFlags::default();
     }
 
     #[must_use]

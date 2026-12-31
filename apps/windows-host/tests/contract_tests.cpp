@@ -16,9 +16,7 @@
 #include "deskmate/windows/color_convert.hpp"
 #include "deskmate/windows/display_path_planner.hpp"
 #include "deskmate/windows/display_topology.hpp"
-#ifndef _WIN32
 #include "deskmate/windows/host_controller.hpp"
-#endif
 #include "deskmate/windows/host_session.hpp"
 #include "deskmate/windows/host_state.hpp"
 #include "deskmate/windows/input_injector.hpp"
@@ -19070,6 +19068,223 @@ void test_windows_external_mouse_injection() {
   }
 }
 
+void test_p1_04_priority_bitrate_hard_ceiling_and_abr_guard() {
+  using namespace deskmate::windows;
+  // User max bitrate resolution (manual clamp + Auto preset/USB-speed caps).
+  CHECK(resolve_user_max_bitrate_kbps(
+            deskmate::protocol::StreamQualityPreset::Standard, 15, false) ==
+        15000U);
+  CHECK(resolve_user_max_bitrate_kbps(
+            deskmate::protocol::StreamQualityPreset::Standard, 3, false) ==
+        5000U);
+  CHECK(resolve_user_max_bitrate_kbps(
+            deskmate::protocol::StreamQualityPreset::TextSharp, 200, false) ==
+        120000U);
+  CHECK(resolve_user_max_bitrate_kbps(
+            deskmate::protocol::StreamQualityPreset::Standard, 0, false) ==
+        24000U);
+  CHECK(resolve_user_max_bitrate_kbps(
+            deskmate::protocol::StreamQualityPreset::TextSharp, 0, true) ==
+        36000U);
+  CHECK(resolve_user_max_bitrate_kbps(
+            deskmate::protocol::StreamQualityPreset::TextSharp, 0, false) ==
+        60000U);
+
+  // Unified constraint formula: min(user_max, link_abr, multi_device_budget,
+  // encoder_max) clamped to [encoder_min, encoder_max].
+  CHECK(compute_constrained_bitrate_kbps(BitrateConstraintInput{
+            15000U, 0U, 22326U, kMinDynamicBitrateKbps,
+            kMaxDynamicBitrateKbps}) == 15000U);
+  CHECK(compute_constrained_bitrate_kbps(BitrateConstraintInput{
+            15000U, 10000U, 14884U, kMinDynamicBitrateKbps,
+            kMaxDynamicBitrateKbps}) == 10000U);
+  CHECK(compute_constrained_bitrate_kbps(BitrateConstraintInput{
+            15000U, 15000U, 7674U, kMinDynamicBitrateKbps,
+            kMaxDynamicBitrateKbps}) == 7674U);
+  CHECK(compute_constrained_bitrate_kbps(BitrateConstraintInput{
+            15000U, 2000U, 15000U, kMinDynamicBitrateKbps,
+            kMaxDynamicBitrateKbps}) == kMinDynamicBitrateKbps);
+  CHECK(compute_constrained_bitrate_kbps(BitrateConstraintInput{
+            0U, 150000U, 140000U, kMinDynamicBitrateKbps,
+            kMaxDynamicBitrateKbps}) == kMaxDynamicBitrateKbps);
+
+  // Report example: user cap 15 Mbps, prioritized (1.6) vs background (0.55).
+  {
+    const std::vector<PriorityBudgetEntry> entries{
+        PriorityBudgetEntry{15000U, 0U, 15000U,
+                            priority_tier_weight("prioritized"),
+                            kMinDynamicBitrateKbps, kMaxDynamicBitrateKbps},
+        PriorityBudgetEntry{15000U, 0U, 15000U,
+                            priority_tier_weight("background"),
+                            kMinDynamicBitrateKbps, kMaxDynamicBitrateKbps},
+    };
+    const auto allocs = allocate_priority_bitrate_budgets(entries);
+    CHECK(allocs.size() == 2U);
+    CHECK(allocs[0].relative_share > 1.48 && allocs[0].relative_share < 1.50);
+    CHECK(allocs[0].multi_device_budget_kbps > 15000U);
+    CHECK(allocs[0].final_bitrate_kbps == 15000U);
+    CHECK(allocs[1].final_bitrate_kbps > 7600U &&
+          allocs[1].final_bitrate_kbps < 7750U);
+    CHECK(allocs[1].final_bitrate_kbps < allocs[0].final_bitrate_kbps);
+  }
+
+  // Weak-network ABR drop: prioritized device at 10 Mbps ABR must NOT be
+  // pulled back up to the 15 Mbps user cap by priority weighting.
+  {
+    const std::vector<PriorityBudgetEntry> entries{
+        PriorityBudgetEntry{15000U, 10000U, 15000U,
+                            priority_tier_weight("prioritized"),
+                            kMinDynamicBitrateKbps, kMaxDynamicBitrateKbps},
+        PriorityBudgetEntry{15000U, 15000U, 15000U,
+                            priority_tier_weight("background"),
+                            kMinDynamicBitrateKbps, kMaxDynamicBitrateKbps},
+    };
+    const auto allocs = allocate_priority_bitrate_budgets(entries);
+    CHECK(allocs.size() == 2U);
+    CHECK(allocs[0].final_bitrate_kbps == 10000U);
+    CHECK(allocs[1].final_bitrate_kbps < 15000U);
+  }
+}
+
+void test_p1_05_dynamic_bitrate_failure_backoff_and_recreate() {
+  using namespace deskmate::windows;
+  // Scenario 1: first failure does not update applied -> backoff -> retry succeeds.
+  {
+    DynamicBitratePolicy policy;
+    policy.sync_applied(15000U);
+    CHECK(policy.last_applied_kbps == 15000U);
+
+    policy.request(10000U);
+    CHECK(policy.evaluate(0) == DynamicBitrateAction::ApplyNow);
+    CHECK(!policy.record_failure(0));
+    CHECK(policy.last_applied_kbps == 15000U);
+    CHECK(policy.requested_kbps == 10000U);
+    CHECK(policy.pending);
+    CHECK(policy.consecutive_failures == 1U);
+
+    // Repeating the same request during backoff must not clear backoff.
+    policy.request(10000U);
+    CHECK(policy.evaluate(100) == DynamicBitrateAction::None);
+    CHECK(policy.evaluate(249) == DynamicBitrateAction::None);
+    CHECK(policy.evaluate(250) == DynamicBitrateAction::ApplyNow);
+
+    policy.record_success(10000U);
+    CHECK(policy.last_applied_kbps == 10000U);
+    CHECK(!policy.pending);
+    CHECK(!policy.recreate_needed);
+    CHECK(policy.consecutive_failures == 0U);
+  }
+
+  // Scenario 2: consecutive failures reach threshold -> controlled recreate.
+  {
+    DynamicBitratePolicy policy;
+    policy.sync_applied(15000U);
+    policy.request(8000U);
+
+    CHECK(policy.evaluate(0) == DynamicBitrateAction::ApplyNow);
+    CHECK(!policy.record_failure(0));
+    CHECK(policy.last_applied_kbps == 15000U);
+    CHECK(policy.evaluate(249) == DynamicBitrateAction::None);
+
+    CHECK(policy.evaluate(250) == DynamicBitrateAction::ApplyNow);
+    CHECK(!policy.record_failure(250));
+    CHECK(policy.last_applied_kbps == 15000U);
+    CHECK(policy.evaluate(749) == DynamicBitrateAction::None);
+
+    CHECK(policy.evaluate(750) == DynamicBitrateAction::ApplyNow);
+    CHECK(policy.record_failure(750));
+    CHECK(policy.last_applied_kbps == 15000U);
+    CHECK(policy.recreate_needed);
+    CHECK(policy.evaluate(750) == DynamicBitrateAction::RecreateEncoder);
+
+    // Failed recreate backs off instead of tight-looping.
+    policy.record_recreate_result(false, 0U, 750);
+    CHECK(policy.recreate_needed);
+    CHECK(policy.last_applied_kbps == 15000U);
+    CHECK(policy.evaluate(2749) == DynamicBitrateAction::None);
+    CHECK(policy.evaluate(2750) == DynamicBitrateAction::RecreateEncoder);
+
+    // Successful recreate commits the new applied bitrate.
+    policy.record_recreate_result(true, 8000U, 2750);
+    CHECK(policy.last_applied_kbps == 8000U);
+    CHECK(!policy.pending);
+    CHECK(!policy.recreate_needed);
+    CHECK(policy.consecutive_failures == 0U);
+  }
+
+  // Scenario 3: resetting applied state preserves requested target.
+  {
+    DynamicBitratePolicy policy;
+    policy.sync_applied(15000U);
+    policy.request(9000U);
+    policy.reset_applied();
+    CHECK(policy.last_applied_kbps == 0U);
+    CHECK(policy.requested_kbps == 9000U);
+    CHECK(policy.pending);
+    CHECK(policy.evaluate(0) == DynamicBitrateAction::ApplyNow);
+  }
+}
+
+void test_p1_06_cpu_readback_pending_frame_not_lost() {
+  using namespace deskmate::windows;
+  PendingCaptureFrameState state;
+  // Last desktop change lands in CPU staging buffer and is skipped due to congestion.
+  state.on_cpu_frame_copied();
+  state.on_encode_submitted(false, false);
+  CHECK(state.cpu_frame_unencoded);
+  CHECK(state.has_valid_cpu_staging);
+  CHECK(!state.vp_frame_unencoded);
+
+  // While congested or pacing-blocked, nothing is submitted.
+  CHECK(state.choose_idle_action(true, true, false) ==
+        IdleCaptureRetryAction::None);
+  CHECK(state.choose_idle_action(false, false, false) ==
+        IdleCaptureRetryAction::None);
+
+  // Desktop is now permanently static; once congestion clears, pending CPU frame
+  // must be flushed BEFORE cursor-only or static repeat frames.
+  CHECK(state.choose_idle_action(false, true, true) ==
+        IdleCaptureRetryAction::SubmitPendingCpuFrame);
+  CHECK(state.choose_idle_action(false, true, false) ==
+        IdleCaptureRetryAction::SubmitPendingCpuFrame);
+
+  // Transient submit failure keeps pending CPU frame armed for retry.
+  state.on_encode_submitted(false, false);
+  CHECK(state.cpu_frame_unencoded);
+  CHECK(state.choose_idle_action(false, true, false) ==
+        IdleCaptureRetryAction::SubmitPendingCpuFrame);
+
+  // Once submitted successfully, static repeats resume with the updated frame.
+  state.on_encode_submitted(false, true);
+  CHECK(!state.cpu_frame_unencoded);
+  CHECK(state.choose_idle_action(false, true, false) ==
+        IdleCaptureRetryAction::SubmitCachedFrameIfDue);
+
+  // Switching capture paths clears the superseded buffer's pending flag.
+  state.on_vp_frame_copied();
+  CHECK(state.vp_frame_unencoded);
+  state.on_cpu_frame_copied();
+  CHECK(state.cpu_frame_unencoded);
+  CHECK(!state.vp_frame_unencoded);
+
+  // VP rebuild must not drop a valid pending CPU frame.
+  state.reset_vp();
+  CHECK(state.cpu_frame_unencoded);
+  CHECK(!state.has_valid_vp_input);
+
+  // Full reset and CPU reset clear pending CPU state.
+  state.reset_cpu();
+  CHECK(!state.cpu_frame_unencoded);
+  CHECK(!state.has_valid_cpu_staging);
+  state.on_cpu_frame_copied();
+  state.on_vp_frame_copied();
+  state.reset();
+  CHECK(!state.cpu_frame_unencoded);
+  CHECK(!state.has_valid_cpu_staging);
+  CHECK(!state.vp_frame_unencoded);
+  CHECK(!state.has_valid_vp_input);
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
   if (argc == 2 && std::string_view(argv[1]) == "--strict-dxgi-probe") {
@@ -19231,6 +19446,9 @@ int main(int argc, char** argv) {
   test_p0_05_lan_trust_revocation_persist_failure();
   test_p1_06_dual_device_mic_preemption_no_stale_pcm();
   test_windows_external_mouse_injection();
+  test_p1_04_priority_bitrate_hard_ceiling_and_abr_guard();
+  test_p1_05_dynamic_bitrate_failure_backoff_and_recreate();
+  test_p1_06_cpu_readback_pending_frame_not_lost();
 #ifndef _WIN32
   test_p0_02_mic_start_stop_send_failure_and_deferred_stop();
 #endif

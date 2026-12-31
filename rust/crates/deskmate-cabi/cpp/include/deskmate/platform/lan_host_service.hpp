@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
 
 namespace deskmate::platform {
 
@@ -458,6 +459,14 @@ class LanUdpVideoSender {
   }
   bool pump_bind_packets(std::uint64_t now_ns) {
     return dm_lan_udp_sender_pump_bind_packets(handle_.get(), now_ns);
+  }
+  [[nodiscard]] std::optional<protocol::LanVideoConfigMessage>
+  take_pending_fallback_config() noexcept {
+    DmLanVideoConfigMessage ack{};
+    if (!dm_lan_udp_sender_take_pending_fallback_config(handle_.get(), &ack)) {
+      return std::nullopt;
+    }
+    return protocol::detail::from_c_lvc(ack);
   }
   std::uint32_t on_transport_feedback(
       const protocol::LanTransportFeedbackMessage& feedback) noexcept {

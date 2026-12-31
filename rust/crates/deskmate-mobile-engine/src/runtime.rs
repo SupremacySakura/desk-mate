@@ -15,11 +15,12 @@ use deskmate_protocol::io::{ByteIo, MonotonicClock};
 use deskmate_protocol::lan_policy::{parse_pairing_uri, LanPairingEndpoint, LanPolicyError};
 use deskmate_protocol::lan_transport::EncryptedByteIo;
 use deskmate_protocol::protocol::{
-    decode_refresh_hz, is_multi_touch_frame_commit, is_multi_touch_frame_event, AudioFrame,
-    ClientPlatform, ColorProfileMode, DisplayResolution, DynamicRangeMode, InputEvent, InputKind,
-    MicControlCommand, PenInputEvent, PenPhase, PixelFormat, StreamQualityPreset, VideoEncoder,
-    WorkMode, K_CLIPBOARD_MAX_UTF8_BYTES, K_INPUT_FLAG_FRAME_COMMIT, K_MAX_CAPABILITY_ITEMS,
-    K_MAX_TEXT_INPUT_BYTES, K_MIC_CONTROL_FLAG_PERMISSION_DENIED,
+    decode_refresh_hz, is_multi_touch_frame_commit, is_multi_touch_frame_event,
+    try_coalesce_mouse_input_event, AudioFrame, ClientPlatform, ColorProfileMode,
+    DisplayResolution, DynamicRangeMode, InputEvent, InputKind, MicControlCommand, PenInputEvent,
+    PenPhase, PixelFormat, StreamQualityPreset, VideoEncoder, WorkMode, K_CLIPBOARD_MAX_UTF8_BYTES,
+    K_INPUT_FLAG_FRAME_COMMIT, K_KEY_FLAG_RELEASE_ALL, K_MAX_CAPABILITY_ITEMS,
+    K_MAX_TEXT_INPUT_BYTES, K_MIC_CONTROL_FLAG_PERMISSION_DENIED, K_MOUSE_ACTION_RELEASE_ALL,
 };
 use deskmate_protocol::session::{
     session_failure_name, DeviceSessionConfig, SessionCommandStatus, SessionFailure, SessionState,
@@ -29,7 +30,7 @@ use deskmate_transport::lan_socket::TcpByteIo;
 use deskmate_transport::performance_diagnostics::RecoveryRequestSource;
 
 use crate::engine::MobileEngine;
-use crate::engine_state::{ClipboardCallback, TransportKind};
+use crate::engine_state::{ClipboardCallback, InputResyncFlags, TransportKind};
 use crate::media::{AudioOutputBackend, VideoDecoderBackend, VideoProgress};
 use crate::mic_abi::{MicState, NativeMicCapturer};
 use crate::mic_lifecycle::PcmCallback;
@@ -778,8 +779,7 @@ impl RuntimeCommand {
     const fn is_droppable_on_overflow(&self) -> bool {
         match self {
             Self::SendInput(ev) => {
-                crate::engine_state::is_coalescable_input_kind(ev.kind)
-                    && !is_multi_touch_frame_event(ev)
+                crate::engine_state::is_coalescable_input(ev) && !is_multi_touch_frame_event(ev)
             }
             Self::SendPenInput(ev) => !crate::engine_state::is_critical_pen_phase(ev.phase),
             Self::SendUplinkMicPcm { .. } => true,
@@ -863,7 +863,7 @@ fn queued_range_is_droppable(q: &VecDeque<QueuedCommand>, start: usize, end: usi
         return false;
     }
     (start..end).all(|idx| match &q[idx].command {
-        RuntimeCommand::SendInput(ev) => crate::engine_state::is_coalescable_input_kind(ev.kind),
+        RuntimeCommand::SendInput(ev) => crate::engine_state::is_coalescable_input(ev),
         cmd => cmd.is_droppable_on_overflow(),
     })
 }
@@ -899,7 +899,7 @@ fn find_evictable_critical_range(q: &VecDeque<QueuedCommand>) -> Option<(usize, 
     while pos < q.len() {
         let end = find_queued_input_frame_end(q, pos);
         let non_terminal_input = (pos..end).all(|idx| match &q[idx].command {
-            RuntimeCommand::SendInput(ev) => !crate::engine_state::is_terminal_touch_kind(ev.kind),
+            RuntimeCommand::SendInput(ev) => !crate::engine_state::is_terminal_input_event(ev),
             RuntimeCommand::SendPenInput(pen) => {
                 !crate::engine_state::is_terminal_pen_phase(pen.phase)
             }
@@ -962,7 +962,7 @@ struct CommandQueue {
     latest_wins_mask: u32,
     pending_multitouch_frame: Vec<InputEvent>,
     pending_multitouch_epoch: u64,
-    input_resync_pending: bool,
+    input_resync: InputResyncFlags,
     pen_resync_pending: bool,
 }
 
@@ -982,7 +982,7 @@ impl CommandQueue {
             latest_wins_mask: 0,
             pending_multitouch_frame: Vec::new(),
             pending_multitouch_epoch: 0,
-            input_resync_pending: false,
+            input_resync: InputResyncFlags::default(),
             pen_resync_pending: false,
         }
     }
@@ -994,7 +994,7 @@ impl CommandQueue {
                 self.droppable_slots = self.droppable_slots.saturating_sub(1);
             } else {
                 match &entry.command {
-                    RuntimeCommand::SendInput(_) => self.input_resync_pending = true,
+                    RuntimeCommand::SendInput(ev) => self.input_resync.note_evicted(ev),
                     RuntimeCommand::SendPenInput(_) => self.pen_resync_pending = true,
                     other if latest_wins_bit(other).is_some() => recompute_mask = true,
                     _ => {}
@@ -1056,6 +1056,19 @@ impl CommandQueue {
         session_epoch: u64,
         cmd: RuntimeCommand,
     ) -> Option<RuntimeCommand> {
+        if let RuntimeCommand::SendInput(ev) = &cmd {
+            if ev.kind == InputKind::Mouse {
+                if let Some(last) = self.queue.back_mut() {
+                    if last.session_epoch == session_epoch {
+                        if let RuntimeCommand::SendInput(prev) = &mut last.command {
+                            if try_coalesce_mouse_input_event(prev, ev) {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let RuntimeCommand::SetSurface(surface, 0) = cmd {
             for entry in self.queue.iter_mut().rev() {
                 if let RuntimeCommand::SetSurface(_, existing_seq) = &entry.command {
@@ -1097,9 +1110,7 @@ impl CommandQueue {
             }
         }
         let frame_len = frame.len();
-        let frame_droppable = frame
-            .iter()
-            .all(|ev| crate::engine_state::is_coalescable_input_kind(ev.kind));
+        let frame_droppable = frame.iter().all(crate::engine_state::is_coalescable_input);
         self.enqueue_frame(
             epoch,
             frame.into_iter().map(RuntimeCommand::SendInput),
@@ -1130,9 +1141,7 @@ impl CommandQueue {
             return;
         };
         let droppable = match &cmd {
-            RuntimeCommand::SendInput(ev) => {
-                crate::engine_state::is_coalescable_input_kind(ev.kind)
-            }
+            RuntimeCommand::SendInput(ev) => crate::engine_state::is_coalescable_input(ev),
             other => other.is_droppable_on_overflow(),
         };
         self.enqueue_frame(session_epoch, std::iter::once(cmd), 1, droppable);
@@ -1168,11 +1177,11 @@ impl CommandQueue {
         true
     }
 
-    fn drain_all(&mut self) -> (Vec<QueuedCommand>, bool, bool) {
+    fn drain_all(&mut self) -> (Vec<QueuedCommand>, InputResyncFlags, bool) {
         let items: Vec<QueuedCommand> = self.queue.drain(..).collect();
         self.droppable_slots = 0;
         self.latest_wins_mask = 0;
-        let input_resync = std::mem::replace(&mut self.input_resync_pending, false);
+        let input_resync = std::mem::take(&mut self.input_resync);
         let pen_resync = std::mem::replace(&mut self.pen_resync_pending, false);
         (items, input_resync, pen_resync)
     }
@@ -1183,13 +1192,18 @@ impl CommandQueue {
         self.latest_wins_mask = compute_latest_wins_mask(&self.queue);
         self.pending_multitouch_frame.clear();
         self.pending_multitouch_epoch = 0;
-        self.input_resync_pending = false;
+        self.input_resync = InputResyncFlags::default();
         self.pen_resync_pending = false;
     }
 
     #[cfg(test)]
     fn input_resync_pending(&self) -> bool {
-        self.input_resync_pending
+        self.input_resync.any()
+    }
+
+    #[cfg(test)]
+    fn input_resync_flags(&self) -> InputResyncFlags {
+        self.input_resync
     }
 
     #[cfg(test)]
@@ -1200,6 +1214,36 @@ impl CommandQueue {
     #[cfg(test)]
     fn pending_multitouch_len(&self) -> usize {
         self.pending_multitouch_frame.len()
+    }
+}
+
+fn emit_input_resync_events(
+    resync: InputResyncFlags,
+    timestamp_us: u64,
+    mut emit: impl FnMut(InputEvent),
+) {
+    if resync.touch {
+        emit(InputEvent {
+            kind: InputKind::TouchCancel,
+            timestamp_us,
+            ..InputEvent::default()
+        });
+    }
+    if resync.key {
+        emit(InputEvent {
+            kind: InputKind::Key,
+            flags: K_KEY_FLAG_RELEASE_ALL,
+            timestamp_us,
+            ..InputEvent::default()
+        });
+    }
+    if resync.mouse {
+        emit(InputEvent {
+            kind: InputKind::Mouse,
+            pointer_id: K_MOUSE_ACTION_RELEASE_ALL,
+            timestamp_us,
+            ..InputEvent::default()
+        });
     }
 }
 
@@ -1831,9 +1875,7 @@ where
             while pos < events.len() {
                 let end = find_input_slice_frame_end(&events, pos);
                 let frame = &events[pos..end];
-                let frame_droppable = frame
-                    .iter()
-                    .all(|ev| crate::engine_state::is_coalescable_input_kind(ev.kind));
+                let frame_droppable = frame.iter().all(crate::engine_state::is_coalescable_input);
                 q.enqueue_frame(
                     session_epoch,
                     frame.iter().copied().map(RuntimeCommand::SendInput),
@@ -4906,21 +4948,11 @@ fn usb_worker_main<V, A, M>(
                 let mut q = shared.commands.lock().unwrap_or_else(|e| e.into_inner());
                 q.drain_all()
             };
-            let had_commands = !pending.is_empty() || input_resync || pen_resync;
+            let had_commands = !pending.is_empty() || input_resync.any() || pen_resync;
             let resync_ts_us = shared.clock.now_ns_val() / 1_000;
-            if input_resync {
-                engine.send_input(InputEvent {
-                    kind: InputKind::TouchCancel,
-                    pointer_id: 0,
-                    flags: 0,
-                    x: 0.0,
-                    y: 0.0,
-                    dx: 0.0,
-                    dy: 0.0,
-                    keycode: 0,
-                    timestamp_us: resync_ts_us,
-                });
-            }
+            emit_input_resync_events(input_resync, resync_ts_us, |ev| {
+                engine.send_input(ev);
+            });
             if pen_resync {
                 engine.send_pen_input(PenInputEvent {
                     phase: PenPhase::Cancel,
@@ -5726,24 +5758,13 @@ fn lan_worker_main<V, A, M>(
                 q.drain_all()
             };
             let resync_ts_us = shared.clock.now_ns_val() / 1_000;
-            if input_resync {
-                let ev = InputEvent {
-                    kind: InputKind::TouchCancel,
-                    pointer_id: 0,
-                    flags: 0,
-                    x: 0.0,
-                    y: 0.0,
-                    dx: 0.0,
-                    dy: 0.0,
-                    keycode: 0,
-                    timestamp_us: resync_ts_us,
-                };
+            emit_input_resync_events(input_resync, resync_ts_us, |ev| {
                 if let Some(engine) = session.mobile_engine() {
                     engine.send_input(ev);
                 } else {
                     let _ = session.send_input(&ev);
                 }
-            }
+            });
             if pen_resync {
                 let pen = PenInputEvent {
                     phase: PenPhase::Cancel,
@@ -8397,7 +8418,7 @@ mod tests {
             assert!(q.input_resync_pending());
             q.drain_all()
         };
-        assert!(input_resync);
+        assert!(input_resync.any());
         assert!(!pen_resync);
         assert_eq!(drained.len(), MAX_RUNTIME_COMMANDS);
         let tail_commit = matches!(
@@ -9225,19 +9246,9 @@ mod tests {
                 }
             }
             let (pending, resync, _) = rt.shared.commands.lock().unwrap().drain_all();
-            if resync {
-                engine.send_input(InputEvent {
-                    kind: InputKind::TouchCancel,
-                    pointer_id: 0,
-                    flags: 0,
-                    x: 0.0,
-                    y: 0.0,
-                    dx: 0.0,
-                    dy: 0.0,
-                    keycode: 0,
-                    timestamp_us: 900_000 + batch,
-                });
-            }
+            emit_input_resync_events(resync, 900_000 + batch, |ev| {
+                engine.send_input(ev);
+            });
             apply_pending_commands_to_engine(pending, epoch, &mut engine, &rt.shared);
             engine.pump();
             host.pump();
@@ -11040,5 +11051,106 @@ mod tests {
             json.contains(r#""error":"connect_timeout""#),
             "expected detail error, got {json}"
         );
+    }
+
+    #[test]
+    fn p1_08_command_queue_protects_key_mouse_releases_coalesces_mouse_and_emits_resync() {
+        use deskmate_protocol::protocol::{
+            K_KEY_FLAG_DOWN, K_MOUSE_ACTION_BUTTON_DOWN, K_MOUSE_ACTION_BUTTON_UP,
+            K_MOUSE_ACTION_MOVE, K_MOUSE_BUTTON_LEFT, K_MOUSE_FLAG_RELATIVE,
+        };
+
+        let mut q = CommandQueue::new();
+        // Consecutive relative mouse moves coalesce in-place by summing deltas.
+        q.enqueue_single_input(
+            1,
+            InputEvent {
+                kind: InputKind::Mouse,
+                pointer_id: K_MOUSE_ACTION_MOVE,
+                flags: K_MOUSE_FLAG_RELATIVE,
+                dx: 2.0,
+                dy: -3.0,
+                timestamp_us: 1,
+                ..InputEvent::default()
+            },
+        );
+        q.enqueue_single_input(
+            1,
+            InputEvent {
+                kind: InputKind::Mouse,
+                pointer_id: K_MOUSE_ACTION_MOVE,
+                flags: K_MOUSE_FLAG_RELATIVE,
+                dx: 5.5,
+                dy: 1.5,
+                timestamp_us: 2,
+                ..InputEvent::default()
+            },
+        );
+        assert_eq!(q.len(), 1);
+        let (items, resync, _) = q.drain_all();
+        assert!(!resync.any());
+        match items[0].command {
+            RuntimeCommand::SendInput(ev) => {
+                assert!((ev.dx - 7.5).abs() < 1e-5 && (ev.dy + 1.5).abs() < 1e-5);
+            }
+            _ => panic!("expected SendInput"),
+        }
+
+        // Fill CommandQueue with KeyUp + MouseButtonUp at head, followed by KeyDown + MouseButtonDown.
+        q.enqueue_single_input(
+            1,
+            InputEvent {
+                kind: InputKind::Key,
+                flags: 0,
+                keycode: 0x04,
+                timestamp_us: 10,
+                ..InputEvent::default()
+            },
+        );
+        q.enqueue_single_input(
+            1,
+            InputEvent {
+                kind: InputKind::Mouse,
+                pointer_id: K_MOUSE_ACTION_BUTTON_UP,
+                keycode: K_MOUSE_BUTTON_LEFT,
+                timestamp_us: 11,
+                ..InputEvent::default()
+            },
+        );
+        for i in 2..(MAX_RUNTIME_COMMANDS + 2) {
+            q.enqueue_single_input(
+                1,
+                InputEvent {
+                    kind: if i % 2 == 0 {
+                        InputKind::Key
+                    } else {
+                        InputKind::Mouse
+                    },
+                    pointer_id: if i % 2 == 0 {
+                        0
+                    } else {
+                        K_MOUSE_ACTION_BUTTON_DOWN
+                    },
+                    flags: if i % 2 == 0 { K_KEY_FLAG_DOWN } else { 0 },
+                    keycode: if i % 2 == 0 {
+                        0x05
+                    } else {
+                        K_MOUSE_BUTTON_LEFT
+                    },
+                    timestamp_us: 100 + i as u64,
+                    ..InputEvent::default()
+                },
+            );
+        }
+        let flags = q.input_resync_flags();
+        assert!(flags.key && flags.mouse);
+        let (drained, drained_flags, _) = q.drain_all();
+        assert!(drained_flags.key && drained_flags.mouse);
+        assert!(drained
+            .iter()
+            .any(|e| matches!(e.command, RuntimeCommand::SendInput(ev) if ev.timestamp_us == 10)));
+        assert!(drained
+            .iter()
+            .any(|e| matches!(e.command, RuntimeCommand::SendInput(ev) if ev.timestamp_us == 11)));
     }
 }

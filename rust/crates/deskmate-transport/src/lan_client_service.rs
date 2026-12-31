@@ -55,6 +55,8 @@ use crate::lan_socket::{
 pub const K_LAN_FEEDBACK_INTERVAL_US: u64 = 250_000;
 pub const K_LAN_UDP_BIND_RETRY_DELAY_US: u64 = 300_000;
 pub const K_LAN_UDP_BIND_MAX_RETRIES: u8 = 3;
+pub const K_LAN_UDP_STALL_FEEDBACK_DELAY_US: u64 = 600_000;
+pub const K_LAN_UDP_STALL_BIND_PROBE_INTERVAL_US: u64 = 600_000;
 pub const K_LAN_UDP_RENEGOTIATE_MAX_ATTEMPTS: u8 = 2;
 pub const K_LAN_UDP_RENEGOTIATE_BASE_DELAY_US: u64 = 600_000;
 pub const K_LAN_VIDEO_CONFIG_MAX_RETRIES: u8 = 6;
@@ -706,6 +708,7 @@ impl Default for LanClientStats {
 pub struct LanMediaPumpOutput {
     pub udp_frames: Vec<LanReassembledFrame>,
     pub should_request_idr: bool,
+    pub reference_loss_detected: bool,
     pub feedback_sent: bool,
 }
 
@@ -721,6 +724,9 @@ struct MediaState {
     udp_audio_callback: Option<AudioCallback>,
     win_rx_bytes: u64,
     received_any_udp: bool,
+    last_udp_rx_us: u64,
+    last_udp_frame_completed_us: u64,
+    last_udp_stall_probe_us: u64,
     renegotiate_in_flight: bool,
     udp_renegotiate_successes: u32,
 }
@@ -785,6 +791,8 @@ pub struct LanClientSession {
     udp_rx_stop: Arc<AtomicBool>,
     udp_audio_active_flag: Arc<AtomicBool>,
     async_idr_needed: Arc<AtomicBool>,
+    async_reference_loss_seen: Arc<AtomicBool>,
+    local_recovery_gated: Arc<AtomicBool>,
     session_recovery_gated: Arc<AtomicBool>,
     target_frame_interval_us: Arc<AtomicU64>,
     udp_rx_thread: Option<JoinHandle<()>>,
@@ -859,6 +867,9 @@ impl LanClientSession {
                 udp_audio_callback: None,
                 win_rx_bytes: 0,
                 received_any_udp: false,
+                last_udp_rx_us: 0,
+                last_udp_frame_completed_us: 0,
+                last_udp_stall_probe_us: 0,
                 renegotiate_in_flight: false,
                 udp_renegotiate_successes: 0,
             })),
@@ -869,6 +880,8 @@ impl LanClientSession {
             udp_rx_stop: Arc::new(AtomicBool::new(false)),
             udp_audio_active_flag: Arc::new(AtomicBool::new(false)),
             async_idr_needed: Arc::new(AtomicBool::new(false)),
+            async_reference_loss_seen: Arc::new(AtomicBool::new(false)),
+            local_recovery_gated: Arc::new(AtomicBool::new(false)),
             session_recovery_gated: Arc::new(AtomicBool::new(false)),
             target_frame_interval_us: Arc::new(AtomicU64::new(16_667)),
             udp_rx_thread: None,
@@ -1294,6 +1307,9 @@ impl LanClientSession {
         self.last_feedback_us = 0;
         self.udp_audio_active_flag.store(false, Ordering::Release);
         self.async_idr_needed.store(false, Ordering::Release);
+        self.async_reference_loss_seen
+            .store(false, Ordering::Release);
+        self.local_recovery_gated.store(false, Ordering::Release);
         self.session_recovery_gated.store(false, Ordering::Release);
 
         {
@@ -1304,6 +1320,9 @@ impl LanClientSession {
             m.received_udp_audio.clear();
             m.win_rx_bytes = 0;
             m.received_any_udp = false;
+            m.last_udp_rx_us = 0;
+            m.last_udp_frame_completed_us = 0;
+            m.last_udp_stall_probe_us = 0;
             m.renegotiate_in_flight = false;
             m.udp_renegotiate_successes = 0;
         }
@@ -1370,6 +1389,9 @@ impl LanClientSession {
         self.last_feedback_us = 0;
         self.udp_audio_active_flag.store(false, Ordering::Release);
         self.async_idr_needed.store(false, Ordering::Release);
+        self.async_reference_loss_seen
+            .store(false, Ordering::Release);
+        self.local_recovery_gated.store(false, Ordering::Release);
         self.session_recovery_gated.store(false, Ordering::Release);
         if let Some(mut enc) = self.encrypted_io.take() {
             enc.cancel();
@@ -1383,6 +1405,9 @@ impl LanClientSession {
         m.received_udp_audio.clear();
         m.win_rx_bytes = 0;
         m.received_any_udp = false;
+        m.last_udp_rx_us = 0;
+        m.last_udp_frame_completed_us = 0;
+        m.last_udp_stall_probe_us = 0;
         let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
         s.connected = false;
         s.udp_active = false;
@@ -1711,18 +1736,32 @@ impl LanClientSession {
         let host_forced_tcp = ack.udp_port == 0 || self.udp.is_none();
         let force_tcp = ack_has_fallback_flag || host_forced_tcp;
         let audio_enabled = (ack.flags & K_LAN_VIDEO_CONFIG_FLAG_UDP_AUDIO) != 0;
+        let was_udp_active = self.udp_active;
         let was_fallback_tcp = self.fallback_tcp;
         let should_reset_stats = stream_changed || force_tcp != was_fallback_tcp;
 
         let reneg_successes = if force_tcp {
             let expected_self_fallback_flags =
                 K_LAN_VIDEO_CONFIG_FLAG_ACK | K_LAN_VIDEO_CONFIG_FLAG_FALLBACK_TCP;
-            let is_self_fallback_echo = !stream_changed
-                && !host_forced_tcp
+            let recoverable_flags_match = !host_forced_tcp
                 && ack_has_fallback_flag
-                && ack.flags == expected_self_fallback_flags
+                && ack.flags == expected_self_fallback_flags;
+            let is_self_fallback_echo = !stream_changed
+                && recoverable_flags_match
                 && self.self_fallback_origin == Some((ack.video_stream_id, ack.key_epoch));
-            if !is_self_fallback_echo {
+            let is_host_recoverable_fallback = !stream_changed
+                && recoverable_flags_match
+                && !is_self_fallback_echo
+                && ack.video_stream_id != 0
+                && self.udp_renegotiate_attempts < K_LAN_UDP_RENEGOTIATE_MAX_ATTEMPTS;
+            if is_host_recoverable_fallback {
+                let backoff_us =
+                    K_LAN_UDP_RENEGOTIATE_BASE_DELAY_US << self.udp_renegotiate_attempts.min(3);
+                self.recoverable_udp_fallback = true;
+                self.renegotiate_seen_tcp_frame = false;
+                self.renegotiate_earliest_us = now_us.saturating_add(backoff_us);
+                self.self_fallback_origin = Some((ack.video_stream_id, ack.key_epoch));
+            } else if !is_self_fallback_echo {
                 self.self_fallback_origin = None;
                 self.recoverable_udp_fallback = false;
                 self.renegotiate_seen_tcp_frame = false;
@@ -1734,7 +1773,13 @@ impl LanClientSession {
             self.pending_fallback_config_notify = false;
             self.legacy_udp_keyframe_for_request = None;
             self.udp_audio_active_flag.store(false, Ordering::Release);
-            self.async_idr_needed.store(false, Ordering::Release);
+            self.local_recovery_gated.store(false, Ordering::Release);
+            self.async_reference_loss_seen
+                .store(false, Ordering::Release);
+            if was_udp_active {
+                self.async_idr_needed.store(true, Ordering::Release);
+                self.session_recovery_gated.store(true, Ordering::Release);
+            }
             let mut m = self.media.lock().unwrap_or_else(|e| e.into_inner());
             if !is_self_fallback_echo {
                 m.renegotiate_in_flight = false;
@@ -1745,6 +1790,9 @@ impl LanClientSession {
             m.received_udp_audio.clear();
             m.win_rx_bytes = 0;
             m.received_any_udp = false;
+            m.last_udp_rx_us = 0;
+            m.last_udp_frame_completed_us = 0;
+            m.last_udp_stall_probe_us = 0;
             m.udp_renegotiate_successes
         } else {
             self.host_udp_port = ack.udp_port;
@@ -1763,6 +1811,9 @@ impl LanClientSession {
                 .store(audio_enabled, Ordering::Release);
             if stream_changed {
                 self.async_idr_needed.store(false, Ordering::Release);
+                self.async_reference_loss_seen
+                    .store(false, Ordering::Release);
+                self.local_recovery_gated.store(false, Ordering::Release);
             }
             let mut m = self.media.lock().unwrap_or_else(|e| e.into_inner());
             let stream_id = ack.video_stream_id.max(1);
@@ -1789,6 +1840,9 @@ impl LanClientSession {
             }
             m.win_rx_bytes = 0;
             m.received_any_udp = false;
+            m.last_udp_rx_us = 0;
+            m.last_udp_frame_completed_us = 0;
+            m.last_udp_stall_probe_us = 0;
             m.udp_renegotiate_successes
         };
 
@@ -1891,6 +1945,8 @@ impl LanClientSession {
         stats: &Mutex<LanClientStats>,
         audio_active_flag: &AtomicBool,
         async_idr_needed: &AtomicBool,
+        async_reference_loss_seen: &AtomicBool,
+        local_recovery_gated: &AtomicBool,
         session_recovery_gated: &AtomicBool,
         target_frame_interval_us: u64,
         now_us: u64,
@@ -1904,6 +1960,7 @@ impl LanClientSession {
         let mut direct_frames = Vec::new();
         let mut audio_events = Vec::new();
         let mut batch_requests_idr = false;
+        let mut batch_reference_loss = false;
         let mut need_wake = false;
         let audio_cb;
 
@@ -1929,8 +1986,12 @@ impl LanClientSession {
                 if let Some(ref mut reasm) = m.reassembler {
                     let prev_accepted = reasm.stats().accepted_datagrams;
                     let res = reasm.feed_datagram(pkt, now_us);
-                    if reasm.stats().accepted_datagrams > prev_accepted {
+                    let accepted = reasm.stats().accepted_datagrams > prev_accepted;
+                    let lost_reference = reasm.take_reference_loss_detected();
+                    if accepted {
                         m.received_any_udp = true;
+                        m.last_udp_rx_us = now_us;
+                        m.last_udp_stall_probe_us = 0;
                         m.win_rx_bytes = m.win_rx_bytes.saturating_add(len as u64);
                         if m.renegotiate_in_flight {
                             m.renegotiate_in_flight = false;
@@ -1942,7 +2003,15 @@ impl LanClientSession {
                     if res.should_request_idr {
                         batch_requests_idr = true;
                     }
+                    if lost_reference {
+                        batch_reference_loss = true;
+                        // A keyframe queued before this loss cannot reopen the
+                        // gate for P-frames that depend on the missing picture.
+                        batch_frames.clear();
+                        m.async_ready_frames.clear();
+                    }
                     if res.status == LanReassembleStatus::Completed {
+                        m.last_udp_frame_completed_us = now_us;
                         if let Some(frame) = res.frame {
                             batch_frames.push(frame);
                         }
@@ -1962,13 +2031,33 @@ impl LanClientSession {
                     batch_requests_idr = true;
                     expired_or_held_update = true;
                 }
+                let lost_reference = reasm.take_reference_loss_detected();
+                if lost_reference {
+                    batch_reference_loss = true;
+                    expired_or_held_update = true;
+                }
+                if reasm.poll_deferred_idr(now_us) {
+                    batch_requests_idr = true;
+                    expired_or_held_update = true;
+                }
+                if lost_reference {
+                    batch_frames.clear();
+                    m.async_ready_frames.clear();
+                }
                 if !ready_held.is_empty() {
                     expired_or_held_update = true;
+                    m.last_udp_frame_completed_us = now_us;
                     batch_frames.extend(ready_held);
                 }
             }
-            if batch_requests_idr {
-                async_idr_needed.store(true, Ordering::Release);
+            if batch_requests_idr || batch_reference_loss {
+                if batch_requests_idr {
+                    async_idr_needed.store(true, Ordering::Release);
+                }
+                if batch_reference_loss {
+                    async_reference_loss_seen.store(true, Ordering::Release);
+                    local_recovery_gated.store(true, Ordering::Release);
+                }
                 session_recovery_gated.store(true, Ordering::Release);
                 need_wake = true;
             }
@@ -1976,6 +2065,8 @@ impl LanClientSession {
                 completed_count = batch_frames.len();
                 let can_direct = on_frame.is_some()
                     && !batch_requests_idr
+                    && !batch_reference_loss
+                    && !local_recovery_gated.load(Ordering::Acquire)
                     && !session_recovery_gated.load(Ordering::Acquire)
                     && !async_idr_needed.load(Ordering::Acquire)
                     && m.async_ready_frames.is_empty();
@@ -2040,6 +2131,7 @@ impl LanClientSession {
 
     fn emit_udp_frame<I, C, B>(
         session: &mut DeviceSession<I, C, B>,
+        local_recovery_gated: &AtomicBool,
         legacy_udp_keyframe_for_request: &mut Option<u32>,
         frame: LanReassembledFrame,
         dest: &mut Vec<LanReassembledFrame>,
@@ -2048,7 +2140,9 @@ impl LanClientSession {
         C: MonotonicClock + Clone,
         B: DeviceBoundary,
     {
+        let local_gated = local_recovery_gated.load(Ordering::Acquire);
         if session.recovery_gated() {
+            local_recovery_gated.store(false, Ordering::Release);
             if frame.is_keyframe && frame.is_recovery_idr {
                 let _ = session.acknowledge_external_recovery_idr();
                 *legacy_udp_keyframe_for_request = None;
@@ -2060,6 +2154,16 @@ impl LanClientSession {
             } else if session.recovery_id().is_none()
                 || *legacy_udp_keyframe_for_request != session.recovery_id()
             {
+                return;
+            }
+        } else if local_gated {
+            // Second reference loss happened inside the 250ms IDR throttle window:
+            // hold back dependent P-frames locally until either a fresh keyframe
+            // arrives or the deferred IDR request fires.
+            if frame.is_keyframe {
+                local_recovery_gated.store(false, Ordering::Release);
+                *legacy_udp_keyframe_for_request = None;
+            } else {
                 return;
             }
         } else {
@@ -2088,6 +2192,8 @@ impl LanClientSession {
                     &self.stats,
                     &self.udp_audio_active_flag,
                     &self.async_idr_needed,
+                    &self.async_reference_loss_seen,
+                    &self.local_recovery_gated,
                     &self.session_recovery_gated,
                     target_frame_interval_us,
                     now_us,
@@ -2097,16 +2203,53 @@ impl LanClientSession {
             }
         }
 
-        let received_any_udp = {
+        let (received_any_udp, deferred_idr, pending_ref_loss, should_send_stall_probe) = {
             let mut m = self.media.lock().unwrap_or_else(|e| e.into_inner());
             while let Some(frame) = m.async_ready_frames.pop_front() {
                 out.udp_frames.push(frame);
             }
-            m.received_any_udp
+            let mut deferred_idr = false;
+            let mut pending_ref_loss = false;
+            if let Some(ref mut reasm) = m.reassembler {
+                if reasm.take_reference_loss_detected() {
+                    pending_ref_loss = true;
+                }
+                if reasm.poll_deferred_idr(now_us) {
+                    deferred_idr = true;
+                }
+            }
+            let stalled = self.udp_active
+                && m.received_any_udp
+                && m.last_udp_rx_us > 0
+                && now_us.saturating_sub(m.last_udp_rx_us) >= K_LAN_UDP_STALL_FEEDBACK_DELAY_US;
+            let send_probe = stalled
+                && (m.last_udp_stall_probe_us == 0
+                    || now_us.saturating_sub(m.last_udp_stall_probe_us)
+                        >= K_LAN_UDP_STALL_BIND_PROBE_INTERVAL_US);
+            if send_probe {
+                m.last_udp_stall_probe_us = now_us;
+            }
+            (
+                m.received_any_udp,
+                deferred_idr,
+                pending_ref_loss,
+                send_probe,
+            )
         };
 
-        if self.async_idr_needed.swap(false, Ordering::AcqRel) {
+        if pending_ref_loss {
+            self.local_recovery_gated.store(true, Ordering::Release);
+            self.session_recovery_gated.store(true, Ordering::Release);
+            out.reference_loss_detected = true;
+        }
+        if self.async_reference_loss_seen.swap(false, Ordering::AcqRel) {
+            out.reference_loss_detected = true;
+        }
+        if self.async_idr_needed.swap(false, Ordering::AcqRel) || deferred_idr {
             out.should_request_idr = true;
+        }
+        if should_send_stall_probe {
+            self.send_udp_bind_burst();
         }
 
         if self.udp_active
@@ -2149,8 +2292,14 @@ impl LanClientSession {
                     m.received_udp_audio.clear();
                     m.win_rx_bytes = 0;
                     m.received_any_udp = false;
+                    m.last_udp_rx_us = 0;
+                    m.last_udp_frame_completed_us = 0;
+                    m.last_udp_stall_probe_us = 0;
                     m.udp_renegotiate_successes
                 };
+                self.local_recovery_gated.store(false, Ordering::Release);
+                self.async_reference_loss_seen
+                    .store(false, Ordering::Release);
                 let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
                 Self::reset_stream_stats_locked(&mut s);
                 s.udp_active = false;
@@ -2180,9 +2329,16 @@ impl LanClientSession {
             m.win_rx_bytes = 0;
             let elapsed_ms = (elapsed_us / 1000).max(1);
             let rx_kbps = ((rx_bytes.saturating_mul(8)) / elapsed_ms).min(1_000_000) as u32;
+            let udp_rx_stalled = m.last_udp_rx_us > 0
+                && now_us.saturating_sub(m.last_udp_rx_us) >= K_LAN_UDP_STALL_FEEDBACK_DELAY_US;
             if let Some(ref mut reasm) = m.reassembler {
-                if reasm.has_window_samples() {
-                    let fb = reasm.take_window_feedback(rtt_us, rx_kbps);
+                if reasm.has_window_samples() || udp_rx_stalled {
+                    let fb_rx_kbps = if reasm.has_window_samples() {
+                        rx_kbps
+                    } else {
+                        0
+                    };
+                    let fb = reasm.take_window_feedback(rtt_us, fb_rx_kbps);
                     let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
                     s.rtt_us = fb.rtt_us;
                     s.jitter_us = fb.jitter_us;
@@ -2253,6 +2409,7 @@ impl LanClientSession {
         if out.should_request_idr {
             let _ = session.request_idr();
             if session.recovery_gated() {
+                self.local_recovery_gated.store(false, Ordering::Release);
                 self.session_recovery_gated.store(true, Ordering::Release);
             }
         }
@@ -2263,6 +2420,7 @@ impl LanClientSession {
             for frame in raw_frames {
                 Self::emit_udp_frame(
                     session,
+                    &self.local_recovery_gated,
                     &mut self.legacy_udp_keyframe_for_request,
                     frame,
                     &mut gated,
@@ -2270,8 +2428,10 @@ impl LanClientSession {
             }
             out.udp_frames = gated;
         }
+        let gated_now =
+            session.recovery_gated() || self.local_recovery_gated.load(Ordering::Acquire);
         self.session_recovery_gated
-            .store(session.recovery_gated(), Ordering::Release);
+            .store(gated_now, Ordering::Release);
 
         if self.pending_fallback_config_notify {
             self.pending_fallback_config_notify = false;
@@ -2340,6 +2500,9 @@ impl LanClientSession {
             m.async_ready_frames.clear();
         }
         self.async_idr_needed.store(false, Ordering::Release);
+        self.async_reference_loss_seen
+            .store(false, Ordering::Release);
+        self.local_recovery_gated.store(false, Ordering::Release);
         self.session_recovery_gated.store(false, Ordering::Release);
         self.udp_rx_stop.store(false, Ordering::Release);
         self.udp_rx_running.store(true, Ordering::Release);
@@ -2349,6 +2512,8 @@ impl LanClientSession {
         let stats = Arc::clone(&self.stats);
         let audio_flag = Arc::clone(&self.udp_audio_active_flag);
         let idr_flag = Arc::clone(&self.async_idr_needed);
+        let ref_loss_flag = Arc::clone(&self.async_reference_loss_seen);
+        let local_recovery_flag = Arc::clone(&self.local_recovery_gated);
         let recovery_flag = Arc::clone(&self.session_recovery_gated);
         let interval = Arc::clone(&self.target_frame_interval_us);
         let clock = self.clock.clone();
@@ -2368,6 +2533,8 @@ impl LanClientSession {
                         &stats,
                         &audio_flag,
                         &idr_flag,
+                        &ref_loss_flag,
+                        &local_recovery_flag,
                         &recovery_flag,
                         interval.load(Ordering::Acquire),
                         now_us,
@@ -2382,6 +2549,7 @@ impl LanClientSession {
                         let mut m = media.lock().unwrap_or_else(|e| e.into_inner());
                         let mut have_frame_stats = false;
                         let mut batch_requests_idr = false;
+                        let mut batch_reference_loss = false;
                         if let Some(ref mut reasm) = m.reassembler {
                             if reasm.expire_stale_frames(now_us, interval.load(Ordering::Acquire)) {
                                 batch_requests_idr = true;
@@ -2393,15 +2561,33 @@ impl LanClientSession {
                                 batch_requests_idr = true;
                                 have_frame_stats = true;
                             }
-                            if !ready_held.is_empty() {
+                            if reasm.take_reference_loss_detected() {
+                                batch_reference_loss = true;
                                 have_frame_stats = true;
+                            }
+                            if reasm.poll_deferred_idr(now_us) {
+                                batch_requests_idr = true;
+                                have_frame_stats = true;
+                            }
+                            if batch_requests_idr || batch_reference_loss {
                                 if batch_requests_idr {
                                     idr_flag.store(true, Ordering::Release);
-                                    recovery_flag.store(true, Ordering::Release);
-                                    need_wake = true;
                                 }
+                                if batch_reference_loss {
+                                    m.async_ready_frames.clear();
+                                    ref_loss_flag.store(true, Ordering::Release);
+                                    local_recovery_flag.store(true, Ordering::Release);
+                                }
+                                recovery_flag.store(true, Ordering::Release);
+                                need_wake = true;
+                            }
+                            if !ready_held.is_empty() {
+                                have_frame_stats = true;
+                                m.last_udp_frame_completed_us = now_us;
                                 let can_direct = on_frame.is_some()
                                     && !batch_requests_idr
+                                    && !batch_reference_loss
+                                    && !local_recovery_flag.load(Ordering::Acquire)
                                     && !recovery_flag.load(Ordering::Acquire)
                                     && !idr_flag.load(Ordering::Acquire)
                                     && m.async_ready_frames.is_empty();
@@ -2417,10 +2603,6 @@ impl LanClientSession {
                                     }
                                     need_wake = true;
                                 }
-                            } else if batch_requests_idr {
-                                idr_flag.store(true, Ordering::Release);
-                                recovery_flag.store(true, Ordering::Release);
-                                need_wake = true;
                             }
                         }
                         if have_frame_stats {

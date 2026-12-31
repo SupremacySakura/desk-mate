@@ -52,6 +52,53 @@ enum class DisplayPosition {
 // Non-video sessions always consume 0 quota (handled at scheduling site).
 [[nodiscard]] double priority_tier_weight(const std::string& tier) noexcept;
 
+inline constexpr std::uint32_t kMinDynamicBitrateKbps = 4000U;
+inline constexpr std::uint32_t kMaxDynamicBitrateKbps = 120000U;
+
+// Resolves a session's hard single-device bitrate ceiling in kbps.
+// Manual max_bitrate_mbps is clamped to [5, 120] Mbps; Auto (0) uses the
+// existing quality-preset / USB-speed ceiling matching compute_target_bitrate_bps.
+[[nodiscard]] std::uint32_t resolve_user_max_bitrate_kbps(
+    deskmate::protocol::StreamQualityPreset preset,
+    std::uint16_t max_bitrate_mbps,
+    bool usb_high_speed_cap) noexcept;
+
+struct BitrateConstraintInput {
+  // Zero means "unconstrained by this bound".
+  std::uint32_t user_max_bitrate_kbps{0};
+  std::uint32_t link_abr_target_kbps{0};
+  std::uint32_t multi_device_budget_kbps{0};
+  std::uint32_t encoder_min_kbps{kMinDynamicBitrateKbps};
+  std::uint32_t encoder_max_kbps{kMaxDynamicBitrateKbps};
+};
+
+// Unified hard ceiling formula applied before writing any bitrate to the encoder:
+//   final_kbps = clamp(min(user_max, link_abr, multi_device_budget, encoder_max),
+//                      encoder_min, encoder_max)
+// Multi-device priority may only redistribute quota within bounds; it can never
+// raise a device above its user ceiling or pull a weak-network ABR target back up.
+[[nodiscard]] std::uint32_t compute_constrained_bitrate_kbps(
+    const BitrateConstraintInput& input) noexcept;
+
+struct PriorityBudgetEntry {
+  std::uint32_t user_max_bitrate_kbps{0};
+  std::uint32_t link_abr_target_kbps{0};
+  std::uint32_t base_bitrate_kbps{0};
+  double priority_weight{1.0};
+  std::uint32_t encoder_min_kbps{kMinDynamicBitrateKbps};
+  std::uint32_t encoder_max_kbps{kMaxDynamicBitrateKbps};
+};
+
+struct PriorityBudgetAllocation {
+  double relative_share{1.0};
+  std::uint32_t multi_device_budget_kbps{0};
+  std::uint32_t final_bitrate_kbps{0};
+};
+
+[[nodiscard]] std::vector<PriorityBudgetAllocation>
+allocate_priority_bitrate_budgets(
+    const std::vector<PriorityBudgetEntry>& entries);
+
 struct PerformancePresetSpec {
   deskmate::protocol::StreamQualityPreset quality_preset{
       deskmate::protocol::StreamQualityPreset::Standard};

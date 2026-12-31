@@ -14,7 +14,8 @@ use deskmate_protocol::protocol::{
     K_INPUT_CAP_CANVAS_NATIVE_TOUCH, K_INPUT_CAP_CLIPBOARD_SYNC, K_INPUT_CAP_COLOR_PROFILE,
     K_INPUT_CAP_HDR10, K_INPUT_CAP_MIC_UPLINK, K_INPUT_CAP_MIRROR_DISPLAY,
     K_INPUT_CAP_STREAM_QUALITY, K_INPUT_CAP_STYLUS_PEN, K_INPUT_CAP_TEXT_INPUT,
-    K_INPUT_CAP_TOUCH_BAR, K_MAX_TEXT_INPUT_BYTES,
+    K_INPUT_CAP_TOUCH_BAR, K_KEY_FLAG_RELEASE_ALL, K_MAX_TEXT_INPUT_BYTES,
+    K_MOUSE_ACTION_RELEASE_ALL,
 };
 use deskmate_protocol::protocol::{
     AudioFrame, ReadinessStage, SessionReadinessMessage, K_READINESS_FLAG_VIDEO_MODE,
@@ -64,6 +65,8 @@ pub struct MobileDeviceBoundary<V: VideoDecoderBackend> {
     previous_stream: Option<DecoderStream>,
     last_error: String,
     decoder_opens: u64,
+    stream_baseline_rendered: u64,
+    stream_baseline_errors: u64,
     pending_main10_fallback: bool,
     reopen_pending: bool,
 }
@@ -84,6 +87,8 @@ impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
             previous_stream: None,
             last_error: String::new(),
             decoder_opens: 0,
+            stream_baseline_rendered: 0,
+            stream_baseline_errors: 0,
             pending_main10_fallback: false,
             reopen_pending: false,
         }
@@ -97,17 +102,61 @@ impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
         self.preferred_codec_name = codec_name.into();
     }
 
-    pub fn set_color_profile(&mut self, color_mode: i32, dynamic_range_mode: i32) {
+    /// Updates cached color profile / dynamic range and synchronizes a live decoder.
+    /// Returns `true` if a controlled decoder reopen occurred and a fresh IDR should be requested.
+    pub fn set_color_profile(&mut self, color_mode: i32, dynamic_range_mode: i32) -> bool {
         self.color_mode = color_mode;
         self.dynamic_range_mode = Some(dynamic_range_mode);
-        if let Some(stream) = &mut self.active_stream {
-            stream.config.color_mode = color_mode;
-            stream.config.dynamic_range_mode = if stream.config.is_10bit {
+        let live_update = if let Some(stream) = &mut self.active_stream {
+            let eff_dr = if stream.config.is_10bit {
                 dynamic_range_mode
             } else {
                 0
             };
+            stream.config.color_mode = color_mode;
+            stream.config.dynamic_range_mode = eff_dr;
+            Some((color_mode, eff_dr, stream.config.is_10bit))
+        } else {
+            None
+        };
+        if let Some((eff_color, eff_dr, is_10bit)) = live_update {
+            if self.decoder.is_open()
+                && !self
+                    .decoder
+                    .apply_color_profile(eff_color, eff_dr, is_10bit)
+            {
+                return self.reopen_active_stream();
+            }
         }
+        false
+    }
+
+    fn record_stream_progress_baseline(&mut self) {
+        // Sample after open/close has joined the previous decoder worker.
+        // A final callback from the previous stream may have updated its totals.
+        let progress = self.decoder.progress().unwrap_or_default();
+        self.stream_baseline_rendered = progress.rendered;
+        self.stream_baseline_errors = progress.errors;
+    }
+
+    fn clamp_stream_progress_baseline_after_reopen(&mut self) {
+        if let Some(post) = self.decoder.progress() {
+            self.stream_baseline_rendered = self.stream_baseline_rendered.min(post.rendered);
+            self.stream_baseline_errors = self.stream_baseline_errors.min(post.errors);
+        }
+    }
+
+    /// Returns `(rendered_in_current_stream, errors_in_current_stream)` isolated
+    /// from cumulative counts produced by earlier streams.
+    #[must_use]
+    pub(crate) fn active_stream_progress_delta(&self) -> Option<(u64, u64)> {
+        let progress = self.decoder.progress()?;
+        let base_rendered = self.stream_baseline_rendered.min(progress.rendered);
+        let base_errors = self.stream_baseline_errors.min(progress.errors);
+        Some((
+            progress.rendered.saturating_sub(base_rendered),
+            progress.errors.saturating_sub(base_errors),
+        ))
     }
 
     #[must_use]
@@ -145,6 +194,7 @@ impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
                     return Err(error);
                 }
                 self.decoder_opens = self.decoder_opens.saturating_add(1);
+                self.clamp_stream_progress_baseline_after_reopen();
                 self.reopen_pending = false;
             } else if let Err(error) = unsafe { self.decoder.set_surface(native_window) } {
                 // Some codecs reject output-surface swaps. Recreate using the
@@ -161,6 +211,7 @@ impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
                     return Err(open_error);
                 }
                 self.decoder_opens = self.decoder_opens.saturating_add(1);
+                self.clamp_stream_progress_baseline_after_reopen();
                 self.reopen_pending = false;
             }
         }
@@ -204,6 +255,7 @@ impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
             self.decoder.close();
             self.last_error.clear();
             self.active_stream = Some(stream);
+            self.record_stream_progress_baseline();
             self.reopen_pending = false;
             return BoundaryResult::Ok;
         }
@@ -212,6 +264,7 @@ impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
                 self.last_error.clear();
                 self.decoder_opens = self.decoder_opens.saturating_add(1);
                 self.active_stream = Some(stream);
+                self.record_stream_progress_baseline();
                 self.reopen_pending = false;
                 BoundaryResult::Ok
             }
@@ -253,6 +306,7 @@ impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
             Ok(()) => {
                 self.last_error.clear();
                 self.decoder_opens = self.decoder_opens.saturating_add(1);
+                self.clamp_stream_progress_baseline_after_reopen();
                 self.reopen_pending = false;
                 true
             }
@@ -869,7 +923,8 @@ where
         self.p010_recovery_streak = 0;
         self.prefs.trigger_runtime_main10_fallback();
         self.prefs.pending_color_profile = true;
-        self.session
+        let _ = self
+            .session
             .boundary_mut()
             .set_color_profile(i32::from(self.prefs.color_profile_mode as u8), 0);
     }
@@ -892,10 +947,12 @@ where
             self.p010_recovery_streak = 0;
             return;
         }
-        if let Some(progress) = self.decoder_progress() {
-            if progress.rendered > 0 {
+        if let Some((stream_rendered, stream_errors)) =
+            self.session.boundary().active_stream_progress_delta()
+        {
+            if stream_rendered > 0 {
                 self.p010_recovery_streak = 0;
-            } else if progress.errors >= 3 {
+            } else if stream_errors >= 3 {
                 self.trigger_runtime_main10_fallback();
             }
         }
@@ -1001,26 +1058,56 @@ where
                 }
             }
             let mut defer_input_drain = false;
-            if self.input.take_input_resync_pending() {
-                let resync = InputEvent {
-                    kind: InputKind::TouchCancel,
-                    pointer_id: 0,
-                    flags: 0,
-                    x: 0.0,
-                    y: 0.0,
-                    dx: 0.0,
-                    dy: 0.0,
-                    keycode: 0,
-                    timestamp_us: self.now_us(),
-                };
-                if self.session.send_input(&resync) == SessionCommandStatus::Ok {
-                    self.input_events_sent = self.input_events_sent.saturating_add(1);
+            let resync_flags = self.input.take_input_resync_flags();
+            if resync_flags.any() {
+                let ts = self.now_us();
+                let mut sent_any = false;
+                if resync_flags.touch {
+                    let resync = InputEvent {
+                        kind: InputKind::TouchCancel,
+                        timestamp_us: ts,
+                        ..InputEvent::default()
+                    };
+                    if self.session.send_input(&resync) == SessionCommandStatus::Ok {
+                        self.input_events_sent = self.input_events_sent.saturating_add(1);
+                        sent_any = true;
+                    } else {
+                        self.input.record_rejected();
+                    }
+                }
+                if resync_flags.key {
+                    let resync = InputEvent {
+                        kind: InputKind::Key,
+                        flags: K_KEY_FLAG_RELEASE_ALL,
+                        timestamp_us: ts,
+                        ..InputEvent::default()
+                    };
+                    if self.session.send_input(&resync) == SessionCommandStatus::Ok {
+                        self.input_events_sent = self.input_events_sent.saturating_add(1);
+                        sent_any = true;
+                    } else {
+                        self.input.record_rejected();
+                    }
+                }
+                if resync_flags.mouse {
+                    let resync = InputEvent {
+                        kind: InputKind::Mouse,
+                        pointer_id: K_MOUSE_ACTION_RELEASE_ALL,
+                        timestamp_us: ts,
+                        ..InputEvent::default()
+                    };
+                    if self.session.send_input(&resync) == SessionCommandStatus::Ok {
+                        self.input_events_sent = self.input_events_sent.saturating_add(1);
+                        sent_any = true;
+                    } else {
+                        self.input.record_rejected();
+                    }
+                }
+                if sent_any {
                     // Avoid overflowing DeviceSession's 256-packet outbound queue and
-                    // silently evicting the TouchCancel resync before it hits the wire.
+                    // silently evicting the resync events before they hit the wire.
                     defer_input_drain = self.input.input_queue_len() + self.input.text_queue_len()
                         >= crate::engine_state::MAX_QUEUED_INPUT;
-                } else {
-                    self.input.record_rejected();
                 }
             }
             if !defer_input_drain && self.input.has_pending() {
@@ -1104,10 +1191,16 @@ where
             self.prefs.active_dynamic_range = cp.dynamic_range_mode;
             self.prefs.hdr_fallback_8bit = (cp.flags & K_COLOR_PROFILE_FLAG_FALLBACK_8BIT) != 0
                 || self.prefs.runtime_main10_fallback;
-            self.session.boundary_mut().set_color_profile(
+            let reopened = self.session.boundary_mut().set_color_profile(
                 i32::from(cp.color_mode as u8),
                 i32::from(cp.dynamic_range_mode.as_u8()),
             );
+            if reopened {
+                self.readiness.decoder = self.decoder_progress().unwrap_or_default();
+                self.readiness.stage = ReadinessStage::default();
+                self.readiness.packets = false;
+                let _ = self.session.request_idr();
+            }
         }
         for mic_msg in self.session.take_mic_control_messages() {
             self.mic.handle_inbound_control(mic_msg);
@@ -1287,8 +1380,12 @@ where
             self.decoder_recoveries = self.decoder_recoveries.saturating_add(1);
             let _ = self.session.request_idr();
             if is_10bit && !self.prefs.runtime_main10_fallback {
-                let rendered = self.decoder_progress().map_or(0, |p| p.rendered);
-                if rendered == 0 {
+                let stream_rendered = self
+                    .session
+                    .boundary()
+                    .active_stream_progress_delta()
+                    .map_or(0, |(rendered, _)| rendered);
+                if stream_rendered == 0 {
                     self.p010_recovery_streak = self.p010_recovery_streak.saturating_add(1);
                     if self.p010_recovery_streak >= 3 {
                         self.trigger_runtime_main10_fallback();

@@ -1067,6 +1067,19 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                 link->lan_last_udp_bound.load(std::memory_order_acquire) ||
                 pre_pump_metrics.udp_bound;
             (void)link->lan_udp_video->pump_bind_packets(now_ns);
+            if (const auto fallback = link->lan_udp_video->take_pending_fallback_config()) {
+              if (link->session->send_lan_video_config(*fallback) !=
+                  deskmate::protocol::SessionCommandStatus::Ok) {
+                link->lan_udp_video->record_config_ack_send_failed();
+              } else {
+                lan_made_progress = true;
+              }
+              link->pending_lan_idr_channel.store(
+                  static_cast<std::uint8_t>(DeviceLink::PendingLanIdrChannel::Tcp),
+                  std::memory_order_release);
+              request_switch_keyframe_and_log(link, now_ns,
+                                              "requested IDR after LAN UDP stall");
+            }
             before_cfg_metrics = link->lan_udp_video->metrics();
             link->lan_last_udp_bound.store(before_cfg_metrics.udp_bound,
                                            std::memory_order_release);

@@ -656,3 +656,73 @@ fn throughput_smoke_report() {
         fec_dt,
     );
 }
+
+#[test]
+fn lan_video_reassembler_second_reference_loss_defers_idr_without_hiding_loss() {
+    use deskmate_protocol::lan_video::{
+        LanReassembleStatus, LanVideoFragmenter, LanVideoReassembler, K_DEFAULT_LAN_SHARD_PAYLOAD,
+        K_LAN_IDR_THROTTLE_US,
+    };
+
+    let key = [0x5Au8; AEAD_KEY_SIZE];
+    let nonce = 0x1234_5678;
+    let stream_id = 7;
+    let mut frag = LanVideoFragmenter::new(key, nonce, stream_id, 0, K_DEFAULT_LAN_SHARD_PAYLOAD);
+    let mut reasm = LanVideoReassembler::new(key, nonce, stream_id, 0);
+
+    let key_payload = vec![0x00, 0x00, 0x00, 0x01, 0x65, 0xAA, 0xBB];
+    let p_payload = vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x11, 0x22];
+
+    // Establish initial sequence (seq 1).
+    let f1 = frag.fragment_and_encrypt(&key_payload, 1, 1_000, true, false, 0, LanFecMode::Off);
+    let r1 = reasm.feed_datagram(&f1.datagrams[0], 0);
+    assert_eq!(r1.status, LanReassembleStatus::Completed);
+    assert!(!r1.should_request_idr);
+    assert!(!r1.reference_loss_detected);
+
+    // t = 0ms: seq 2 is lost, seq 3 (P-frame) arrives -> first loss requests IDR immediately.
+    let f3 = frag.fragment_and_encrypt(&p_payload, 3, 17_000, false, false, 0, LanFecMode::Off);
+    let r3 = reasm.feed_datagram(&f3.datagrams[0], 1_000);
+    assert!(r3.should_request_idr);
+    assert!(r3.reference_loss_detected);
+    assert!(reasm.take_reference_loss_detected());
+    assert!(!reasm.has_pending_deferred_idr());
+
+    // t = 40ms: recovery IDR (seq 4) clears recovery state.
+    let f4 = frag.fragment_and_encrypt(&key_payload, 4, 41_000, true, true, 0, LanFecMode::Off);
+    let r4 = reasm.feed_datagram(&f4.datagrams[0], 41_000);
+    assert_eq!(r4.status, LanReassembleStatus::Completed);
+    assert!(!r4.should_request_idr);
+    assert!(!r4.reference_loss_detected);
+    assert!(!reasm.has_pending_deferred_idr());
+
+    // t = 100ms (inside 250ms cooldown): seq 5 is lost, seq 6 (P-frame) arrives.
+    // IDR request is throttled, but reference_loss_detected MUST still be true and deferred IDR armed.
+    let f6 = frag.fragment_and_encrypt(&p_payload, 6, 101_000, false, false, 0, LanFecMode::Off);
+    let r6 = reasm.feed_datagram(&f6.datagrams[0], 101_000);
+    assert!(!r6.should_request_idr);
+    assert!(r6.reference_loss_detected);
+    assert!(reasm.take_reference_loss_detected());
+    assert!(reasm.has_pending_deferred_idr());
+
+    // Before cooldown elapses, poll_deferred_idr must stay false.
+    assert!(!reasm.poll_deferred_idr(1_000 + K_LAN_IDR_THROTTLE_US - 1));
+    assert!(reasm.has_pending_deferred_idr());
+
+    // Once cooldown elapses, poll_deferred_idr fires once and clears the pending flag.
+    assert!(reasm.poll_deferred_idr(1_000 + K_LAN_IDR_THROTTLE_US));
+    assert!(!reasm.has_pending_deferred_idr());
+    assert!(!reasm.poll_deferred_idr(1_000 + K_LAN_IDR_THROTTLE_US + 10_000));
+
+    // Verify a keyframe arriving during cooldown clears pending_deferred_idr without firing.
+    let f8 = frag.fragment_and_encrypt(&p_payload, 8, 260_000, false, false, 0, LanFecMode::Off);
+    let r8 = reasm.feed_datagram(&f8.datagrams[0], 260_000);
+    assert!(!r8.should_request_idr);
+    assert!(r8.reference_loss_detected);
+    assert!(reasm.has_pending_deferred_idr());
+    let f9 = frag.fragment_and_encrypt(&key_payload, 9, 280_000, true, true, 0, LanFecMode::Off);
+    let r9 = reasm.feed_datagram(&f9.datagrams[0], 280_000);
+    assert_eq!(r9.status, LanReassembleStatus::Completed);
+    assert!(!reasm.has_pending_deferred_idr());
+    assert!(!reasm.poll_deferred_idr(1_000 + 2 * K_LAN_IDR_THROTTLE_US + 10_000));
+}

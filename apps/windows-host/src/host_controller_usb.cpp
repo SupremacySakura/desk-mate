@@ -2127,20 +2127,46 @@ void HostController::update_channel_metrics(
         const std::uint32_t raw_target_kbps =
             ch->session->lan_metrics().target_bitrate_kbps;
         if (raw_target_kbps > 0) {
+          const auto sq = ch->session->stream_quality();
+          const std::string effective_preset =
+              ch->performance_preset_override.value_or(
+                  global_performance_preset_);
+          const auto spec = performance_preset_spec(effective_preset);
+          const auto qpreset =
+              spec.has_value() ? spec->quality_preset
+                               : ch->quality_override.value_or(sq.preset);
+          const std::uint32_t user_max_kbps = resolve_user_max_bitrate_kbps(
+              qpreset, sq.max_bitrate_mbps,
+              ch->session->is_usb_high_speed_or_slower());
           const double weight =
               ch->last_applied_priority_weight > 0.0
                   ? ch->last_applied_priority_weight
                   : 1.0;
-          const std::uint32_t target_kbps = static_cast<std::uint32_t>(
+          const std::uint32_t weighted_budget_kbps = static_cast<std::uint32_t>(
               std::clamp<std::int64_t>(
                   std::llround(static_cast<double>(raw_target_kbps) * weight),
-                  4000LL, 120000LL));
-          const std::uint32_t prev_kbps = ch->last_applied_abr_bitrate_kbps;
+                  static_cast<std::int64_t>(kMinDynamicBitrateKbps),
+                  static_cast<std::int64_t>(kMaxDynamicBitrateKbps)));
+          const std::uint32_t target_kbps = compute_constrained_bitrate_kbps(
+              BitrateConstraintInput{
+                  user_max_kbps,
+                  raw_target_kbps,
+                  weighted_budget_kbps,
+                  kMinDynamicBitrateKbps,
+                  kMaxDynamicBitrateKbps,
+              });
+          const std::uint32_t encoder_applied =
+              ch->capture->last_applied_dynamic_bitrate_kbps();
+          if (encoder_applied > 0U) {
+            ch->last_applied_abr_bitrate_kbps = encoder_applied;
+          }
+          const std::uint32_t prev_kbps = encoder_applied > 0U
+                                              ? encoder_applied
+                                              : ch->last_applied_abr_bitrate_kbps;
           const std::uint32_t diff = (target_kbps > prev_kbps)
                                          ? (target_kbps - prev_kbps)
                                          : (prev_kbps - target_kbps);
-          if (prev_kbps == 0 || diff >= 250U) {
-            ch->last_applied_abr_bitrate_kbps = target_kbps;
+          if (prev_kbps == 0U || diff >= DynamicBitratePolicy::kMinDeltaKbps) {
             ch->capture->set_dynamic_bitrate_kbps(target_kbps);
           }
         }

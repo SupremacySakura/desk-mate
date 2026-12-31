@@ -716,6 +716,99 @@ fn lan_frame_pacer_usb_and_wireless_jitter() {
     }
 }
 
+#[test]
+fn p1_03_pframe_input_failure_purges_queued_dependent_pframes_and_recovers() {
+    let _guard = test_lock();
+    reset_all_mocks();
+
+    let mut decoder = VideoDecoder::default();
+    let cfg = DecoderConfig {
+        mime: "video/avc".to_string(),
+        width: 1920,
+        height: 1080,
+        frame_rate: 60.0,
+        ..DecoderConfig::default()
+    };
+    unsafe {
+        decoder.open(&cfg, fake_window(0x1010), None).unwrap();
+    }
+
+    // 1) Initial keyframe succeeds.
+    assert!(decoder.push(make_au(0x01), 10, true));
+    assert!(wait_until(|| input_count() == 1, 1000));
+
+    // 2) Stall input thread so P1, P2, P3 all sit in the queue together, then
+    //    inject a single queueInputBuffer failure on P1.
+    codec_mock().dequeue_calls.store(0, Ordering::Release);
+    codec_mock().stall_input.store(true, Ordering::Release);
+    assert!(decoder.push(make_au(0x02), 20, false));
+    assert!(wait_until(
+        || codec_mock().dequeue_calls.load(Ordering::Acquire) >= 1,
+        1000
+    ));
+    assert!(decoder.push(make_au(0x03), 30, false));
+    assert!(decoder.push(make_au(0x04), 40, false));
+
+    codec_mock().fail_next_queue.store(true, Ordering::Release);
+    codec_mock().stall_input.store(false, Ordering::Release);
+
+    assert!(wait_until(|| decoder.stats().errors == 1, 1000));
+    // Give input_loop a moment; P2 (pts=30) and P3 (pts=40) MUST have been purged!
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(
+        input_count(),
+        1,
+        "already-queued dependent P-frames must not be submitted after input failure"
+    );
+    assert!(decoder.consume_keyframe_request());
+
+    // 3) Recovery keyframe restores normal submission cleanly.
+    assert!(decoder.push(make_au(0xAA), 100, true));
+    assert!(decoder.push(make_au(0xAB), 110, false));
+    assert!(wait_until(|| input_count() == 3, 1000));
+    {
+        let d = codec_mock().data.lock().unwrap();
+        assert_eq!(d.inputs[0].pts_us, 10);
+        assert_eq!(d.inputs[1].pts_us, 100);
+        assert_eq!(d.inputs[2].pts_us, 110);
+    }
+
+    decoder.close();
+}
+
+#[test]
+fn p1_02_apply_color_profile_signals_reopen_when_changed() {
+    let _guard = test_lock();
+    reset_all_mocks();
+
+    let mut decoder = VideoDecoder::default();
+    let cfg = DecoderConfig {
+        mime: "video/hevc".to_string(),
+        width: 1920,
+        height: 1080,
+        frame_rate: 60.0,
+        color_mode: 1,
+        is_10bit: true,
+        dynamic_range_mode: 1,
+        ..DecoderConfig::default()
+    };
+    unsafe {
+        decoder.open(&cfg, fake_window(0x1011), None).unwrap();
+    }
+    // Identical settings -> no reopen needed.
+    assert!(decoder.apply_color_profile(1, 1, true));
+    // Live change to Display P3 -> Android requires controlled codec reopen.
+    assert!(!decoder.apply_color_profile(2, 1, true));
+    // Live change to HDR10 PQ -> requires reopen.
+    assert!(!decoder.apply_color_profile(2, 2, true));
+    // Same again -> no-op.
+    assert!(decoder.apply_color_profile(2, 2, true));
+
+    decoder.close();
+    // Closed decoder just caches updated color profile without requesting reopen.
+    assert!(decoder.apply_color_profile(1, 0, false));
+}
+
 // ---------------------------------------------------------------------------
 // AudioPlayer state machine & SPSC callback tests
 // ---------------------------------------------------------------------------

@@ -351,6 +351,206 @@ struct AsyncMftStallWatchdog {
   }
 };
 
+// Tracks dynamic bitrate requests separately from what the encoder has actually
+// accepted via ICodecAPI::SetValue(CODECAPI_AVEncCommonMeanBitRate). On failure,
+// applies bounded exponential backoff before retrying and escalates to a
+// controlled keyframe-boundary encoder recreate after kMaxConsecutiveFailures.
+enum class DynamicBitrateAction {
+  None = 0,
+  ApplyNow = 1,
+  RecreateEncoder = 2,
+};
+
+struct DynamicBitratePolicy {
+  static constexpr std::uint32_t kMinDeltaKbps = 250U;
+  static constexpr std::uint32_t kMaxConsecutiveFailures = 3U;
+  static constexpr std::int64_t kBaseBackoffMs = 250;
+  static constexpr std::int64_t kMaxBackoffMs = 2000;
+
+  std::uint32_t requested_kbps{0};
+  std::uint32_t last_applied_kbps{0};
+  std::uint32_t consecutive_failures{0};
+  std::int64_t next_retry_after_ms{0};
+  bool pending{false};
+  bool recreate_needed{false};
+
+  [[nodiscard]] bool needs_apply(std::uint32_t kbps) const noexcept {
+    if (kbps == 0U) {
+      return false;
+    }
+    if (last_applied_kbps == 0U) {
+      return true;
+    }
+    const std::uint32_t diff =
+        kbps > last_applied_kbps ? (kbps - last_applied_kbps)
+                                 : (last_applied_kbps - kbps);
+    return diff >= kMinDeltaKbps;
+  }
+
+  void request(std::uint32_t kbps) noexcept {
+    requested_kbps = kbps;
+    if (!needs_apply(kbps)) {
+      pending = false;
+      recreate_needed = false;
+      consecutive_failures = 0U;
+      next_retry_after_ms = 0;
+      return;
+    }
+    pending = true;
+  }
+
+  void sync_applied(std::uint32_t kbps) noexcept {
+    last_applied_kbps = kbps;
+    requested_kbps = kbps;
+    pending = false;
+    recreate_needed = false;
+    consecutive_failures = 0U;
+    next_retry_after_ms = 0;
+  }
+
+  void reset_applied() noexcept {
+    last_applied_kbps = 0U;
+    recreate_needed = false;
+    consecutive_failures = 0U;
+    next_retry_after_ms = 0;
+    if (requested_kbps > 0U) {
+      pending = true;
+    }
+  }
+
+  [[nodiscard]] DynamicBitrateAction evaluate(std::int64_t now_ms) noexcept {
+    if (!pending || requested_kbps == 0U) {
+      return DynamicBitrateAction::None;
+    }
+    if (!needs_apply(requested_kbps)) {
+      pending = false;
+      recreate_needed = false;
+      consecutive_failures = 0U;
+      next_retry_after_ms = 0;
+      return DynamicBitrateAction::None;
+    }
+    if (next_retry_after_ms > 0 && now_ms < next_retry_after_ms) {
+      return DynamicBitrateAction::None;
+    }
+    return recreate_needed ? DynamicBitrateAction::RecreateEncoder
+                           : DynamicBitrateAction::ApplyNow;
+  }
+
+  void record_success(std::uint32_t applied_kbps) noexcept {
+    last_applied_kbps = applied_kbps;
+    consecutive_failures = 0U;
+    next_retry_after_ms = 0;
+    recreate_needed = false;
+    if (requested_kbps == applied_kbps || !needs_apply(requested_kbps)) {
+      pending = false;
+    }
+  }
+
+  // Returns true once consecutive failures reach kMaxConsecutiveFailures and
+  // an encoder recreate should be triggered on the next keyframe boundary.
+  bool record_failure(std::int64_t now_ms) noexcept {
+    ++consecutive_failures;
+    if (consecutive_failures >= kMaxConsecutiveFailures) {
+      recreate_needed = true;
+      next_retry_after_ms = 0;
+      return true;
+    }
+    const std::uint32_t shift =
+        consecutive_failures > 1U ? std::min<std::uint32_t>(consecutive_failures - 1U, 3U) : 0U;
+    const std::int64_t backoff_ms =
+        std::min<std::int64_t>(kMaxBackoffMs, kBaseBackoffMs << shift);
+    next_retry_after_ms = now_ms + backoff_ms;
+    return false;
+  }
+
+  void record_recreate_result(bool ok, std::uint32_t applied_kbps,
+                              std::int64_t now_ms) noexcept {
+    if (ok) {
+      last_applied_kbps = applied_kbps;
+      consecutive_failures = 0U;
+      next_retry_after_ms = 0;
+      recreate_needed = false;
+      pending = needs_apply(requested_kbps);
+    } else {
+      recreate_needed = true;
+      next_retry_after_ms = now_ms + kMaxBackoffMs;
+    }
+  }
+};
+
+// Tracks whether the most recently captured desktop frame is still waiting to
+// be encoded on either the GPU VideoProcessor input texture or the CPU staging
+// texture. Guarantees that a skipped CPU-readback frame is flushed before
+// cursor-only or static repeat frames if the desktop goes permanently idle.
+enum class IdleCaptureRetryAction {
+  None = 0,
+  SubmitPendingVpFrame = 1,
+  SubmitPendingCpuFrame = 2,
+  SubmitCursorOnlyFrame = 3,
+  SubmitCachedFrameIfDue = 4,
+};
+
+struct PendingCaptureFrameState {
+  bool vp_frame_unencoded{false};
+  bool has_valid_vp_input{false};
+  bool cpu_frame_unencoded{false};
+  bool has_valid_cpu_staging{false};
+
+  void on_vp_frame_copied() noexcept {
+    vp_frame_unencoded = true;
+    has_valid_vp_input = true;
+    cpu_frame_unencoded = false;
+  }
+
+  void on_cpu_frame_copied() noexcept {
+    cpu_frame_unencoded = true;
+    has_valid_cpu_staging = true;
+    vp_frame_unencoded = false;
+  }
+
+  void on_encode_submitted(bool used_gpu_vp, bool submitted) noexcept {
+    if (used_gpu_vp) {
+      vp_frame_unencoded = !submitted;
+    } else {
+      cpu_frame_unencoded = !submitted;
+    }
+  }
+
+  void reset() noexcept {
+    vp_frame_unencoded = false;
+    has_valid_vp_input = false;
+    cpu_frame_unencoded = false;
+    has_valid_cpu_staging = false;
+  }
+
+  void reset_vp() noexcept {
+    vp_frame_unencoded = false;
+    has_valid_vp_input = false;
+  }
+
+  void reset_cpu() noexcept {
+    cpu_frame_unencoded = false;
+    has_valid_cpu_staging = false;
+  }
+
+  [[nodiscard]] IdleCaptureRetryAction choose_idle_action(
+      bool congested, bool allow_submit, bool cursor_dirty) const noexcept {
+    if (congested || !allow_submit) {
+      return IdleCaptureRetryAction::None;
+    }
+    if (vp_frame_unencoded && has_valid_vp_input) {
+      return IdleCaptureRetryAction::SubmitPendingVpFrame;
+    }
+    if (cpu_frame_unencoded && has_valid_cpu_staging) {
+      return IdleCaptureRetryAction::SubmitPendingCpuFrame;
+    }
+    if (cursor_dirty) {
+      return IdleCaptureRetryAction::SubmitCursorOnlyFrame;
+    }
+    return IdleCaptureRetryAction::SubmitCachedFrameIfDue;
+  }
+};
+
 struct CaptureOptions {
   std::uint16_t width{1920};
   std::uint16_t height{1200};
@@ -450,6 +650,10 @@ class CaptureEncoder {
     (void)idle_fps;
   }
   virtual void set_dynamic_bitrate_kbps(std::uint32_t kbps) { (void)kbps; }
+  [[nodiscard]] virtual std::uint32_t last_applied_dynamic_bitrate_kbps()
+      const {
+    return 0U;
+  }
   virtual bool apply_quality_live(
       deskmate::protocol::StreamQualityPreset preset,
       std::uint16_t max_bitrate_mbps) {

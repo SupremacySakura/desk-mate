@@ -48,6 +48,8 @@ use crate::lan_socket::{
 };
 
 pub const K_MAX_PENDING_LAN_HANDSHAKES: usize = 32;
+pub const K_LAN_UDP_RUNTIME_STALL_TIMEOUT_NS: u64 = 1_200_000_000;
+pub const K_LAN_UDP_RUNTIME_STALL_MIN_FRAMES: u32 = 2;
 
 const K_MSG_TYPE_PAIR_HELLO: u8 = 0x01;
 const K_MSG_TYPE_RECONNECT_HELLO: u8 = 0x03;
@@ -541,6 +543,12 @@ struct SenderState {
     current_fallback_reason: LanUdpFallbackReason,
     bound_peer_addr: Option<SocketAddr>,
     config_ack_ns: Option<u64>,
+    runtime_udp_stall_since_ns: Option<u64>,
+    last_udp_frame_sent_ns: Option<u64>,
+    udp_frames_sent_since_rx_progress: u32,
+    runtime_udp_stall_latched: bool,
+    runtime_udp_stall_events: u64,
+    pending_runtime_fallback_config: Option<LanVideoConfigMessage>,
     audio_seq: u32,
     prev_audio: Option<(u8, u32, u64, u64, AudioFrame)>,
     metrics: LanLinkMetrics,
@@ -627,6 +635,78 @@ impl SenderState {
         self.refresh_udp_state();
     }
 
+    fn clear_runtime_stall_window(&mut self) {
+        self.runtime_udp_stall_since_ns = None;
+        self.last_udp_frame_sent_ns = None;
+        self.udp_frames_sent_since_rx_progress = 0;
+    }
+
+    fn note_udp_frame_sent(&mut self, now_ns: u64) {
+        if self
+            .last_udp_frame_sent_ns
+            .is_some_and(|prev| now_ns.saturating_sub(prev) >= K_LAN_UDP_RUNTIME_STALL_TIMEOUT_NS)
+        {
+            // A long idle gap indicates a static desktop rather than continuous loss.
+            self.runtime_udp_stall_since_ns = Some(now_ns);
+            self.udp_frames_sent_since_rx_progress = 1;
+        } else {
+            if self.runtime_udp_stall_since_ns.is_none() {
+                self.runtime_udp_stall_since_ns = Some(now_ns);
+            }
+            self.udp_frames_sent_since_rx_progress =
+                self.udp_frames_sent_since_rx_progress.saturating_add(1);
+        }
+        self.last_udp_frame_sent_ns = Some(now_ns);
+    }
+
+    fn note_udp_rx_progress(&mut self) {
+        self.runtime_udp_stall_since_ns = None;
+        self.udp_frames_sent_since_rx_progress = 0;
+    }
+
+    fn build_runtime_fallback_config(&self) -> LanVideoConfigMessage {
+        let udp_port = self
+            .udp
+            .as_ref()
+            .and_then(|s| s.local_addr().ok())
+            .map_or(0, |a| a.port());
+        let max_shard_payload =
+            (self.max_shard_payload as u16).clamp(K_LAN_MIN_SHARD_PAYLOAD, K_LAN_MAX_SHARD_PAYLOAD);
+        LanVideoConfigMessage {
+            version: K_LAN_VIDEO_CONFIG_ENCODING_VERSION,
+            flags: K_LAN_VIDEO_CONFIG_FLAG_ACK | K_LAN_VIDEO_CONFIG_FLAG_FALLBACK_TCP,
+            udp_port,
+            max_shard_payload,
+            fec_mode: self.fec_mode,
+            key_epoch: self.key_epoch,
+            video_stream_id: self.video_stream_id,
+        }
+    }
+
+    fn check_runtime_udp_stall(&mut self, now_ns: u64) {
+        if !self.udp_bound || self.fallback_tcp || self.runtime_udp_stall_latched {
+            return;
+        }
+        let Some(since_ns) = self.runtime_udp_stall_since_ns else {
+            return;
+        };
+        if self.udp_frames_sent_since_rx_progress < K_LAN_UDP_RUNTIME_STALL_MIN_FRAMES {
+            return;
+        }
+        if now_ns.saturating_sub(since_ns) < K_LAN_UDP_RUNTIME_STALL_TIMEOUT_NS {
+            return;
+        }
+        self.runtime_udp_stall_latched = true;
+        self.runtime_udp_stall_events = self.runtime_udp_stall_events.saturating_add(1);
+        self.fallback_tcp = true;
+        self.udp_bound = false;
+        self.bound_peer_addr = None;
+        self.clear_runtime_stall_window();
+        self.pending_runtime_fallback_config = Some(self.build_runtime_fallback_config());
+        self.record_fallback(LanUdpFallbackReason::HostBindTimeout, now_ns);
+        self.refresh_udp_state();
+    }
+
     fn reset_stream_metrics(&mut self, stream_changed: bool) {
         let rtt_us = self.metrics.rtt_us;
         let jitter_us = self.metrics.jitter_us;
@@ -681,6 +761,11 @@ impl SenderState {
             self.current_fallback_reason = LanUdpFallbackReason::None;
             self.host_bind_timeout_latched = false;
             self.late_bind_recorded = false;
+            self.runtime_udp_stall_latched = false;
+            self.pending_runtime_fallback_config = None;
+        }
+        if stream_changed {
+            self.clear_runtime_stall_window();
         }
         self.metrics = LanLinkMetrics {
             rtt_us,
@@ -769,6 +854,12 @@ impl LanUdpVideoSender {
                 current_fallback_reason: LanUdpFallbackReason::None,
                 bound_peer_addr: None,
                 config_ack_ns: None,
+                runtime_udp_stall_since_ns: None,
+                last_udp_frame_sent_ns: None,
+                udp_frames_sent_since_rx_progress: 0,
+                runtime_udp_stall_latched: false,
+                runtime_udp_stall_events: 0,
+                pending_runtime_fallback_config: None,
                 audio_seq: 0,
                 prev_audio: None,
                 metrics,
@@ -837,6 +928,9 @@ impl LanUdpVideoSender {
         st.udp = None;
         st.udp_bound = false;
         st.bound_peer_addr = None;
+        st.clear_runtime_stall_window();
+        st.runtime_udp_stall_latched = false;
+        st.pending_runtime_fallback_config = None;
         st.refresh_udp_state();
     }
 
@@ -871,6 +965,9 @@ impl LanUdpVideoSender {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.udp_bound = false;
         st.bound_peer_addr = None;
+        st.clear_runtime_stall_window();
+        st.runtime_udp_stall_latched = false;
+        st.pending_runtime_fallback_config = None;
         st.refresh_udp_state();
     }
 
@@ -929,13 +1026,20 @@ impl LanUdpVideoSender {
                     .client_fallback_flag_after_fallback_events
                     .saturating_add(1);
             }
+            st.clear_runtime_stall_window();
+            st.pending_runtime_fallback_config = None;
             st.record_fallback(LanUdpFallbackReason::ClientFallbackTcpFlag, now_ns);
         } else if !udp_open {
+            st.clear_runtime_stall_window();
+            st.pending_runtime_fallback_config = None;
             st.record_fallback(LanUdpFallbackReason::LocalUdpOpenFailed, now_ns);
         } else {
             st.current_fallback_reason = LanUdpFallbackReason::None;
             st.host_bind_timeout_latched = false;
             st.late_bind_recorded = false;
+            st.runtime_udp_stall_latched = false;
+            st.pending_runtime_fallback_config = None;
+            st.clear_runtime_stall_window();
         }
         if !st.fallback_tcp && !st.udp_bound {
             st.config_ack_ns = Some(now_ns);
@@ -1017,11 +1121,15 @@ impl LanUdpVideoSender {
             }
         }
         st.check_bind_timeout(now_ns, LanUdpBindTimeoutPath::PumpBindPackets);
+        st.check_runtime_udp_stall(now_ns);
         newly_bound
     }
 
     pub fn on_transport_feedback(&self, feedback: &LanTransportFeedbackMessage) -> u32 {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if feedback.rx_bitrate_kbps > 0 || feedback.fec_recovered_frames > 0 {
+            st.note_udp_rx_progress();
+        }
         let target = st.abr.update(feedback);
         st.metrics.rtt_us = feedback.rtt_us;
         st.metrics.jitter_us = feedback.jitter_us;
@@ -1290,11 +1398,15 @@ impl LanUdpVideoSender {
             self.send_done_cv.notify_all();
         }
         let outcome = finalize_lan_udp_frame_send_accounting(&mut st.metrics, &acc);
-        if outcome == LanVideoSendOutcome::UdpSent && !st.metrics.has_first_udp_sent_ns {
-            st.anchor_diag_origin(now_ns);
-            st.metrics.has_first_udp_sent_ns = true;
-            st.metrics.first_udp_sent_ns = now_ns;
-            st.refresh_udp_state();
+        if outcome == LanVideoSendOutcome::UdpSent {
+            if !st.metrics.has_first_udp_sent_ns {
+                st.anchor_diag_origin(now_ns);
+                st.metrics.has_first_udp_sent_ns = true;
+                st.metrics.first_udp_sent_ns = now_ns;
+                st.refresh_udp_state();
+            }
+            st.note_udp_frame_sent(now_ns);
+            st.check_runtime_udp_stall(now_ns);
         }
         outcome
     }
@@ -1398,6 +1510,30 @@ impl LanUdpVideoSender {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .fallback_tcp
+    }
+
+    #[must_use]
+    pub fn is_runtime_udp_stalled(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .runtime_udp_stall_latched
+    }
+
+    #[must_use]
+    pub fn runtime_udp_stall_events(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .runtime_udp_stall_events
+    }
+
+    pub fn take_pending_fallback_config(&self) -> Option<LanVideoConfigMessage> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_runtime_fallback_config
+            .take()
     }
 
     #[must_use]

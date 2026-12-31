@@ -1164,12 +1164,13 @@ private func testIdleBitrateClamp() {
         expect(encoder.setIdleBitrateActive(false), "restoring active bitrate on motion must succeed")
         expect(avgWrites == [VideoEncoderCore.idleBitRateBps, 50_000_000] && qWrites.count == 2 && qWrites[1] > qWrites[0],
                "expected restore to 50 Mbps with higher active Quality, got avg=\(avgWrites) q=\(qWrites)")
-        // Explicit ABR update while clamped must clear clamp and write active target
-        // with Quality recovered to min(maxQ, estimatedQ) instead of staying clamped at 0.08.
-        let expectedWakeQuality = min(
+        // P1-07: Periodic ABR updates (same or different value) while clamped MUST preserve
+        // the idle clamp without writing VideoToolbox properties, and only update the
+        // deferred active target applied on exit from idle.
+        let expectedWakeQuality35 = min(
             VideoEncoderCore.maxQuality(for: .standard),
             VideoEncoderCore.initialQuality(
-                forTargetBitRateBps: 50_000_000,
+                forTargetBitRateBps: 35_000_000,
                 width: 320,
                 height: 180,
                 frameRate: 60.0,
@@ -1177,18 +1178,56 @@ private func testIdleBitrateClamp() {
             )
         )
         expect(encoder.setIdleBitrateActive(true), "re-clamping must succeed")
+        expect(encoder.isIdleBitrateClampedForTesting, "encoder must report idle-clamped state")
+        let avgCountWhileClamped = avgWrites.count
+        let qCountWhileClamped = qWrites.count
         expect(encoder.updateDynamicBitrate(kbps: 50_000), "same-value ABR update while clamped must succeed")
-        expect(avgWrites.last == 50_000_000, "ABR update while clamped must write 50 Mbps")
-        expect(qWrites.last != nil && qWrites.last! > 0.08 && abs(qWrites.last! - expectedWakeQuality) < 0.0001,
-               "ABR update while clamped must restore Quality to min(maxQ, estimatedQ)=\(expectedWakeQuality), got \(String(describing: qWrites.last))")
-        let countBeforeRedundantRestore = avgWrites.count
-        expect(encoder.setIdleBitrateActive(false), "restore after ABR update must be a no-op")
-        expect(avgWrites.count == countBeforeRedundantRestore, "clamp should already be cleared by ABR update")
+        expect(avgWrites.count == avgCountWhileClamped && qWrites.count == qCountWhileClamped,
+               "same-value ABR update while clamped must NOT write VT properties, got avg=\(avgWrites) q=\(qWrites)")
+        expect(encoder.isIdleBitrateClampedForTesting, "same-value ABR update must NOT clear idle clamp")
+        expect(encoder.updateDynamicBitrate(kbps: 20_000), "lower ABR update while clamped must succeed")
+        expect(avgWrites.count == avgCountWhileClamped && qWrites.count == qCountWhileClamped,
+               "lower ABR update (20 Mbps > 1 Mbps clamp) while clamped must defer VT writes")
+        expect(encoder.isIdleBitrateClampedForTesting, "lower ABR update must NOT clear idle clamp")
+        expect(encoder.targetBitRateBps == 20_000_000, "deferred active targetBitRateBps must reflect 20 Mbps")
+        expect(encoder.updateDynamicBitrate(kbps: 35_000), "higher ABR update while clamped must succeed")
+        expect(encoder.updateDynamicBitrate(kbps: 35_000), "repeated 35 Mbps ABR update while clamped must succeed")
+        expect(avgWrites.count == avgCountWhileClamped && qWrites.count == qCountWhileClamped,
+               "different/repeated ABR updates while clamped must NOT oscillate VT properties")
+        expect(encoder.isIdleBitrateClampedForTesting, "clamp must remain active until motion/keyframe restore")
+        expect(encoder.targetBitRateBps == 35_000_000, "deferred active targetBitRateBps must reflect latest 35 Mbps")
+        // Exiting idle applies the latest deferred target (35 Mbps) and its Quality.
+        expect(encoder.setIdleBitrateActive(false), "restoring active bitrate on motion must succeed")
+        expect(!encoder.isIdleBitrateClampedForTesting, "restore must clear idle clamp")
+        expect(avgWrites.count == avgCountWhileClamped + 1 && avgWrites.last == 35_000_000,
+               "restore after deferred ABR updates must write latest 35 Mbps, got \(avgWrites)")
+        expect(qWrites.count == qCountWhileClamped + 1 && qWrites.last != nil && abs(qWrites.last! - expectedWakeQuality35) < 0.0001,
+               "restore after deferred ABR updates must apply Quality=\(expectedWakeQuality35), got \(String(describing: qWrites.last))")
+        // Also verify updateStreamBitrateConfig preserves idle clamp and applies on restore.
+        expect(encoder.setIdleBitrateActive(true), "re-clamping before quality update must succeed")
+        let avgCountBeforeQuality = avgWrites.count
+        let qCountBeforeQuality = qWrites.count
+        expect(encoder.updateStreamBitrateConfig(preset: .standard, maxBitrateMbps: 25),
+               "stream bitrate config update while clamped must succeed")
+        expect(avgWrites.count == avgCountBeforeQuality && qWrites.count == qCountBeforeQuality && encoder.isIdleBitrateClampedForTesting,
+               "updateStreamBitrateConfig while clamped must preserve idle clamp without writing VT properties")
+        expect(encoder.setIdleBitrateActive(false), "restore after quality update must succeed")
+        expect(avgWrites.last == 25_000_000, "restore must apply updated 25 Mbps ceiling, got \(avgWrites)")
         // Non-idle bitrate reduction must still cap Quality at min(maxQ, min(prevQuality, estimatedQ)).
+        let expectedQuality25 = min(
+            VideoEncoderCore.maxQuality(for: .standard),
+            VideoEncoderCore.initialQuality(
+                forTargetBitRateBps: 25_000_000,
+                width: 320,
+                height: 180,
+                frameRate: 60.0,
+                preset: .standard
+            )
+        )
         let lowTargetQuality = min(
             VideoEncoderCore.maxQuality(for: .standard),
             min(
-                expectedWakeQuality,
+                expectedQuality25,
                 VideoEncoderCore.initialQuality(
                     forTargetBitRateBps: 2_000_000,
                     width: 320,
@@ -1201,7 +1240,7 @@ private func testIdleBitrateClamp() {
         expect(encoder.updateDynamicBitrate(kbps: 2_000), "non-idle ABR drop must succeed")
         expect(qWrites.last != nil && abs(qWrites.last! - lowTargetQuality) < 0.0001,
                "non-idle ABR drop must clamp Quality to \(lowTargetQuality), got \(String(describing: qWrites.last))")
-        print("PASS VideoEncoderCore idle bitrate clamp and restore")
+        print("PASS VideoEncoderCore idle bitrate clamp and deferred ABR restore")
     } catch {
         expect(false, "idle bitrate clamp test failed: \(error)")
     }
@@ -2316,6 +2355,233 @@ private func testBoundedTeardownCancellationStress() {
     print("PASS BoundedTeardownPolicy cancellation stress test (0/\(iterations) async, 0/\(iterations) blocking false timeouts)")
 }
 
+private func testBitrateConstraintConvergence() {
+    do {
+        let encoder = try VideoEncoderCore(
+            codec: "hevc",
+            width: 1280,
+            height: 720,
+            frameRate: 60.0,
+            qualityPreset: .standard,
+            maxBitrateMbps: 25,
+            effectiveColorSpace: .bt709,
+            pixelFormat: .nv12,
+            dynamicRangeMode: .sdr8Bit,
+            onFrame: { _ in },
+            onFailure: { _ in }
+        )
+        defer { encoder.stop() }
+        var avgWrites: [Int] = []
+        encoder.propertySetterForTesting = { _, key, value in
+            if key == kVTCompressionPropertyKey_AverageBitRate, let num = value as? NSNumber {
+                avgWrites.append(num.intValue)
+            }
+            return noErr
+        }
+        let pipeline = CapturePipeline(
+            displayID: CGMainDisplayID(),
+            width: 1280,
+            height: 720,
+            frameRate: 60.0,
+            codec: "hevc",
+            qualityPreset: .standard,
+            maxBitrateMbps: 25,
+            onFrame: { _, _ in },
+            onFailure: { _, _ in }
+        )
+        _ = pipeline.installEncoderForTesting(encoder, started: true)
+
+        // User cap (25 Mbps) + multi-device lower budget (15 Mbps) + higher LAN ABR (30 Mbps)
+        // must strictly resolve to min = 15 Mbps and NOT be overwritten by 250ms LAN ticks.
+        pipeline.updateMultiDeviceBudget(kbps: 15_000)
+        pipeline.flushCaptureQueueForTesting()
+        expect(pipeline.currentAbrTargetKbpsForTesting == 15_000 && encoder.targetBitRateBps == 15_000_000,
+               "multi-device budget must lower effective bitrate to 15 Mbps, got \(encoder.targetBitRateBps)")
+        let writesAfterBudget = avgWrites.count
+
+        for _ in 0..<4 {
+            pipeline.updateLanAbrBitrate(kbps: 30_000)
+            pipeline.flushCaptureQueueForTesting()
+        }
+        expect(pipeline.currentAbrTargetKbpsForTesting == 15_000 && encoder.targetBitRateBps == 15_000_000,
+               "higher LAN ABR ticks must NOT overwrite lower multi-device budget of 15 Mbps")
+        expect(avgWrites.count == writesAfterBudget,
+               "repeated higher LAN ABR ticks must be deduped with zero VT writes")
+
+        // LAN congestion below multi-device budget (10 Mbps) must take effect.
+        pipeline.updateLanAbrBitrate(kbps: 10_000)
+        pipeline.flushCaptureQueueForTesting()
+        expect(pipeline.currentAbrTargetKbpsForTesting == 10_000 && encoder.targetBitRateBps == 10_000_000,
+               "lower LAN ABR must tighten effective target to 10 Mbps")
+
+        // LAN recovery to 30 Mbps must cap back at multi-device budget (15 Mbps).
+        pipeline.updateLanAbrBitrate(kbps: 30_000)
+        pipeline.flushCaptureQueueForTesting()
+        expect(pipeline.currentAbrTargetKbpsForTesting == 15_000 && encoder.targetBitRateBps == 15_000_000,
+               "LAN recovery must stay capped by multi-device budget of 15 Mbps")
+
+        // Raising user cap to 40 Mbps while multi-device budget is 15 Mbps must NOT spike to 40 Mbps.
+        pipeline.updateStreamQuality(preset: .standard, maxBitrateMbps: 40)
+        pipeline.flushCaptureQueueForTesting()
+        expect(pipeline.currentAbrTargetKbpsForTesting == 15_000 && encoder.targetBitRateBps == 15_000_000,
+               "raising user cap must stay bounded by multi-device budget of 15 Mbps, got \(encoder.targetBitRateBps)")
+
+        // Clearing multi-device budget lifts cap to min(userCap=40, lanAbr=30) = 30 Mbps.
+        pipeline.updateMultiDeviceBudget(kbps: nil)
+        pipeline.flushCaptureQueueForTesting()
+        expect(pipeline.currentAbrTargetKbpsForTesting == 30_000 && encoder.targetBitRateBps == 30_000_000,
+               "clearing multi-device budget must settle to min(40, 30) = 30 Mbps, got \(encoder.targetBitRateBps)")
+
+        // Lowering user cap to 20 Mbps overrides LAN ABR 30 Mbps.
+        pipeline.updateStreamQuality(preset: .standard, maxBitrateMbps: 20)
+        pipeline.flushCaptureQueueForTesting()
+        expect(pipeline.currentAbrTargetKbpsForTesting == 20_000 && encoder.targetBitRateBps == 20_000_000,
+               "lowering user cap to 20 Mbps must strictly cap LAN ABR 30 Mbps, got \(encoder.targetBitRateBps)")
+
+        print("PASS CapturePipeline unified bitrate constraint convergence (P1-07)")
+    } catch {
+        expect(false, "bitrate constraint convergence test failed: \(error)")
+    }
+}
+
+private func testOffModeRecoveryKeyframeAndGenerationFence() {
+    let lock = NSLock()
+    var keyframesEmitted = 0
+    var totalFramesEmitted = 0
+    let firstKfSem = DispatchSemaphore(value: 0)
+    let recoveryKfSem = DispatchSemaphore(value: 0)
+
+    do {
+        let pipeline = CapturePipeline(
+            displayID: CGMainDisplayID(),
+            width: 320,
+            height: 180,
+            frameRate: 60.0,
+            codec: "hevc",
+            qualityPreset: .standard,
+            maxBitrateMbps: 20,
+            idleFrameRatePolicy: .off,
+            onFrame: { _, _ in },
+            onFailure: { _, _ in }
+        )
+        let encoder = try VideoEncoderCore(
+            codec: "hevc",
+            width: 320,
+            height: 180,
+            frameRate: 60.0,
+            qualityPreset: .standard,
+            maxBitrateMbps: 20,
+            effectiveColorSpace: .bt709,
+            pixelFormat: .nv12,
+            dynamicRangeMode: .sdr8Bit,
+            onFrame: { frame in
+                lock.lock()
+                totalFramesEmitted += 1
+                if frame.keyframe {
+                    keyframesEmitted += 1
+                    if keyframesEmitted == 1 {
+                        firstKfSem.signal()
+                    } else if keyframesEmitted == 2 {
+                        recoveryKfSem.signal()
+                    }
+                }
+                lock.unlock()
+            },
+            onFailure: { _ in }
+        )
+        defer { encoder.stop() }
+        _ = pipeline.installEncoderForTesting(encoder, started: true)
+
+        var nv12Buf: CVPixelBuffer?
+        let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]]
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            320,
+            180,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            attrs as CFDictionary,
+            &nv12Buf
+        )
+        expect(status == kCVReturnSuccess && nv12Buf != nil, "failed to create NV12 buffer for P1-09 test")
+
+        // Feed one live frame and verify initial IDR is emitted.
+        let t0 = ProcessInfo.processInfo.systemUptime - 0.1
+        let pts = pipeline.recordLiveFrameForTesting(
+            pixelBuffer: nv12Buf!,
+            presentationTime: CMTime(value: 1, timescale: 60),
+            now: t0
+        )
+        encoder.requestKeyframe()
+        try encoder.encode(
+            pixelBuffer: nv12Buf!,
+            presentationTime: pts,
+            duration: CMTime(value: 1, timescale: 60)
+        )
+        expect(firstKfSem.wait(timeout: .now() + 3.0) == .success, "expected initial live keyframe")
+
+        // Stay static with idle pacing OFF: zero periodic repeat frames may be emitted.
+        Thread.sleep(forTimeInterval: 0.18)
+        lock.lock()
+        let framesBeforeRecovery = totalFramesEmitted
+        lock.unlock()
+        expect(framesBeforeRecovery == 1,
+               "off mode must emit zero periodic idle frames while static, got \(framesBeforeRecovery)")
+        expect(pipeline.hasRecoveryFrameForTesting,
+               "off mode must retain a generation-tagged recovery snapshot after a live frame")
+
+        // Client requests recovery IDR while desktop is completely static -> single IDR emitted.
+        pipeline.requestKeyframe()
+        expect(recoveryKfSem.wait(timeout: .now() + 3.0) == .success,
+               "off mode must emit an on-demand recovery keyframe when requestKeyframe() is called")
+        Thread.sleep(forTimeInterval: 0.08)
+        lock.lock()
+        let framesAfterRecovery = totalFramesEmitted
+        let keyframesAfterRecovery = keyframesEmitted
+        lock.unlock()
+        expect(framesAfterRecovery == 2 && keyframesAfterRecovery == 2,
+               "expected exactly one recovery keyframe frame, got total=\(framesAfterRecovery) kf=\(keyframesAfterRecovery)")
+
+        // Installing a replacement encoder bumps configGeneration and clears the old snapshot.
+        let prevGen = pipeline.currentConfigGenerationForTesting
+        var replacementFrames = 0
+        let replacementEncoder = try VideoEncoderCore(
+            codec: "hevc",
+            width: 320,
+            height: 180,
+            frameRate: 60.0,
+            qualityPreset: .standard,
+            maxBitrateMbps: 20,
+            effectiveColorSpace: .bt709,
+            pixelFormat: .nv12,
+            dynamicRangeMode: .sdr8Bit,
+            onFrame: { _ in
+                lock.lock()
+                replacementFrames += 1
+                lock.unlock()
+            },
+            onFailure: { _ in }
+        )
+        defer { replacementEncoder.stop() }
+        _ = pipeline.installEncoderForTesting(replacementEncoder, started: true)
+        expect(pipeline.currentConfigGenerationForTesting > prevGen,
+               "replacing encoder must advance configGeneration")
+        expect(!pipeline.hasRecoveryFrameForTesting,
+               "replacing encoder must immediately discard old-generation recovery snapshot")
+        pipeline.requestKeyframe()
+        pipeline.flushCaptureQueueForTesting()
+        Thread.sleep(forTimeInterval: 0.08)
+        lock.lock()
+        let emittedOnReplacement = replacementFrames
+        lock.unlock()
+        expect(emittedOnReplacement == 0,
+               "requestKeyframe() after encoder rebuild must never emit a cross-generation stale snapshot")
+
+        print("PASS off-mode on-demand recovery keyframe and generation fence (P1-09)")
+    } catch {
+        expect(false, "off-mode recovery keyframe test failed: \(error)")
+    }
+}
+
 @main
 private enum Hdr10PipelineTest {
     static func main() {
@@ -2330,6 +2596,8 @@ private enum Hdr10PipelineTest {
         testAnnexBLengthPrefixedConversion()
         testAbrAndBitrateHotUpdate()
         testIdleBitrateClamp()
+        testBitrateConstraintConvergence()
+        testOffModeRecoveryKeyframeAndGenerationFence()
         testSoftwareFallbackQualityCompatibility()
         testConcurrentEncodeAndBitrateUpdates()
         testCaptureStartCancellationDuringStop()

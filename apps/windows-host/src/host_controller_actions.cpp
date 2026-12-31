@@ -2328,13 +2328,8 @@ void HostController::rebalance_priority_bitrate_budgets() {
     // Compute relative weights strictly across active video sessions.
     // Non-video sessions (KeyboardTrackpad, DrawingTablet, InputShare,
     // video-disabled, LAN-silenced) consume 0 video quota.
-    struct ActiveVideoEntry {
-      std::shared_ptr<LinkChannel> ch;
-      double weight;
-      std::uint32_t base_kbps;
-    };
-    std::vector<ActiveVideoEntry> video_entries;
-    double weight_sum = 0.0;
+    std::vector<std::shared_ptr<LinkChannel>> video_channels;
+    std::vector<PriorityBudgetEntry> budget_entries;
     for (const auto& [id, ch] : channels_) {
       (void)id;
       if (ch == nullptr || ch->session == nullptr || ch->capture == nullptr) {
@@ -2374,47 +2369,49 @@ void HostController::rebalance_priority_bitrate_budgets() {
           spec.has_value() ? spec->quality_preset
                            : ch->quality_override.value_or(sq.preset);
       const double preset_scale = spec.has_value() ? spec->bitrate_scale : 1.0;
-      std::uint32_t base_bps = compute_target_bitrate_bps(
-          width, height, fps, hevc, qpreset, sq.max_bitrate_mbps,
-          ch->session->is_usb_high_speed_or_slower());
-      if (ch->is_lan) {
-        const std::uint32_t lan_kbps =
-            ch->session->lan_metrics().target_bitrate_kbps;
-        if (lan_kbps > 0) {
-          base_bps = lan_kbps * 1000U;
-        }
-      }
+      const bool usb_hs_cap = ch->session->is_usb_high_speed_or_slower();
+      const std::uint32_t user_max_kbps =
+          resolve_user_max_bitrate_kbps(qpreset, sq.max_bitrate_mbps, usb_hs_cap);
+      const std::uint32_t base_bps = compute_target_bitrate_bps(
+          width, height, fps, hevc, qpreset, sq.max_bitrate_mbps, usb_hs_cap);
+      const std::uint32_t link_abr_kbps =
+          ch->is_lan ? ch->session->lan_metrics().target_bitrate_kbps : 0U;
       const std::uint32_t scaled_kbps = static_cast<std::uint32_t>(
           std::clamp<std::int64_t>(
               std::llround(static_cast<double>(base_bps) * preset_scale / 1000.0),
-              4000LL, 120000LL));
-      weight_sum += w;
-      video_entries.push_back(ActiveVideoEntry{ch, w, scaled_kbps});
+              static_cast<std::int64_t>(kMinDynamicBitrateKbps),
+              static_cast<std::int64_t>(kMaxDynamicBitrateKbps)));
+      video_channels.push_back(ch);
+      budget_entries.push_back(PriorityBudgetEntry{
+          user_max_kbps,
+          link_abr_kbps,
+          scaled_kbps,
+          w,
+          kMinDynamicBitrateKbps,
+          kMaxDynamicBitrateKbps,
+      });
     }
-    if (video_entries.empty() || weight_sum <= 0.0) {
+    if (video_channels.empty()) {
       return;
     }
-    const double count = static_cast<double>(video_entries.size());
-    for (const auto& entry : video_entries) {
-      // Normalized relative share keeps single-session links at 1.0x and
-      // gives prioritized > auto > non-starving background under multi-device.
-      const double rel_share =
-          (video_entries.size() == 1U)
-              ? 1.0
-              : std::clamp((entry.weight * count) / weight_sum, 0.45, 1.8);
-      const std::uint32_t final_kbps = static_cast<std::uint32_t>(
-          std::clamp<std::int64_t>(
-              std::llround(static_cast<double>(entry.base_kbps) * rel_share),
-              4000LL, 120000LL));
-      entry.ch->last_applied_priority_weight = rel_share;
-      entry.ch->last_applied_abr_bitrate_kbps = final_kbps;
-      updates.push_back(TargetUpdate{entry.ch, final_kbps, rel_share});
+    const auto allocations = allocate_priority_bitrate_budgets(budget_entries);
+    for (std::size_t i = 0; i < video_channels.size(); ++i) {
+      auto& ch = video_channels[i];
+      const auto& alloc = allocations[i];
+      ch->last_applied_priority_weight = alloc.relative_share;
+      updates.push_back(
+          TargetUpdate{ch, alloc.final_bitrate_kbps, alloc.relative_share});
     }
   }
   for (const auto& u : updates) {
     std::lock_guard lock(mutex_);
     if (u.ch->capture != nullptr) {
       u.ch->capture->set_dynamic_bitrate_kbps(u.kbps);
+      const std::uint32_t applied =
+          u.ch->capture->last_applied_dynamic_bitrate_kbps();
+      if (applied > 0U) {
+        u.ch->last_applied_abr_bitrate_kbps = applied;
+      }
     }
   }
 }
