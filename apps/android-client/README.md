@@ -50,13 +50,13 @@ cd apps/android-client
 ANDROID_HOME=~/Library/Android/sdk NDK=~/Library/Android/sdk/ndk/27.2.12479018 \
   bash apps/android-client/package_apk.sh
 # -> apps/android-client/app/build/outputs/apk/debug/app-debug.apk
-# -> dist/android/DeskMate-v2.6.0-android-debug.apk
+# -> dist/android/DeskMate-v2.6.1-android-debug.apk
 
 # 正式 Release 签名（默认从 ~/deskmate-signing/android/deskmate-android-release.jks
 # 与 macOS 钥匙串 dev.deskmate.android.release-keystore 静默读取密码）：
 SIGN_MODE=release bash apps/android-client/package_apk.sh
 # -> apps/android-client/app/build/outputs/apk/release/app-release.apk
-# -> dist/android/DeskMate-v2.6.0-android.apk (+ .sha256)
+# -> dist/android/DeskMate-v2.6.1-android.apk (+ .sha256)
 ```
 
 脚本依次执行 Rust release 交叉编译（`scripts/build-mobile-rust.sh`，NDK clang 作为 linker，
