@@ -28,6 +28,9 @@ import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Display;
 import android.view.Gravity;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -35,6 +38,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -86,6 +90,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static final String KEY_AUTO_RECONNECT = "deskMateAutoReconnect";
     private static final String KEY_THREE_FINGER_GESTURE = "deskMateThreeFingerGesture";
     private static final String KEY_MAC_FOUR_FINGER_GESTURE = "deskMateMacFourFingerGesture";
+    private static final String KEY_EXTERNAL_INPUT_ENABLED = "external_input_enabled";
+    private static final String KEY_EXTERNAL_MOUSE_RELATIVE_MODE = "external_mouse_relative_mode";
+    private static final String KEY_EXTERNAL_KEYBOARD_SWAP_CTRL_CMD = "external_keyboard_swap_ctrl_cmd";
     private static final String KEY_AUDIO_PLAYBACK = "deskMateAudioPlayback";
     private static final String KEY_MIC_NOISE_SUPPRESSION = "deskMateMicNoiseSuppression";
     private static final String KEY_REDUCE_MOTION = "deskMateReduceMotion";
@@ -280,6 +287,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean autoReconnect = true;
     private boolean threeFingerGesture = true;
     private boolean macFourFingerGesture = true;
+    private boolean externalInputEnabled = true;
+    private boolean externalMouseRelativeMode;
+    private boolean externalKeyboardSwapCtrlCmd;
+    private final ExternalInputMapper externalInputMapper = new ExternalInputMapper();
+    private final int[] tmpSurfaceLoc = new int[2];
+    private boolean pointerCaptureActive;
+    private boolean pointerCaptureUserReleased;
     private boolean audioPlayback = true;
     private boolean micNoiseSuppression = true;
     private boolean reduceMotion;
@@ -457,6 +471,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         autoReconnect = prefs.getBoolean(KEY_AUTO_RECONNECT, true);
         threeFingerGesture = prefs.getBoolean(KEY_THREE_FINGER_GESTURE, true);
         macFourFingerGesture = prefs.getBoolean(KEY_MAC_FOUR_FINGER_GESTURE, true);
+        externalInputEnabled = prefs.getBoolean(KEY_EXTERNAL_INPUT_ENABLED, true);
+        externalMouseRelativeMode = prefs.getBoolean(KEY_EXTERNAL_MOUSE_RELATIVE_MODE, false);
+        externalKeyboardSwapCtrlCmd = prefs.getBoolean(KEY_EXTERNAL_KEYBOARD_SWAP_CTRL_CMD, false);
         audioPlayback = prefs.getBoolean(KEY_AUDIO_PLAYBACK, true);
         micNoiseSuppression = prefs.getBoolean(KEY_MIC_NOISE_SUPPRESSION, true);
         reduceMotion = prefs.getBoolean(KEY_REDUCE_MOTION, false);
@@ -570,10 +587,35 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
 
         surfaceView.getHolder().addCallback(this);
-        surfaceView.setOnTouchListener((view, event) ->
-            started && touchCaptureActive && displayInput.handleTouch(surfaceView, event));
-        surfaceView.setOnHoverListener((view, event) ->
-            started && touchCaptureActive && displayInput.handleSurfaceHover(surfaceView, event));
+        surfaceView.setFocusable(true);
+        surfaceView.setFocusableInTouchMode(true);
+        surfaceView.setOnTouchListener((view, event) -> {
+            if (isExternalMouseEvent(event) && canRouteExternalInput()) {
+                if (externalMouseRelativeMode && event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    pointerCaptureUserReleased = false;
+                    syncExternalPointerCapture();
+                }
+                if (handleExternalMouseEvent(event, surfaceView, true,
+                        event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE), false)) {
+                    return true;
+                }
+            }
+            return started && touchCaptureActive && displayInput.handleTouch(surfaceView, event);
+        });
+        surfaceView.setOnHoverListener((view, event) -> {
+            if (isExternalMouseEvent(event) && canRouteExternalInput()) {
+                if (handleExternalMouseEvent(event, surfaceView, true,
+                        event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE), false)) {
+                    return true;
+                }
+            }
+            return started && touchCaptureActive && displayInput.handleSurfaceHover(surfaceView, event);
+        });
+        surfaceView.setOnGenericMotionListener((view, event) ->
+            isExternalMouseEvent(event) && canRouteExternalInput()
+                && handleExternalMouseEvent(event, surfaceView, true,
+                    event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE), false));
+        attachCapturedPointerListener(surfaceView, false);
 
         nativeHandle = NativeBridge.create();
         displayKeyboardOverlay = new DisplayKeyboardOverlay(
@@ -731,6 +773,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             prefs.getString(TouchBarCustomScenes.STORAGE_KEY_RECENT_APPS, "[]"));
         keyboardContainer.addView(keyboardTrackpadView, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        keyboardTrackpadView.setFocusable(true);
+        keyboardTrackpadView.setFocusableInTouchMode(true);
+        attachCapturedPointerListener(keyboardTrackpadView, true);
 
         drawingTabletView = new DrawingTabletView(this, nativeHandle,
             new DrawingTabletView.Callbacks() {
@@ -982,6 +1027,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             appUpdater.onHostResumed();
         }
         syncBackgroundKeepAlive();
+        syncExternalPointerCapture();
     }
 
     @Override
@@ -989,6 +1035,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         activityResumed = false;
         displayStallSince = 0L;
         micGate.onTransientPause();
+        releaseExternalInput();
         closeDisplayKeyboard(true);
         displayInput.cancelPen();
         displayInput.resetGestures();
@@ -1016,6 +1063,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     @Override
     protected void onStop() {
         if (!isChangingConfigurations()) {
+            releaseExternalInput();
             if (lanNsdDiscovery != null) {
                 lanNsdDiscovery.stop();
             }
@@ -1074,6 +1122,307 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         renderAll();
         applyChromeInsets();
         applyDisplayViewport();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus) {
+            releaseExternalInput();
+        } else {
+            syncExternalPointerCapture();
+        }
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event != null && isExternalKeyboardEvent(event) && !isReservedHardwareKey(event.getKeyCode())) {
+            if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                if (isExternalPointerCaptureHeld()) {
+                    pointerCaptureUserReleased = true;
+                    releasePointerCaptureIfHeld();
+                }
+                return super.dispatchKeyEvent(event);
+            }
+            if (canRouteExternalInput()) {
+                final int action = event.getAction();
+                if (event.getKeyCode() == KeyEvent.KEYCODE_ESCAPE
+                        && action == KeyEvent.ACTION_DOWN
+                        && isExternalPointerCaptureHeld()) {
+                    pointerCaptureUserReleased = true;
+                    releaseExternalInput();
+                    return true;
+                }
+                if (action == KeyEvent.ACTION_DOWN) {
+                    sendExternalWireEvent(externalInputMapper.handleKeyEvent(
+                        event.getKeyCode(), true, event.getRepeatCount() > 0,
+                        externalKeyboardSwapCtrlCmd));
+                    return true;
+                }
+                if (action == KeyEvent.ACTION_UP) {
+                    sendExternalWireEvent(externalInputMapper.handleKeyEvent(
+                        event.getKeyCode(), false, false,
+                        externalKeyboardSwapCtrlCmd));
+                    return true;
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (event != null && event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)
+                && canRouteExternalInput()) {
+            if (page == UiModels.Page.DISPLAY) {
+                if (handleExternalMouseEvent(event, surfaceView, false, true, false)) {
+                    return true;
+                }
+            } else if (page == UiModels.Page.KEYBOARD && keyboardTrackpadView != null) {
+                if (handleExternalMouseEvent(event, keyboardTrackpadView, false, true, true)) {
+                    return true;
+                }
+            }
+        } else if (event != null && event.isFromSource(InputDevice.SOURCE_MOUSE)
+                && canRouteExternalInput()
+                && page == UiModels.Page.KEYBOARD
+                && keyboardTrackpadView != null) {
+            if (handleExternalMouseEvent(event, keyboardTrackpadView, false, false, true)) {
+                return true;
+            }
+        }
+        return super.dispatchGenericMotionEvent(event);
+    }
+
+    private boolean isExternalKeyboardEvent(KeyEvent event) {
+        if (event == null || event.getDeviceId() <= 0) {
+            return false;
+        }
+        final InputDevice device = event.getDevice();
+        if (device == null || device.isVirtual()) {
+            return false;
+        }
+        return (device.getSources() & InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD;
+    }
+
+    private static boolean isReservedHardwareKey(int keyCode) {
+        return keyCode == KeyEvent.KEYCODE_VOLUME_UP
+            || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
+            || keyCode == KeyEvent.KEYCODE_VOLUME_MUTE
+            || keyCode == KeyEvent.KEYCODE_POWER
+            || keyCode == KeyEvent.KEYCODE_CAMERA
+            || keyCode == KeyEvent.KEYCODE_HEADSETHOOK;
+    }
+
+    private static boolean isExternalMouseEvent(MotionEvent event) {
+        return event != null
+            && (event.isFromSource(InputDevice.SOURCE_MOUSE)
+                || event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE));
+    }
+
+    private boolean isExternalInputTargetPage() {
+        return page == UiModels.Page.DISPLAY || page == UiModels.Page.KEYBOARD;
+    }
+
+    private boolean isExternalInputOverlayBlocking() {
+        if (qrScannerOpen || displayKeyboardActive || controlsExpanded) {
+            return true;
+        }
+        if (settingsPressureCurveModal != null
+                && settingsPressureCurveModal.getVisibility() == View.VISIBLE) {
+            return true;
+        }
+        if (displayHudController != null && displayHudController.isMoreDrawerOpen()) {
+            return true;
+        }
+        if (page == UiModels.Page.KEYBOARD
+                && keyboardTrackpadView != null
+                && keyboardTrackpadView.isModalOpen()) {
+            return true;
+        }
+        if (!hasWindowFocus()) {
+            return true;
+        }
+        final View focused = getCurrentFocus();
+        return focused instanceof EditText;
+    }
+
+    private boolean canRouteExternalInput() {
+        return externalInputEnabled
+            && started
+            && nativeHandle != 0L
+            && isTransportConnected()
+            && isExternalInputTargetPage()
+            && !isExternalInputOverlayBlocking();
+    }
+
+    private void sendExternalWireEvent(ExternalInputMapper.WireInputEvent ev) {
+        if (ev == null || nativeHandle == 0L) {
+            return;
+        }
+        NativeBridge.sendInput(
+            nativeHandle, ev.kind, ev.action, ev.flags,
+            ev.x, ev.y, ev.dx, ev.dy, ev.keycode);
+    }
+
+    private void releaseExternalInput() {
+        releasePointerCaptureIfHeld();
+        final List<ExternalInputMapper.WireInputEvent> releaseEvents =
+            externalInputMapper.buildReleaseAll();
+        for (int i = 0; i < releaseEvents.size(); i++) {
+            sendExternalWireEvent(releaseEvents.get(i));
+        }
+    }
+
+    private View pointerCaptureHostView() {
+        if (page == UiModels.Page.DISPLAY) {
+            return surfaceView;
+        }
+        if (page == UiModels.Page.KEYBOARD) {
+            return keyboardTrackpadView;
+        }
+        return null;
+    }
+
+    private boolean isExternalPointerCaptureHeld() {
+        if (Build.VERSION.SDK_INT < 26) {
+            return false;
+        }
+        if (surfaceView != null && surfaceView.hasPointerCapture()) {
+            return true;
+        }
+        return keyboardTrackpadView != null && keyboardTrackpadView.hasPointerCapture();
+    }
+
+    private void releasePointerCaptureIfHeld() {
+        pointerCaptureActive = false;
+        if (Build.VERSION.SDK_INT >= 26) {
+            if (surfaceView != null && surfaceView.hasPointerCapture()) {
+                surfaceView.releasePointerCapture();
+            }
+            if (keyboardTrackpadView != null && keyboardTrackpadView.hasPointerCapture()) {
+                keyboardTrackpadView.releasePointerCapture();
+            }
+        }
+        externalInputMapper.resetRelativeOrigin();
+    }
+
+    private void syncExternalPointerCapture() {
+        if (Build.VERSION.SDK_INT < 26) {
+            return;
+        }
+        final boolean shouldCapture = canRouteExternalInput()
+            && externalMouseRelativeMode
+            && activityResumed
+            && !pointerCaptureUserReleased;
+        if (!shouldCapture) {
+            if (pointerCaptureActive || isExternalPointerCaptureHeld()) {
+                releasePointerCaptureIfHeld();
+            }
+            return;
+        }
+        final View host = pointerCaptureHostView();
+        if (host == null || host.getVisibility() != View.VISIBLE) {
+            return;
+        }
+        if (!host.hasPointerCapture()) {
+            if (!host.hasFocus()) {
+                host.requestFocus();
+            }
+            externalInputMapper.resetRelativeOrigin();
+            host.requestPointerCapture();
+        }
+        pointerCaptureActive = true;
+    }
+
+    private void attachCapturedPointerListener(View host, boolean primaryScreen) {
+        if (Build.VERSION.SDK_INT < 26 || host == null) {
+            return;
+        }
+        host.setOnCapturedPointerListener((view, event) -> {
+            if (!canRouteExternalInput() || !externalMouseRelativeMode) {
+                releasePointerCaptureIfHeld();
+                return false;
+            }
+            return handleExternalMouseEvent(event, view, true, true, primaryScreen);
+        });
+    }
+
+    private boolean handleExternalMouseEvent(MotionEvent event,
+                                             View targetView,
+                                             boolean coordsAreViewLocal,
+                                             boolean isDirectDelta,
+                                             boolean primaryScreen) {
+        if (event == null || targetView == null) {
+            return false;
+        }
+        final int action = event.getActionMasked();
+        final float width = targetView.getWidth();
+        final float height = targetView.getHeight();
+        float localX = event.getX();
+        float localY = event.getY();
+        if (!isDirectDelta && !coordsAreViewLocal) {
+            targetView.getLocationInWindow(tmpSurfaceLoc);
+            localX -= tmpSurfaceLoc[0];
+            localY -= tmpSurfaceLoc[1];
+        }
+        final boolean hasPos = !isDirectDelta && !externalMouseRelativeMode
+            && width > 0f && height > 0f;
+        final boolean relative = isDirectDelta || externalMouseRelativeMode;
+
+        switch (action) {
+            case MotionEvent.ACTION_HOVER_ENTER:
+                externalInputMapper.resetRelativeOrigin();
+                return true;
+            case MotionEvent.ACTION_HOVER_EXIT:
+                externalInputMapper.resetRelativeOrigin();
+                return false;
+            case MotionEvent.ACTION_HOVER_MOVE:
+            case MotionEvent.ACTION_MOVE: {
+                final ExternalInputMapper.WireInputEvent moveEv =
+                    externalInputMapper.handleMousePositionOrDelta(
+                        localX, localY, width, height, isDirectDelta, relative, primaryScreen);
+                sendExternalWireEvent(moveEv);
+                final List<ExternalInputMapper.WireInputEvent> btnEvents =
+                    externalInputMapper.handleMouseButtonsChanged(
+                        event.getButtonState(), hasPos, localX, localY, width, height,
+                        relative, primaryScreen);
+                for (int i = 0; i < btnEvents.size(); i++) {
+                    sendExternalWireEvent(btnEvents.get(i));
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_DOWN:
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_BUTTON_PRESS:
+            case MotionEvent.ACTION_BUTTON_RELEASE: {
+                if (hasPos) {
+                    sendExternalWireEvent(externalInputMapper.handleMouseAbsoluteMove(
+                        localX, localY, width, height, primaryScreen));
+                }
+                final List<ExternalInputMapper.WireInputEvent> btnEvents =
+                    externalInputMapper.handleMouseButtonsChanged(
+                        event.getButtonState(), hasPos, localX, localY, width, height,
+                        relative, primaryScreen);
+                for (int i = 0; i < btnEvents.size(); i++) {
+                    sendExternalWireEvent(btnEvents.get(i));
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_SCROLL: {
+                final float hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL);
+                final float vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
+                sendExternalWireEvent(externalInputMapper.handleMouseScroll(
+                    hScroll, vScroll, hasPos, localX, localY, width, height,
+                    relative, false, primaryScreen));
+                return true;
+            }
+            case MotionEvent.ACTION_CANCEL:
+                sendExternalWireEvent(externalInputMapper.releaseAllMouseButtons());
+                return true;
+            default:
+                return false;
+        }
     }
 
     @Override
@@ -1364,6 +1713,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         lastSampleAt = 0L;
         engine = null;
         rawEngineJson = "{}";
+        releaseExternalInput();
         displayInput.resetSession();
         hideDisplayGestureToastImmediate();
         applyWindowPreferredRefreshRate(0.0f);
@@ -1652,6 +2002,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void openDisplayModePicker() {
         controlsExpanded = false;
+        releaseExternalInput();
         updateDisplayHudState();
         final List<StudioDialogs.OptionItem> items = new ArrayList<>();
         items.add(new StudioDialogs.OptionItem(
@@ -2041,6 +2392,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         controlsExpanded = false;
         displayKeyboardActive = true;
+        releaseExternalInput();
         if (displayKeyboardOverlay != null) {
             final UiModels.ResolvedUsbHostIdentity host = activeHostIdentity();
             displayKeyboardOverlay.syncHostOs(host.os, handshakeHostOs);
@@ -2949,6 +3301,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 && settingsPressureCurveModal.getVisibility() == View.VISIBLE) {
             settingsPressureCurveModal.closeModal();
         }
+        if (leavingDisplay || leavingKeyboard || !isExternalInputTargetPage()) {
+            releaseExternalInput();
+        }
         if (leavingDisplay) {
             closeDisplayKeyboard(true);
             handler.removeCallbacks(autoRotateReconnect);
@@ -2973,9 +3328,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         page = target;
         syncBackgroundKeepAlive();
         if (target == UiModels.Page.DISPLAY) {
+            pointerCaptureUserReleased = false;
             refreshBatteryLevel(true);
         }
         if (enteringKeyboard && keyboardTrackpadView != null) {
+            pointerCaptureUserReleased = false;
             keyboardTrackpadView.onActivated();
             if (keyboardVibeActive) {
                 vibeMicStartFailed = false;
@@ -3037,6 +3394,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 NativeBridge.setTouchEnabled(nativeHandle, active);
             }
         }
+        syncExternalPointerCapture();
     }
 
     private void selectTrackpadSpeed(float speed) {
@@ -3579,6 +3937,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 || resolutionChangedWhileConnected || safeAreaChangedWhileConnected
                 || orientationChangedWhileConnected)
             + "|" + canvasGestureActivation + "|" + penFingerGestureString()
+            + "|" + externalInputEnabled + "|" + externalMouseRelativeMode
+            + "|" + externalKeyboardSwapCtrlCmd
             + "|" + host.id + "|" + host.name + "|" + host.os
             + "|" + recentHostsJson.hashCode()
             + "|" + lanScanning + "|" + lanFecMode + "|" + lanIsUsbIp + "|" + lanStatusNotice.hashCode()
@@ -3624,6 +3984,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (displayKeyboardOverlay != null && page == UiModels.Page.DISPLAY) {
             final UiModels.ResolvedUsbHostIdentity host = activeHostIdentity();
             displayKeyboardOverlay.syncHostOs(host.os, handshakeHostOs);
+        }
+        if (controlsExpanded || (displayHudController != null && displayHudController.isMoreDrawerOpen())) {
+            releaseExternalInput();
+        } else {
+            syncExternalPointerCapture();
         }
     }
 
@@ -4056,6 +4421,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         s.threeFingerGesture = threeFingerGesture;
         s.macFourFingerGesture = macFourFingerGesture;
         s.hapticsEnabled = keyboardHaptics;
+        s.externalInputEnabled = externalInputEnabled;
+        s.externalMouseRelativeMode = externalMouseRelativeMode;
+        s.externalKeyboardSwapCtrlCmd = externalKeyboardSwapCtrlCmd;
         s.pressureCurveSummary = PressureCurve.modeLabel(pressureCurveConfig.mode);
         s.stylusOnly = penOnlyMode;
         s.penFingerGesture = canvasGesturesEnabled;
@@ -4706,6 +5074,39 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 keyboardHaptics = enabled;
                 prefs.edit().putBoolean(KEY_KEYBOARD_HAPTICS, enabled).apply();
                 updateKeyboardViewState();
+            }
+
+            @Override
+            public void onToggleExternalInput(boolean enabled) {
+                externalInputEnabled = enabled;
+                prefs.edit().putBoolean(KEY_EXTERNAL_INPUT_ENABLED, enabled).apply();
+                if (!enabled) {
+                    releaseExternalInput();
+                } else {
+                    pointerCaptureUserReleased = false;
+                    syncExternalPointerCapture();
+                }
+                lastStructureKey = "";
+                renderAll();
+            }
+
+            @Override
+            public void onToggleExternalMouseRelative(boolean enabled) {
+                externalMouseRelativeMode = enabled;
+                prefs.edit().putBoolean(KEY_EXTERNAL_MOUSE_RELATIVE_MODE, enabled).apply();
+                pointerCaptureUserReleased = false;
+                externalInputMapper.resetRelativeOrigin();
+                syncExternalPointerCapture();
+                lastStructureKey = "";
+                renderAll();
+            }
+
+            @Override
+            public void onToggleExternalKeyboardSwapCtrlCmd(boolean enabled) {
+                externalKeyboardSwapCtrlCmd = enabled;
+                prefs.edit().putBoolean(KEY_EXTERNAL_KEYBOARD_SWAP_CTRL_CMD, enabled).apply();
+                lastStructureKey = "";
+                renderAll();
             }
 
             @Override public void onOpenPressureCurveDialog() { openSettingsPressureCurveModal(); }
@@ -5873,6 +6274,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         pendingMicPermissionToken = null;
         micGate.onDisconnectOrStopService();
         stopLocalMicCaptureForHandle(handle, false);
+        releaseExternalInput();
         displayInput.resetSession();
         hideDisplayGestureToastImmediate();
         if (handle == 0L) return;
@@ -6441,6 +6843,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             lanNsdDiscovery = null;
         }
         final long handle = nativeHandle;
+        releaseExternalInput();
         nativeHandle = 0L;
         if (lanSessionActive && handle != 0L) {
             NativeBridge.stopLan(handle);

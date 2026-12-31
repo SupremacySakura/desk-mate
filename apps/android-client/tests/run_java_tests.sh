@@ -81,6 +81,7 @@ MAIN_SOURCES=(
   DisplayAutoReconnectPolicy.java
   BackgroundKeepAlivePolicy.java
   DisplayKeyboardHelper.java
+  ExternalInputMapper.java
 )
 
 TEST_FILES=("$TEST_DIR"/*Test.java)

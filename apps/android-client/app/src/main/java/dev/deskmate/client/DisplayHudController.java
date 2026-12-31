@@ -889,6 +889,10 @@ final class DisplayHudController {
         }
     }
 
+    boolean isMoreDrawerOpen() {
+        return moreDrawerOpen;
+    }
+
     private void setMoreDrawerOpen(boolean open) {
         if (moreDrawerOpen == open && hudMoreDrawer != null) {
             return;

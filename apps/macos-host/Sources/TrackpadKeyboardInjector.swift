@@ -289,7 +289,7 @@ final class QuartzTrackpadSurfaceState {
             kind = DM_TP_TOUCH_UP
         case .touchCancel:
             kind = DM_TP_TOUCH_CANCEL
-        case .scroll, .key:
+        case .scroll, .key, .mouse:
             return false
         }
 
@@ -309,7 +309,7 @@ final class QuartzTrackpadSurfaceState {
                 physicalRightHeld = false
                 twoDidScroll = false
                 threeActive = false
-            case .scroll, .key:
+            case .scroll, .key, .mouse:
                 break
             }
         }

@@ -88,6 +88,8 @@ enum class MouseButtonKind {
   Left,
   Right,
   Middle,
+  Back,
+  Forward,
 };
 
 enum class MouseActionKind {
@@ -207,6 +209,10 @@ class TouchInputSink {
   }
   [[nodiscard]] virtual DesktopRect desktop_union_bounds(
       const InjectorTarget& fallback) = 0;
+  [[nodiscard]] virtual DesktopRect primary_screen_bounds(
+      const InjectorTarget& fallback) {
+    return desktop_union_bounds(fallback);
+  }
   [[nodiscard]] virtual bool native_touch_available() const = 0;
   virtual bool send_native_touch(
       const std::vector<TouchContactSample>& contacts) = 0;
@@ -305,6 +311,13 @@ class InputInjector {
   }
   void set_drawing_tablet_mode(bool enabled);
   [[nodiscard]] bool drawing_tablet_mode() const { return drawing_tablet_mode_; }
+  void set_pointer_speed_gain(double gain);
+  [[nodiscard]] double pointer_speed_gain() const noexcept {
+    return pointer_speed_gain_;
+  }
+  [[nodiscard]] std::uint8_t pressed_mouse_button_mask() const noexcept {
+    return pressed_mouse_buttons_;
+  }
   [[nodiscard]] TouchCapabilityStatus capability_status() const;
   [[nodiscard]] bool pen_injection_available() const;
 
@@ -350,6 +363,12 @@ class InputInjector {
   };
 
   bool process_legacy(const deskmate::protocol::InputEvent& event, double now);
+  bool handle_external_mouse(const deskmate::protocol::InputEvent& event);
+  void release_all_external_mouse_buttons();
+  [[nodiscard]] DesktopRect resolve_mouse_target_bounds(
+      bool prefer_primary_screen) const;
+  void map_point_in_rect(float nx, float ny, const DesktopRect& rect, int& x,
+                         int& y) const;
   bool evaluate_frame(double now);
   bool dispatch_native_touch();
   bool evaluate_canvas_touch_fallback(double now);
@@ -458,6 +477,13 @@ class InputInjector {
   // Legacy non-multitouch wire fallback state.
   bool primary_down_{false};
   std::uint8_t primary_pointer_{0xFFU};
+  // External mouse state (InputKind::Mouse).
+  double pointer_speed_gain_{1.0};
+  double mouse_rel_rem_x_{0.0};
+  double mouse_rel_rem_y_{0.0};
+  double mouse_scroll_rem_x_{0.0};
+  double mouse_scroll_rem_y_{0.0};
+  std::uint8_t pressed_mouse_buttons_{0};
   std::uint64_t injected_{};
   std::uint64_t dropped_{};
 };

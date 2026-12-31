@@ -1477,6 +1477,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
           [&](const deskmate::protocol::InputEvent& ev) {
             std::lock_guard ilock(ch->injector_mutex);
             if (ev.kind == deskmate::protocol::InputKind::Key ||
+                ev.kind == deskmate::protocol::InputKind::Mouse ||
                 (ev.flags & deskmate::protocol::kInputFlagTrackpadSurface) != 0 ||
                 ch->input_target_mode == ch->session->work_mode()) {
               (void)ch->injector->inject(ev);

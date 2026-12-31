@@ -299,6 +299,11 @@ class MockTouchSink final : public deskmate::windows::TouchInputSink {
       const deskmate::windows::InjectorTarget& fallback) override {
     return {fallback.left, fallback.top, fallback.width, fallback.height};
   }
+  deskmate::windows::DesktopRect primary_bounds{0, 0, 1920, 1080};
+  deskmate::windows::DesktopRect primary_screen_bounds(
+      const deskmate::windows::InjectorTarget&) override {
+    return primary_bounds;
+  }
   [[nodiscard]] bool native_touch_available() const override {
     return native_available;
   }
@@ -18835,6 +18840,236 @@ void test_p0_02_mic_start_stop_send_failure_and_deferred_stop() {
 }
 #endif
 
+void test_windows_external_mouse_injection() {
+  using deskmate::protocol::InputEvent;
+  using deskmate::protocol::InputKind;
+  using deskmate::windows::DesktopRect;
+  using deskmate::windows::InjectorTarget;
+  using deskmate::windows::InputInjector;
+  using deskmate::windows::MouseActionKind;
+  using deskmate::windows::MouseButtonKind;
+
+  auto make_mouse = [](std::uint8_t action, std::uint16_t flags,
+                       std::uint32_t button, float x, float y, float dx,
+                       float dy) {
+    InputEvent ev{};
+    ev.kind = InputKind::Mouse;
+    ev.pointer_id = action;
+    ev.flags = flags;
+    ev.keycode = button;
+    ev.x = x;
+    ev.y = y;
+    ev.dx = dx;
+    ev.dy = dy;
+    return ev;
+  };
+
+  // 1) Relative move with fractional remainder accumulation + gain scaling.
+  {
+    MockTouchSink sink;
+    InputInjector injector(InjectorTarget{0, 0, 0, 0}, &sink);
+    injector.set_pointer_speed_gain(1.0);
+    // Positive slow movement: 0.4 + 0.4 + 0.4 = 1.2 -> emits (1, 0), rem 0.2.
+    CHECK(injector.inject(make_mouse(deskmate::protocol::kMouseActionMove,
+                                     deskmate::protocol::kMouseFlagRelative, 0,
+                                     0.0F, 0.0F, 0.4F, -0.4F)));
+    CHECK(sink.relative_moves.empty());
+    CHECK(injector.inject(make_mouse(deskmate::protocol::kMouseActionMove,
+                                     deskmate::protocol::kMouseFlagRelative, 0,
+                                     0.0F, 0.0F, 0.4F, -0.4F)));
+    CHECK(sink.relative_moves.empty());
+    CHECK(injector.inject(make_mouse(deskmate::protocol::kMouseActionMove,
+                                     deskmate::protocol::kMouseFlagRelative, 0,
+                                     0.0F, 0.0F, 0.4F, -0.4F)));
+    CHECK(sink.relative_moves.size() == 1U);
+    CHECK(sink.relative_moves[0].first == 1);
+    CHECK(sink.relative_moves[0].second == -1);
+
+    // Gain scaling: 1.5x * 2.0 = 3.0.
+    sink.relative_moves.clear();
+    injector.set_pointer_speed_gain(2.0);
+    CHECK(injector.inject(make_mouse(deskmate::protocol::kMouseActionMove,
+                                     deskmate::protocol::kMouseFlagRelative, 0,
+                                     0.0F, 0.0F, 1.5F, -2.5F)));
+    CHECK(sink.relative_moves.size() == 1U);
+    CHECK(sink.relative_moves[0].first == 3);
+    CHECK(sink.relative_moves[0].second == -5);
+  }
+
+  // 2) Absolute move within target bounds, primary screen override, and
+  //    work_mode=2 empty target fallback.
+  {
+    MockTouchSink sink;
+    sink.primary_bounds = DesktopRect{0, 0, 2560, 1440};
+    InputInjector injector(InjectorTarget{1920, 100, 1001, 501}, &sink);
+
+    CHECK(injector.inject(make_mouse(deskmate::protocol::kMouseActionMove, 0, 0,
+                                     0.5F, 0.5F, 0.0F, 0.0F)));
+    CHECK(sink.mouse_events.size() == 1U);
+    CHECK(sink.mouse_events[0].first == MouseActionKind::Move);
+    CHECK(sink.mouse_events[0].second.first == 2420);
+    CHECK(sink.mouse_events[0].second.second == 350);
+
+    // kMouseFlagPrimaryScreen routes to primary_bounds even with active target.
+    CHECK(injector.inject(make_mouse(
+        deskmate::protocol::kMouseActionMove,
+        deskmate::protocol::kMouseFlagPrimaryScreen, 0, 1.0F, 1.0F, 0.0F,
+        0.0F)));
+    CHECK(sink.mouse_events.size() == 2U);
+    CHECK(sink.mouse_events[1].second.first == 2559);
+    CHECK(sink.mouse_events[1].second.second == 1439);
+
+    // Empty target (work_mode=2 KeyboardTrackpad) still works and falls back
+    // to primary_screen_bounds.
+    InputInjector no_display_inj(InjectorTarget{0, 0, 0, 0}, &sink);
+    sink.mouse_events.clear();
+    CHECK(no_display_inj.inject(make_mouse(deskmate::protocol::kMouseActionMove,
+                                           0, 0, 0.0F, 0.5F, 0.0F, 0.0F)));
+    CHECK(sink.mouse_events.size() == 1U);
+    CHECK(sink.mouse_events[0].second.first == 0);
+    CHECK(sink.mouse_events[0].second.second == 720);
+  }
+
+  // 3) All 5 buttons down/up, positioned click, duplicate down & unmatched up.
+  {
+    MockTouchSink sink;
+    InputInjector injector(InjectorTarget{0, 0, 1001, 501}, &sink);
+    const std::array<std::pair<std::uint32_t, MouseButtonKind>, 5> kAllBtns = {{
+        {deskmate::protocol::kMouseButtonLeft, MouseButtonKind::Left},
+        {deskmate::protocol::kMouseButtonRight, MouseButtonKind::Right},
+        {deskmate::protocol::kMouseButtonMiddle, MouseButtonKind::Middle},
+        {deskmate::protocol::kMouseButtonBack, MouseButtonKind::Back},
+        {deskmate::protocol::kMouseButtonForward, MouseButtonKind::Forward},
+    }};
+    for (const auto& [code, kind] : kAllBtns) {
+      // Unmatched up must be ignored.
+      CHECK(injector.inject(
+          make_mouse(deskmate::protocol::kMouseActionButtonUp, 0, code, 0.0F,
+                     0.0F, 0.0F, 0.0F)));
+      CHECK(sink.button_events.empty());
+
+      // Down with position moves cursor first, then presses button.
+      CHECK(injector.inject(make_mouse(
+          deskmate::protocol::kMouseActionButtonDown,
+          deskmate::protocol::kMouseFlagHasPosition, code, 0.5F, 0.5F, 0.0F,
+          0.0F)));
+      CHECK(sink.mouse_events.size() == 1U);
+      CHECK(sink.mouse_events[0].second.first == 500);
+      CHECK(sink.mouse_events[0].second.second == 250);
+      CHECK(sink.button_events.size() == 1U);
+      CHECK(sink.button_events[0].first == kind);
+      CHECK(sink.button_events[0].second);
+
+      // Duplicate down must be ignored.
+      CHECK(injector.inject(
+          make_mouse(deskmate::protocol::kMouseActionButtonDown, 0, code, 0.0F,
+                     0.0F, 0.0F, 0.0F)));
+      CHECK(sink.button_events.size() == 1U);
+
+      // Up releases button.
+      CHECK(injector.inject(
+          make_mouse(deskmate::protocol::kMouseActionButtonUp, 0, code, 0.0F,
+                     0.0F, 0.0F, 0.0F)));
+      CHECK(sink.button_events.size() == 2U);
+      CHECK(sink.button_events[1].first == kind);
+      CHECK(!sink.button_events[1].second);
+
+      sink.mouse_events.clear();
+      sink.button_events.clear();
+    }
+    CHECK(injector.pressed_mouse_button_mask() == 0);
+
+    // Invalid action / invalid button rejected cleanly.
+    const auto before_drop = injector.dropped_events();
+    CHECK(!injector.inject(make_mouse(99, 0, 1, 0.0F, 0.0F, 0.0F, 0.0F)));
+    CHECK(!injector.inject(make_mouse(
+        deskmate::protocol::kMouseActionButtonDown, 0, 99, 0.0F, 0.0F, 0.0F,
+        0.0F)));
+    CHECK(injector.dropped_events() == before_drop + 2U);
+  }
+
+  // 4) Discrete scroll, smooth scroll accumulation, and overflow clamping.
+  {
+    MockTouchSink sink;
+    InputInjector injector(InjectorTarget{0, 0, 0, 0}, &sink);
+
+    CHECK(injector.inject(make_mouse(deskmate::protocol::kMouseActionScroll, 0,
+                                     0, 0.0F, 0.0F, 2.0F, -3.0F)));
+    CHECK(sink.wheel_deltas.size() == 1U);
+    CHECK(sink.wheel_deltas[0].first == 240);
+    CHECK(sink.wheel_deltas[0].second == -360);
+
+    // Overflow clamping to safe signed 16-bit WHEEL_DELTA multiple (±32760).
+    sink.wheel_deltas.clear();
+    CHECK(injector.inject(make_mouse(deskmate::protocol::kMouseActionScroll, 0,
+                                     0, 0.0F, 0.0F, 1.0e9F, -1.0e9F)));
+    CHECK(sink.wheel_deltas.size() == 1U);
+    CHECK(sink.wheel_deltas[0].first == 32760);
+    CHECK(sink.wheel_deltas[0].second == -32760);
+
+    // Smooth scroll accumulates sub-unit deltas cleanly.
+    sink.wheel_deltas.clear();
+    CHECK(injector.inject(make_mouse(
+        deskmate::protocol::kMouseActionScroll,
+        deskmate::protocol::kMouseFlagSmoothScroll, 0, 0.0F, 0.0F, 0.1F,
+        -0.15F)));
+    CHECK(sink.wheel_deltas.empty());
+    CHECK(injector.inject(make_mouse(
+        deskmate::protocol::kMouseActionScroll,
+        deskmate::protocol::kMouseFlagSmoothScroll, 0, 0.0F, 0.0F, 0.2F,
+        -0.15F)));
+    CHECK(sink.wheel_deltas.size() == 1U);
+    CHECK(sink.wheel_deltas[0].first == 1);
+    CHECK(sink.wheel_deltas[0].second == -1);
+  }
+
+  // 5) ReleaseAll and reset() release all held buttons & clear fractional rem.
+  {
+    MockTouchSink sink;
+    InputInjector injector(InjectorTarget{0, 0, 0, 0}, &sink);
+    CHECK(injector.inject(make_mouse(
+        deskmate::protocol::kMouseActionButtonDown, 0,
+        deskmate::protocol::kMouseButtonLeft, 0.0F, 0.0F, 0.0F, 0.0F)));
+    CHECK(injector.inject(make_mouse(
+        deskmate::protocol::kMouseActionButtonDown, 0,
+        deskmate::protocol::kMouseButtonBack, 0.0F, 0.0F, 0.0F, 0.0F)));
+    CHECK(injector.inject(make_mouse(deskmate::protocol::kMouseActionMove,
+                                     deskmate::protocol::kMouseFlagRelative, 0,
+                                     0.0F, 0.0F, 0.6F, 0.0F)));
+    sink.button_events.clear();
+    sink.relative_moves.clear();
+
+    CHECK(injector.inject(make_mouse(deskmate::protocol::kMouseActionReleaseAll,
+                                     0, 0, 0.0F, 0.0F, 0.0F, 0.0F)));
+    CHECK(injector.pressed_mouse_button_mask() == 0);
+    CHECK(sink.button_events.size() == 2U);
+    CHECK(!sink.button_events[0].second);
+    CHECK(!sink.button_events[1].second);
+
+    // Fractional remainder was cleared: +0.6 should NOT cross 1.0 now.
+    CHECK(injector.inject(make_mouse(deskmate::protocol::kMouseActionMove,
+                                     deskmate::protocol::kMouseFlagRelative, 0,
+                                     0.0F, 0.0F, 0.6F, 0.0F)));
+    CHECK(sink.relative_moves.empty());
+
+    // reset() also releases held buttons and clears remainders.
+    CHECK(injector.inject(make_mouse(
+        deskmate::protocol::kMouseActionButtonDown, 0,
+        deskmate::protocol::kMouseButtonForward, 0.0F, 0.0F, 0.0F, 0.0F)));
+    sink.button_events.clear();
+    injector.reset();
+    CHECK(injector.pressed_mouse_button_mask() == 0);
+    CHECK(sink.button_events.size() == 1U);
+    CHECK(sink.button_events[0].first == MouseButtonKind::Forward);
+    CHECK(!sink.button_events[0].second);
+
+    CHECK(injector.inject(make_mouse(deskmate::protocol::kMouseActionMove,
+                                     deskmate::protocol::kMouseFlagRelative, 0,
+                                     0.0F, 0.0F, 0.6F, 0.0F)));
+    CHECK(sink.relative_moves.empty());
+  }
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
   if (argc == 2 && std::string_view(argv[1]) == "--strict-dxgi-probe") {
@@ -18995,6 +19230,7 @@ int main(int argc, char** argv) {
   test_p1_07_clipboard_write_transaction_safety();
   test_p0_05_lan_trust_revocation_persist_failure();
   test_p1_06_dual_device_mic_preemption_no_stale_pcm();
+  test_windows_external_mouse_injection();
 #ifndef _WIN32
   test_p0_02_mic_start_stop_send_failure_and_deferred_stop();
 #endif

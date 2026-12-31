@@ -232,7 +232,7 @@ extension AppController {
             syncWindow()
             return
         }
-        if !VirtualMicManager.isDriverInstalled() {
+        if !VirtualMicManager.isDriverInstalled() || !FileManager.default.fileExists(atPath: VirtualMicManager.shmPath) {
             promptInstallVirtualMicDriver(autoEnableLinkID: linkID)
             return
         }

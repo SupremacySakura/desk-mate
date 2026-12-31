@@ -26,6 +26,16 @@
 1. 打开设置，依次点「通用 → 连接 → 显示 → 输入 → 音频与协同 → 系统与诊断 → 通用」。每次核对左栏高亮，以及右栏首个标题是否依次为「默认工作模式 → 有线与无线链路 → 编码、分辨率与色彩 → 键盘与触控板 → 音频与麦克风 → 连接健康与诊断 → 默认工作模式」。
 2. 从「输入」搜索 `HDR`，点结果进入「显示」，再点「输入」。确认搜索提示消失，右栏回到「键盘与触控板」，无需关闭再打开设置。
 
+## HarmonyOS 平板外接鼠标
+
+显示页覆盖在 XComponent 上。若光标移动和右键正常，但左键长按、双击或滚轮失效，先排查[鸿蒙鼠标事件转换](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-guides/arkts-interaction-development-guide-mouse/)。检查 HAP 内 `module.json` 的 `module.easyGo` 是否引用 `$profile:easy_go`，以及 `resources/base/profile/easy_go.json` 的 `tablet.multiModalInputOptions.mouse2TouchEventMode` 是否为 `disabled`。系统转换发生在应用回调前，单测映射函数无法覆盖这一步。
+
+运行 `python3 apps/harmonyos-client/tests/run_external_input_arkts_test.py` 核对配置和映射。真机进入显示页，在专用测试窗口内逐项验证。
+
+1. 按住左键超过 600 ms，再拖动标题栏，直到松键前窗口应始终跟随。松开后移动鼠标，窗口应停住。
+2. 在同一位置间隔约 150 ms 双击，确认应用识别双击。macOS 第二次按下和松开的 `clickCount` 均应为 2。
+3. 向上、向下各滚动一次，再连续滚动，确认内容跟随且光标没有被滚轮带走。检查右键和手指触控仍可用。
+
 ## 真机排障
 
 从主控端和客户端导出同一次会话的诊断，记下版本、时间、连接类型、显示目标和问题出现前的操作。按链路、会话、采集、编码、发送、接收、解码、渲染的顺序定位最早失效的阶段。

@@ -114,6 +114,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var virtualMicStatusMessage: String? = nil
     var autoSwitchDefaultInputForVirtualMic = true
     var defaultInputAutoSwitchGuard = DefaultInputAutoSwitchGuard()
+    /// Process-wide latch set when P010 10-bit SDR stalls on a DeskMate virtual display,
+    /// so subsequent reconnects start straight in 8-bit NV12 unless HDR10 PQ or a physical mirror is used.
+    var hostP010VirtualDisplayFallbackLatched = false
     var audioPipeline: AudioCapturePipeline?
     var audioRetryAfterUptime: TimeInterval = 0
     let audioRoutingLock = NSLock()

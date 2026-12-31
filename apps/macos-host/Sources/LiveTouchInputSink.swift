@@ -36,6 +36,26 @@ final class LiveTouchInputSink: TouchInputSink {
         deltaY: Int64,
         clickState: Int64
     ) {
+        postMouseButton(
+            type: type,
+            at: point,
+            button: button,
+            buttonNumber: Int64(button.rawValue),
+            deltaX: deltaX,
+            deltaY: deltaY,
+            clickState: clickState
+        )
+    }
+
+    func postMouseButton(
+        type: CGEventType,
+        at point: CGPoint,
+        button: CGMouseButton,
+        buttonNumber: Int64,
+        deltaX: Int64,
+        deltaY: Int64,
+        clickState: Int64
+    ) {
         guard let event = CGEvent(
             mouseEventSource: eventSource,
             mouseType: type,
@@ -50,6 +70,9 @@ final class LiveTouchInputSink: TouchInputSink {
         if type != .mouseMoved {
             event.setIntegerValueField(.mouseEventNumber, value: mouseEventNumber)
         }
+        if type == .otherMouseDown || type == .otherMouseUp || type == .otherMouseDragged {
+            event.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
+        }
         if type == .leftMouseDown || type == .leftMouseDragged {
             event.setDoubleValueField(.mouseEventPressure, value: 1.0)
         } else if type == .leftMouseUp {
@@ -63,6 +86,68 @@ final class LiveTouchInputSink: TouchInputSink {
             event.setIntegerValueField(.mouseEventClickState, value: clickState)
         }
         event.post(tap: .cghidEventTap)
+    }
+
+    func postScrollUnits(
+        at point: CGPoint,
+        deltaX: Int32,
+        deltaY: Int32,
+        unit: CGScrollEventUnit
+    ) {
+        guard let scroll = CGEvent(
+            scrollWheelEvent2Source: eventSource,
+            units: unit,
+            wheelCount: 2,
+            wheel1: deltaY,
+            wheel2: deltaX,
+            wheel3: 0
+        ) else {
+            return
+        }
+        scroll.location = point
+        // External mouse scroll events do not carry trackpad gesture phases
+        // (began/changed/ended). Keep isContinuous = 0 so macOS apps always
+        // process both discrete (.line) and smooth (.pixel) wheel deltas
+        // without dropping phase-less continuous events.
+        scroll.setIntegerValueField(.scrollWheelEventIsContinuous, value: 0)
+        if unit == .pixel {
+            scroll.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(deltaY))
+            scroll.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: Int64(deltaX))
+        }
+        scroll.post(tap: .cghidEventTap)
+    }
+
+    func displayBounds(containing point: CGPoint, fallback: CGRect) -> CGRect {
+        var displayID: CGDirectDisplayID = 0
+        var count: UInt32 = 0
+        if CGGetDisplaysWithPoint(point, 1, &displayID, &count) == .success && count > 0 {
+            let bounds = CGDisplayBounds(displayID)
+            if !bounds.isEmpty {
+                return bounds
+            }
+        }
+        let ids = DisplayInventory.onlineDisplayIDs()
+        var bestBounds: CGRect?
+        var bestDistSq = CGFloat.greatestFiniteMagnitude
+        for id in ids {
+            let b = CGDisplayBounds(id)
+            guard !b.isEmpty else { continue }
+            let clampedX = min(max(point.x, b.minX), max(b.minX, b.maxX - 1))
+            let clampedY = min(max(point.y, b.minY), max(b.minY, b.maxY - 1))
+            let dx = point.x - clampedX
+            let dy = point.y - clampedY
+            let distSq = dx * dx + dy * dy
+            if distSq < bestDistSq {
+                bestDistSq = distSq
+                bestBounds = b
+            }
+        }
+        return bestBounds ?? desktopUnionBounds(fallback: fallback)
+    }
+
+    func primaryDisplayBounds(fallback: CGRect) -> CGRect {
+        let bounds = CGDisplayBounds(CGMainDisplayID())
+        return bounds.isEmpty ? fallback : bounds
     }
 
     func postScroll(

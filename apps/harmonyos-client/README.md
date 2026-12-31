@@ -90,6 +90,7 @@ make device-foreground HDC=$HDC BUNDLE=com.supremacy.deskmate
   - **PTT 四向手势、防误触联动与按需授权**：长按说话（`0 ms` 解除静音 + `40 ms` 前置按键延迟 + 可调尾音保持 `80–500 ms` 默认 `200 ms`，松手提交文本不回车）、**左滑取消**（`cancelSendsEsc` 可选附带 `Esc`）、**上滑锁定免提**（`取消 / 完成上屏 / 完成并发送 ↵`）、**右滑自动发送 `↵`**（延迟 `150–900 ms` 默认 `350 ms`）；仅在手指按住 PTT 说话（`holding`）期间暂锁触控板与滚轮，上滑锁定免提口述（`locked`）期间保持触控板与滚轮可用；仅在进入 `Vibe` 且开启手机麦时经 `requestMicHotStandby(true)` 触发 `MicControlCommand::Start` + 立即 `Mute` 与 `ohos.permission.MICROPHONE` 按需授权，离开 / 切后台 / 断连立即发 `Stop`。电脑端未就绪虚拟麦驱动（`kMicControlFlagDriverUnavailable`）或关闭手机麦时无缝降级为纯热键遥控模式。
   - **编辑快捷键**：听写自定义热键和动作槽位的主键、修饰键选中状态会随点击更新。关闭设置后，Vibe 面板立即使用修改后的动作。Touch Bar 和数位板快捷键编辑器也会实时更新修饰键的选中状态。
   - **热键预设与可编辑 AI 方案**：内置 6 套听写热键预设（**豆包输入法 / Typeless / VoiceInk / macOS 听写 / Windows 语音输入 `Win+H` / Claude Code `/voice` / 自定义热键**，自定义支持 `Fn`、`右 Option/Alt`、`右 Ctrl`、`右 Cmd/Win` 与 `F13–F20`）及 3 套可编辑 8 槽位方案（`CLI Agent · Claude / Codex`、`IDE Agent · Cursor / VS Code`、`通用终端 / 自由模式`），支持 HID 组合键与 `0x1D TextInput` UTF-8 Prompt 宏、前台应用 `350 ms` 防抖自动切换/手动锁定与可视化编辑器弹窗（`VibeCodingEditorModal.ets`）。
+- **平板外接键鼠映射（远程控电脑）**：通过 `ExternalInputMapper.ets` 与页面级 `onKeyEvent` / `onMouse` / `onAxisEvent` 捕获外接蓝牙/磁吸键盘与鼠标输入，映射为标准 USB HID（`KEY_KIND = 6`）与原生鼠标事件（`MOUSE_KIND = 8`，支持绝对定位与相对位移、5 键点击拖拽及平滑滚轮）。平板通过 [easy_go.json](entry/src/main/resources/base/profile/easy_go.json) 关闭系统鼠标转触摸，保留左键按下与松开、连续拖动和滚轮轴事件。手指仍走原有触控通道。在「设置 → 输入」提供总开关、相对位移模式与 **Ctrl ↔ Cmd 互换**；切后台、断连、退页或打开弹窗时自动发送 `ReleaseAll` 防卡键。
 - **全屏触控与手写笔直画（`DisplayHudOverlay`）**：全屏悬浮栏保持空白穿透且移除外层 `zIndex` 拦截，确保扩展屏与镜像模式下的手指触控与 `M-Pencil` 手写笔输入完整透传。
 - **未连接 / 授权态与多电脑最近记录**：顶部展示紧凑动态状态胶囊与默认收起的「连接指引」折叠面板，下方附带紧凑「电脑端下载」提示卡（纯文本展示官网与 GitHub Releases 下载地址，支持免权限 `pasteboard.setData()` 本地复制，复制链接时不发起网络请求，也不拉起浏览器）；随后按不同电脑唯一标识分别持久化展示「最近连接过的电脑」离线卡片及「添加网络主机」预留入口，并在「系统设置 → 关于」与关于页常驻保留桌面端下载信息。平板横屏采用多列网格（统一 `1040vp` 宽度对齐）、手机竖屏采用 `Scroll` 单列自适应排布，并全局响应系统「减弱动态效果」无障碍设置。
 
@@ -102,7 +103,8 @@ entry/src/main/ets/deskmate/AccessoryLink.ets   ArkTS 侧 USB 授权、handle �
 entry/src/main/ets/deskmate/DeviceLayout.ets    平板/手机形态判断、安全区视口与异比例等比适配计算
 entry/src/main/ets/deskmate/Motion.ets          共享弹簧动效、动量投射、边缘橡皮筋阻力与减弱动态效果适配
 entry/src/main/ets/deskmate/UiModels.ets        UI 状态、工作模式目录（WorkModeItem）、最近主机持久化模型与设置分类
-entry/src/main/ets/deskmate/KeyboardLayout.ets  USB HID Usage ID 定义与 macOS / Windows 笔电键盘映射表
+entry/src/main/ets/deskmate/KeyboardLayout.ets  USB HID Usage ID、原生鼠标协议常量与 macOS / Windows 笔电键盘映射表
+entry/src/main/ets/deskmate/ExternalInputMapper.ets 外接物理键盘 KeyCode→HID 映射、Ctrl↔Cmd 互换、鼠标绝对/相对与滚轮路由及防卡键状态机
 entry/src/main/ets/deskmate/VibeCodingModel.ets Vibe Coding 听写预设、3 套可编辑 8 槽位 AI 方案与 JSON 序列化模型
 entry/src/main/ets/deskmate/VibePttController.ets Vibe Coding 按住说话四向手势（取消/锁定/自动发送）与防卡键状态机
 entry/src/main/ets/deskmate/PenInputRouter.ets  手写笔悬停/压感/倾角采集、压感曲线映射与路由

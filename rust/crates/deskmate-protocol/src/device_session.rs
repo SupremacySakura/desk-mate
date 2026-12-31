@@ -30,14 +30,14 @@ use crate::protocol::{
 };
 use crate::recovery::{encode_recovery_id, DeviceRecoveryGate, RecoveryFrameAction};
 use crate::session::{
-    commit_ack_body, decode_failure_body, decode_stream_id_body, supports_mirror_profile,
-    supports_profile, validate_capabilities_for_start, validate_limits, AudioSendStatus,
-    BoundaryResult, ClipboardSendStatus, DecodedEndpointEvent, DeviceBoundary, DeviceSessionConfig,
-    EndpointCore, NegotiatedStream, ReceivedAudioFrame, ReceivedTouchBarMessage,
-    ReceivedVideoFrame, ReconfigurationPhase, ReconfigurationStatus, SessionCommandStatus,
-    SessionFailure, SessionState, K_HEARTBEAT_INTERVAL_NS, K_MAX_QUEUED_AUDIO_FRAMES,
-    K_MAX_QUEUED_INPUT_SHARE_CONTROL_MESSAGES, K_MAX_QUEUED_READINESS_MESSAGES,
-    K_MAX_QUEUED_VIDEO_FRAMES, K_PEER_SILENCE_TIMEOUT_NS,
+    commit_ack_body, decode_failure_body, decode_stream_id_body, is_video_paused_work_mode,
+    supports_mirror_profile, supports_profile, validate_capabilities_for_start, validate_limits,
+    AudioSendStatus, BoundaryResult, ClipboardSendStatus, DecodedEndpointEvent, DeviceBoundary,
+    DeviceSessionConfig, EndpointCore, NegotiatedStream, ReceivedAudioFrame,
+    ReceivedTouchBarMessage, ReceivedVideoFrame, ReconfigurationPhase, ReconfigurationStatus,
+    SessionCommandStatus, SessionFailure, SessionState, K_HEARTBEAT_INTERVAL_NS,
+    K_MAX_QUEUED_AUDIO_FRAMES, K_MAX_QUEUED_INPUT_SHARE_CONTROL_MESSAGES,
+    K_MAX_QUEUED_READINESS_MESSAGES, K_MAX_QUEUED_VIDEO_FRAMES, K_PEER_SILENCE_TIMEOUT_NS,
 };
 use crate::session_shared_methods::{
     dm_common_session_methods, dm_core_getters, dm_io_boundary_accessors,
@@ -675,7 +675,15 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
         let Some(config_id) = self.core.negotiated_stream().map(|s| s.config_id) else {
             return SessionCommandStatus::InvalidState;
         };
-        if self.core.is_terminal() || self.core.state() != SessionState::Streaming {
+        let allow_reconfig_paused = is_video_paused_work_mode(mode)
+            && matches!(
+                self.core.state(),
+                SessionState::Reconfiguring | SessionState::AwaitingFirstIdr
+            )
+            && self.previous_stream.is_some();
+        if self.core.is_terminal()
+            || (self.core.state() != SessionState::Streaming && !allow_reconfig_paused)
+        {
             return SessionCommandStatus::InvalidState;
         }
         if !matches!(
@@ -1675,6 +1683,34 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: DeviceBoundary> DeviceSession<I, C
             self.work_mode_rejection_count += 1;
         } else {
             self.last_work_mode_rejected = false;
+            if is_video_paused_work_mode(decoded.mode)
+                && (self.core.state() == SessionState::Reconfiguring
+                    || (self.core.state() == SessionState::AwaitingFirstIdr
+                        && self.previous_stream.is_some()))
+            {
+                if let Some(prep_cfg) = self.prepared_config_id.take() {
+                    self.rolled_back_config_ids.insert(prep_cfg);
+                }
+                self.prepared_profile = None;
+                self.prepared_stream_id = None;
+                if let Some(pending) = self.pending_committed_stream.take() {
+                    self.boundary
+                        .rollback_stream(pending.config_id, pending.video_stream_id);
+                    self.rolled_back_config_ids.insert(pending.config_id);
+                }
+                if let Some(prev) = self.previous_stream.take() {
+                    self.committed_stream_id = Some(prev.video_stream_id);
+                    self.core.retarget_decoder_stream(prev.video_stream_id);
+                    self.awaiting_rollback_idr = false;
+                    self.rollback_called = false;
+                }
+                self.reconfiguration = None;
+                self.reconfiguration_previous_state = None;
+                self.awaiting_reconfiguration_idr = false;
+                let now = self.clock.now_ns();
+                self.core.transition(SessionState::Streaming, None, now);
+                self.core.begin_liveness(now);
+            }
         }
     }
 
@@ -2174,5 +2210,65 @@ mod tests {
                 Some(SessionFailure::PrepareTimeout)
             ))
         );
+    }
+
+    #[test]
+    fn set_work_mode_ack_for_paused_mode_cancels_awaiting_first_idr_reconfiguration() {
+        let mut session = streaming_device_session(1, 10);
+        session.previous_stream = session.core.negotiated_stream().cloned();
+        session.pending_committed_stream = Some(NegotiatedStream {
+            profile: StreamProfile::default(),
+            config_id: 2,
+            video_stream_id: 11,
+        });
+        session.awaiting_reconfiguration_idr = true;
+        session.reconfiguration = Some(ReconfigurationStatus {
+            config_id: 2,
+            phase: ReconfigurationPhase::AwaitingFirstIdr,
+            failure: None,
+            resuming: false,
+        });
+        session.core.transition(
+            SessionState::AwaitingFirstIdr,
+            Some(SessionFailure::InitialIdrTimeout),
+            0,
+        );
+
+        // Client can request a video-paused mode while waiting for reconfiguration IDR.
+        assert_eq!(
+            session.request_work_mode(WorkMode::KeyboardTrackpad),
+            SessionCommandStatus::Ok
+        );
+        // Video-bearing mode requests still wait for Streaming.
+        assert_eq!(
+            session.request_work_mode(WorkMode::ExtendedDisplay),
+            SessionCommandStatus::InvalidState
+        );
+
+        let body = encode_set_work_mode(&SetWorkModeMessage {
+            mode: WorkMode::KeyboardTrackpad,
+            flags: crate::protocol::K_WORK_MODE_FLAG_ACK,
+        })
+        .unwrap();
+        let header = Header {
+            msg_type: MessageType::Control as u8,
+            video_stream_id: 0,
+            ..Header::default()
+        };
+        let msg = ControlMessage {
+            opcode: ControlOpcode::SetWorkMode,
+            proto_rev: 0,
+            config_id: 1,
+            body,
+        };
+        session.process_control(&header, &msg);
+
+        assert_eq!(session.state(), SessionState::Streaming);
+        assert_eq!(session.work_mode(), WorkMode::KeyboardTrackpad);
+        assert!(session.reconfiguration().is_none());
+        assert!(!session.awaiting_reconfiguration_idr);
+        assert!(session.pending_committed_stream.is_none());
+        assert!(session.previous_stream.is_none());
+        assert!(session.rolled_back_config_ids.contains(&2));
     }
 }

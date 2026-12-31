@@ -1,9 +1,80 @@
 import CoreGraphics
 
+enum DMMouseAction: Int, Equatable {
+    case move = 1
+    case buttonDown = 2
+    case buttonUp = 3
+    case scroll = 4
+    case releaseAll = 5
+}
+
+enum DMMouseButton: UInt32, Equatable {
+    case left = 1
+    case right = 2
+    case middle = 3
+    case back = 4
+    case forward = 5
+
+    static let orderedForDrag: [DMMouseButton] = [.left, .right, .middle, .back, .forward]
+
+    var cgMouseButton: CGMouseButton {
+        switch self {
+        case .left: return .left
+        case .right: return .right
+        case .middle: return .center
+        case .back: return CGMouseButton(rawValue: 3) ?? .center
+        case .forward: return CGMouseButton(rawValue: 4) ?? .center
+        }
+    }
+
+    var buttonNumber: Int64 {
+        switch self {
+        case .left: return 0
+        case .right: return 1
+        case .middle: return 2
+        case .back: return 3
+        case .forward: return 4
+        }
+    }
+
+    var heldMaskBit: UInt32 {
+        1 << (rawValue - 1)
+    }
+
+    var downEventType: CGEventType {
+        switch self {
+        case .left: return .leftMouseDown
+        case .right: return .rightMouseDown
+        case .middle, .back, .forward: return .otherMouseDown
+        }
+    }
+
+    var upEventType: CGEventType {
+        switch self {
+        case .left: return .leftMouseUp
+        case .right: return .rightMouseUp
+        case .middle, .back, .forward: return .otherMouseUp
+        }
+    }
+
+    var draggedEventType: CGEventType {
+        switch self {
+        case .left: return .leftMouseDragged
+        case .right: return .rightMouseDragged
+        case .middle, .back, .forward: return .otherMouseDragged
+        }
+    }
+}
+
 struct DMInputEventValue {
     enum Kind {
-        case touchDown, touchMove, touchUp, touchCancel, scroll, key
+        case touchDown, touchMove, touchUp, touchCancel, scroll, key, mouse
     }
+
+    static let mouseFlagRelative = 0x0001
+    static let mouseFlagHasPosition = 0x0002
+    static let mouseFlagSmoothScroll = 0x0004
+    static let mouseFlagPrimaryScreen = 0x0010
 
     let kind: Kind
     let pointerID: Int
@@ -21,6 +92,19 @@ struct DMInputEventValue {
     var isCanvasTouch: Bool { (flags & 0x0020) != 0 }
     var reportedContactCount: Int { (flags & 0x0F00) >> 8 }
 
+    var mouseAction: DMMouseAction? {
+        guard kind == .mouse else { return nil }
+        return DMMouseAction(rawValue: pointerID)
+    }
+    var mouseButton: DMMouseButton? {
+        guard kind == .mouse else { return nil }
+        return DMMouseButton(rawValue: keycode)
+    }
+    var isMouseRelative: Bool { (flags & Self.mouseFlagRelative) != 0 }
+    var mouseHasPosition: Bool { (flags & Self.mouseFlagHasPosition) != 0 }
+    var isMouseSmoothScroll: Bool { (flags & Self.mouseFlagSmoothScroll) != 0 }
+    var isMousePrimaryScreen: Bool { (flags & Self.mouseFlagPrimaryScreen) != 0 }
+
     init(_ raw: DMInputEvent) {
         switch raw.kind {
         case 1: kind = .touchDown
@@ -28,6 +112,7 @@ struct DMInputEventValue {
         case 3: kind = .touchUp
         case 4: kind = .touchCancel
         case 5: kind = .scroll
+        case 8: kind = .mouse
         default: kind = .key
         }
         pointerID = Int(raw.pointer_id)

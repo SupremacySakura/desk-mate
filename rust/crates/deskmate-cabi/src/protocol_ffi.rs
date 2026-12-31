@@ -99,6 +99,7 @@ dm_u8_match_fns! {
         5 => Some(InputKind::Scroll),
         6 => Some(InputKind::Key),
         7 => Some(InputKind::Pen),
+        8 => Some(InputKind::Mouse),
         _ => None,
     }
     fn pen_phase_from_u8(v: u8) -> Option<PenPhase> {

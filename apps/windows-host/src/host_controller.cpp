@@ -51,9 +51,18 @@ std::string detect_local_host_name() {
 }
 
 std::string state_badge_for(const std::string& state, bool streaming,
-                            const std::string& err) {
+                            const std::string& err, bool is_lan,
+                            deskmate::protocol::WorkMode work_mode) {
   if (!err.empty()) {
     return "出错";
+  }
+  if (state == "streaming" &&
+      work_mode == deskmate::protocol::WorkMode::KeyboardTrackpad) {
+    return "键盘与触控板";
+  }
+  if (state == "streaming" &&
+      work_mode == deskmate::protocol::WorkMode::DrawingTablet) {
+    return "数位板";
   }
   if (streaming) {
     return "会话已建立";
@@ -63,9 +72,9 @@ std::string state_badge_for(const std::string& state, bool streaming,
   }
   if (state == "awaiting_client_hello" || state.rfind("awaiting_", 0) == 0 ||
       state == "paused") {
-    return "USB 已连接";
+    return is_lan ? "局域网已连接" : "USB 已连接";
   }
-  return "USB 已连接";
+  return is_lan ? "局域网已连接" : "USB 已连接";
 }
 
 }  // namespace
@@ -1061,7 +1070,8 @@ HostUiState HostController::snapshot_ui_state() {
     sv.badge = (!vdd_status.driver_installed && auto_virtual_display_ &&
                 !ch->capture_error.empty())
                    ? std::string("待装虚拟屏")
-                   : state_badge_for(st, is_streaming, ch->capture_error);
+                   : state_badge_for(st, is_streaming, ch->capture_error,
+                                     ch->is_lan, ch->session->work_mode());
     const std::string neg = ch->session->negotiated_summary();
     if (neg != "none") {
       sv.stream_summary = neg;
@@ -1393,13 +1403,23 @@ HostUiState HostController::snapshot_ui_state() {
     } else if (s.state == "awaiting_client_hello") {
       view.title = "等待「" + s.device_name + "」确认";
       view.guidance =
-          "请在设备上打开桌伴副屏，并在系统提示中允许 USB 配件连接。";
-      view.badge = "USB 已连接";
+          s.is_lan ? "请在设备上打开桌伴副屏并确认连接。"
+                   : "请在设备上打开桌伴副屏，并在系统提示中允许 USB 配件连接。";
+      view.badge = s.is_lan ? "局域网已连接" : "USB 已连接";
     } else if (s.state == "awaiting_ready" ||
                s.state == "awaiting_committed") {
       view.title = "正在与「" + s.device_name + "」协商画面";
-      view.guidance = "USB 配件已连通，正在协商分辨率与编码格式…";
+      view.guidance =
+          s.is_lan ? "局域网已连通，正在协商分辨率与编码格式…"
+                   : "USB 配件已连通，正在协商分辨率与编码格式…";
       view.badge = "协商中";
+    } else if (s.work_mode == deskmate::protocol::WorkMode::KeyboardTrackpad &&
+               s.state == "streaming") {
+      view.title = "「" + s.device_name + "」处于键盘与触控板模式";
+      view.guidance =
+          "已暂停视频流，正在接收键鼠、触控板与语音输入。";
+      view.badge = "键盘与触控板";
+      view.video = "已暂停（键鼠）";
     } else if (s.work_mode == deskmate::protocol::WorkMode::DrawingTablet &&
                s.state == "streaming") {
       view.title = "「" + s.device_name + "」数位板模式运行中";
@@ -1430,8 +1450,9 @@ HostUiState HostController::snapshot_ui_state() {
     } else {
       view.title = video_enabled_ ? "正在准备画面" : "画面发送已停止";
       view.guidance =
-          video_enabled_ ? "保持 USB 数据线连接。" : "需要继续时，开启画面发送。";
-      view.badge = "USB 已连接";
+          video_enabled_ ? (s.is_lan ? "保持局域网连接。" : "保持 USB 数据线连接。")
+                         : "需要继续时，开启画面发送。";
+      view.badge = s.is_lan ? "局域网已连接" : "USB 已连接";
     }
   }
 

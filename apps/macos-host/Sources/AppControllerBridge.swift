@@ -182,6 +182,9 @@ extension AppController {
                         channel.pendingColorProfileAck = nil
                     }
                     channel.runtimeMain10FallbackLatched = false
+                    if ResolvedStreamColorConfig.decodeDynamicRangeMode(dynamicRangeRaw).mode == .hdr10Pq {
+                        hostP010VirtualDisplayFallbackLatched = false
+                    }
                     channel.colorProfileMode = ColorProfileMode(rawValue: colorModeRaw) ?? .auto
                     channel.requestedDynamicRangeRaw = dynamicRangeRaw
                     applyPendingOrIncomingColorProfile(
@@ -446,11 +449,19 @@ extension AppController {
     func channelStatusSummary(for channel: DeviceChannel) -> (title: String, guidance: String, badge: String, linked: Bool, streaming: Bool) {
         let streaming = (channel.bridgeState == "streaming" && videoEnabled && channel.videoEnabled && channel.capture != nil)
         let name = channel.deviceName.isEmpty ? "设备 #\(channel.linkID)" : channel.deviceName
+        let isLan = channel.lastBridgeLinkSnapshot?.isLan ?? false
+        let linkBadge = isLan ? "局域网已连接" : "USB 已连接"
         if let captureError = channel.captureError {
             return ("暂时无法发送画面", captureError, "出错", channel.bridgeState != "idle", false)
         }
         if channel.bridgeState == "awaiting_client_hello" {
-            return ("等待「\(name)」确认", "请在设备上打开桌伴副屏，并在系统提示中允许 USB 配件连接。", "USB 已连接", true, false)
+            let guidance = isLan
+                ? "请在设备上打开桌伴副屏，等待局域网会话确认。"
+                : "请在设备上打开桌伴副屏，并在系统提示中允许 USB 配件连接。"
+            return ("等待「\(name)」确认", guidance, linkBadge, true, false)
+        }
+        if channel.bridgeState == "streaming" && channel.workMode == 2 {
+            return ("「\(name)」处于键盘与触控板模式", "已暂停视频流，正在接收键鼠、触控板与语音输入。", "键盘与触控板", true, false)
         }
         if channel.bridgeState == "streaming" && channel.workMode == 4 {
             return ("「\(name)」处于数位板模式", "已暂停视频流并释放虚拟屏，直接将压感笔坐标映射到选定物理显示器。", "数位板", true, false)
@@ -463,10 +474,12 @@ extension AppController {
         }
         if channel.bridgeState.hasPrefix("awaiting_") || channel.bridgeState == "streaming" || channel.bridgeState == "paused" {
             let title = (channel.bridgeState == "paused" || !videoEnabled) ? "画面发送已停止" : "正在准备画面"
-            let guidance = !videoEnabled ? "需要继续时，开启画面发送。" : "保持 USB 数据线连接，并确认 Mac 未锁屏。"
-            return (title, guidance, "USB 已连接", true, false)
+            let guidance = !videoEnabled
+                ? "需要继续时，开启画面发送。"
+                : (isLan ? "保持局域网连接畅通，并确认 Mac 未锁屏。" : "保持 USB 数据线连接，并确认 Mac 未锁屏。")
+            return (title, guidance, linkBadge, true, false)
         }
-        return ("正在握手 USB 通道", channel.bridgeError.isEmpty ? "等待会话建立。" : channel.bridgeError, "USB 已连接", true, false)
+        return (isLan ? "正在握手局域网通道" : "正在握手 USB 通道", channel.bridgeError.isEmpty ? "等待会话建立。" : channel.bridgeError, linkBadge, true, false)
     }
 
     func syncWindow() {
@@ -1563,12 +1576,18 @@ extension AppController {
                         (capture.width != negotiatedW || capture.height != negotiatedH)
                     let rateChanged = desiredRate > 0 && channel.activeCaptureFrameRate > 0 &&
                         abs(desiredRate - channel.activeCaptureFrameRate) > 0.02
+                    let useHostP010Fallback = Self.shouldApplyHostP010FallbackLatch(
+                        hostLatchActive: hostP010VirtualDisplayFallbackLatched,
+                        isDeskMateVirtualDisplay: channel.workMode != 3 && (channel.displaySession?.info.createdByUs == true),
+                        isMirrorMode: channel.workMode == 3,
+                        requestedDynamicRangeMode: channel.requestedDynamicRangeMode
+                    )
                     let tickPixelAction = PixelFormatTransitionPlanner.planTick(
                         negotiatedPixelFormat: negotiatedPixelRaw > 0 ? StreamPixelFormat(rawValue: negotiatedPixelRaw) : nil,
                         activeCapturePixelFormat: channel.activeCapturePixelFormat,
                         requestedDynamicRange: channel.requestedDynamicRangeMode,
                         isReconfiguring: isReconfiguring,
-                        runtimeMain10FallbackLatched: channel.runtimeMain10FallbackLatched,
+                        runtimeMain10FallbackLatched: channel.runtimeMain10FallbackLatched || useHostP010Fallback,
                         colorProfileReceived: channel.lastColorProfileRevision > 0
                     )
                     if tickPixelAction == .requestLinkDowngradeToNv12 {
@@ -1757,8 +1776,17 @@ extension AppController {
                         }
                     }
                 } else {
+                    let dmEvent = DMInputEventValue(event)
                     let bounds: CGRect
-                    if channel.workMode == 4 || channel.workMode == 3 {
+                    if dmEvent.kind == .mouse {
+                        if dmEvent.isMousePrimaryScreen || channel.displaySession == nil {
+                            bounds = CGDisplayBounds(CGMainDisplayID())
+                        } else if channel.workMode == 4 || channel.workMode == 3 {
+                            bounds = targetBoundsForPen(channel: channel, isDrawingTabletSurface: channel.workMode == 4)
+                        } else {
+                            bounds = channel.displaySession?.bounds() ?? CGDisplayBounds(CGMainDisplayID())
+                        }
+                    } else if channel.workMode == 4 || channel.workMode == 3 {
                         bounds = targetBoundsForPen(channel: channel, isDrawingTabletSurface: channel.workMode == 4)
                     } else {
                         bounds = channel.displaySession?.bounds() ?? CGDisplayBounds(CGMainDisplayID())
@@ -1769,7 +1797,7 @@ extension AppController {
                               channel.linkID, touchInputMode.rawValue,
                               bounds.origin.x, bounds.origin.y, bounds.width, bounds.height)
                     }
-                    _ = channel.inputEngine.process(DMInputEventValue(event), displayBounds: bounds)
+                    _ = channel.inputEngine.process(dmEvent, displayBounds: bounds)
                     channel.capture?.notifyActivity()
                     syncMomentumTimer()
                 }

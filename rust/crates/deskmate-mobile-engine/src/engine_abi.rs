@@ -398,6 +398,7 @@ fn input_kind_from_u8(kind: u8) -> Option<InputKind> {
         5 => Some(InputKind::Scroll),
         6 => Some(InputKind::Key),
         7 => Some(InputKind::Pen),
+        8 => Some(InputKind::Mouse),
         _ => None,
     }
 }

@@ -292,6 +292,7 @@ final class DisplaySession {
     private(set) var info: DisplayInfo
     let targetPixelWidth: Int
     let targetPixelHeight: Int
+    let targetRefreshRate: Double
     let isHiDPICapable: Bool
     private(set) var currentScalePreset: DisplayScalePreset = .standard
     private let virtualSession: DMVirtualDisplaySession?
@@ -301,13 +302,27 @@ final class DisplaySession {
         virtualSession: DMVirtualDisplaySession?,
         targetPixelWidth: Int? = nil,
         targetPixelHeight: Int? = nil,
+        targetRefreshRate: Double? = nil,
         isHiDPICapable: Bool = false
     ) {
         self.info = info
         self.virtualSession = virtualSession
         self.targetPixelWidth = targetPixelWidth ?? info.pixelWidth
         self.targetPixelHeight = targetPixelHeight ?? info.pixelHeight
+        self.targetRefreshRate = targetRefreshRate ?? info.refreshRate
         self.isHiDPICapable = isHiDPICapable
+    }
+
+    func matches(pixelWidth: Int, pixelHeight: Int, refreshRate: Double) -> Bool {
+        guard info.createdByUs,
+              targetPixelWidth == pixelWidth,
+              targetPixelHeight == pixelHeight else {
+            return false
+        }
+        if abs(targetRefreshRate - refreshRate) <= 0.02 {
+            return true
+        }
+        return info.refreshRate > 0 && abs(info.refreshRate - refreshRate) <= 0.5
     }
 
     deinit {
@@ -440,6 +455,7 @@ final class DisplaySession {
             virtualSession: session,
             targetPixelWidth: logicalWidth * scale,
             targetPixelHeight: logicalHeight * scale,
+            targetRefreshRate: refreshRate,
             isHiDPICapable: scale == 2
         )
         if arrange {

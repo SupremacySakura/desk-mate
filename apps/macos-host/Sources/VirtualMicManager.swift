@@ -77,10 +77,62 @@ enum VirtualMicManager {
     static let driverName = "DeskMateVirtualMic.driver"
     static let driverDeviceUID = "dev.deskmate.virtualmic.device"
     static let driverDeviceName = "桌伴副屏麦克风 (DeskMate Mic)"
+    static let fallbackDriverDeviceNames: Set<String> = [
+        driverDeviceName,
+        "DeskMate Mic",
+        "DeskMateVirtualMic",
+    ]
     static let installedDriverPath = "/Library/Audio/Plug-Ins/HAL/DeskMateVirtualMic.driver"
-    static let shmDir = "/Library/Application Support/DeskMate/VirtualMic"
-    static let shmPath = "/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm"
+    static let shmParentDir = "/Library/Preferences/Audio"
+    static let shmDir = "/Library/Preferences/Audio/DeskMateVirtualMic"
+    static let shmPath = "/Library/Preferences/Audio/DeskMateVirtualMic/mic_ring_v2.shm"
+    static let legacyAppSupportShmDir = "/Library/Application Support/DeskMate/VirtualMic"
+    static let legacyAppSupportShmPath = "/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm"
     static let legacyShmPath = "/tmp/deskmate_virtual_mic_v1.shm"
+
+    static func isAudioTapDevice(uid: String?, name: String?) -> Bool {
+        if let uid, uid.localizedCaseInsensitiveContains("dev.deskmate.audiotap") {
+            return true
+        }
+        if let name, name.localizedCaseInsensitiveContains("Audio Tap") {
+            return true
+        }
+        return false
+    }
+
+    static func isDeskMateVirtualMicDevice(uid: String?, name: String?) -> Bool {
+        if isAudioTapDevice(uid: uid, name: name) {
+            return false
+        }
+        if let uid, uid == driverDeviceUID {
+            return true
+        }
+        if let name, fallbackDriverDeviceNames.contains(name.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            return true
+        }
+        return false
+    }
+
+    static func selectDeskMateVirtualMicDeviceID(
+        from devices: [(id: AudioDeviceID, uid: String?, name: String?)]
+    ) -> AudioDeviceID? {
+        // First pass: prefer exact driver UID match across all devices.
+        for device in devices where device.id != kAudioObjectUnknown {
+            if isAudioTapDevice(uid: device.uid, name: device.name) {
+                continue
+            }
+            if device.uid == driverDeviceUID {
+                return device.id
+            }
+        }
+        // Second pass: fall back only to exact virtual mic names (never generic "DeskMate").
+        for device in devices where device.id != kAudioObjectUnknown {
+            if isDeskMateVirtualMicDevice(uid: device.uid, name: device.name) {
+                return device.id
+            }
+        }
+        return nil
+    }
 
     static func currentDefaultInputDeviceID() -> AudioDeviceID? {
         var address = AudioObjectPropertyAddress(
@@ -133,18 +185,15 @@ enum VirtualMicManager {
             return nil
         }
 
+        var candidates: [(id: AudioDeviceID, uid: String?, name: String?)] = []
+        candidates.reserveCapacity(deviceIDs.count)
         for deviceID in deviceIDs where deviceID != kAudioObjectUnknown {
             guard hasInputStreams(deviceID) else { continue }
-            if let uid = copyStringProperty(deviceID, selector: kAudioDevicePropertyDeviceUID),
-               (uid == driverDeviceUID || uid.contains("dev.deskmate") || uid.localizedCaseInsensitiveContains("DeskMate")) {
-                return deviceID
-            }
-            if let name = copyStringProperty(deviceID, selector: kAudioObjectPropertyName),
-               (name.localizedCaseInsensitiveContains("DeskMate") || name.contains("桌伴副屏")) {
-                return deviceID
-            }
+            let uid = copyStringProperty(deviceID, selector: kAudioDevicePropertyDeviceUID)
+            let name = copyStringProperty(deviceID, selector: kAudioObjectPropertyName)
+            candidates.append((id: deviceID, uid: uid, name: name))
         }
-        return nil
+        return selectDeskMateVirtualMicDeviceID(from: candidates)
     }
 
     @discardableResult
@@ -218,10 +267,12 @@ enum VirtualMicManager {
         ownerUid: uid_t,
         halDir: String = "/Library/Audio/Plug-Ins/HAL",
         installedDriverPath: String = installedDriverPath,
-        parentDir: String = "/Library/Application Support/DeskMate",
+        parentDir: String = shmParentDir,
         shmDir: String = shmDir,
         shmPath: String = shmPath,
-        legacyShmPath: String = legacyShmPath
+        legacyShmPath: String = legacyShmPath,
+        legacyAppSupportShmDir: String = legacyAppSupportShmDir,
+        legacyAppSupportShmPath: String = legacyAppSupportShmPath
     ) -> String {
         let escapedHalDir = shellEscape(halDir)
         let escapedSrc = shellEscape(sourcePath)
@@ -231,6 +282,8 @@ enum VirtualMicManager {
         let escapedShmDir = shellEscape(shmDir)
         let escapedShm = shellEscape(shmPath)
         let escapedLegacyShm = shellEscape(legacyShmPath)
+        let escapedLegacyAppSupportDir = shellEscape(legacyAppSupportShmDir)
+        let escapedLegacyAppSupportShm = shellEscape(legacyAppSupportShmPath)
         let ipcTightSubshell = [
             "umask 007",
             "if [ ! -d \(escapedShmDir) ]; then install -d -m 0700 -o root -g wheel \(escapedShmDir); else chown root:wheel \(escapedShmDir) && chmod 0700 \(escapedShmDir); fi",
@@ -244,8 +297,8 @@ enum VirtualMicManager {
         // Run system HAL directory, driver bundle copy, and codesign under `umask 022`
         // so `_coreaudiod` can traverse and load the plugin, and only tighten umask
         // inside a subshell for the dedicated `<installing_uid>:_coreaudiod` IPC
-        // directory (locked to root:wheel 0700 while creating the 0660 shared ring
-        // file, then dropped to read+traverse-only 0550).
+        // directory under `/Library/Preferences/Audio` (which `com.apple.audio.coreaudiod.sb`
+        // permits for both read and write; never mutate Apple's parent directory mode).
         return [
             "umask 022",
             "if [ ! -d \(escapedHalDir) ]; then install -d -m 0755 -o root -g wheel \(escapedHalDir); fi",
@@ -256,14 +309,16 @@ enum VirtualMicManager {
             "chmod -R a+rX,go-w \(escapedDst)",
             "codesign --force --sign - \(escapedDst)",
             "if [ -L \(escapedParentDir) ] || ( [ -e \(escapedParentDir) ] && [ ! -d \(escapedParentDir) ] ); then echo 'Refusing invalid IPC parent directory' >&2; exit 1; fi",
-            "if [ ! -d \(escapedParentDir) ]; then install -d -m 0755 -o root -g wheel \(escapedParentDir); else chown root:wheel \(escapedParentDir) && chmod 0755 \(escapedParentDir); fi",
+            "if [ ! -d \(escapedParentDir) ]; then install -d -m 0775 -o root -g _coreaudiod \(escapedParentDir); fi",
             "if [ -L \(escapedShmDir) ] || ( [ -e \(escapedShmDir) ] && [ ! -d \(escapedShmDir) ] ); then echo 'Refusing symlink IPC directory' >&2; exit 1; fi",
             "(\(ipcTightSubshell))",
-            "test ! -L \(escapedParentDir) && test -d \(escapedParentDir) && test \"$(stat -f '%Mp%Lp' \(escapedParentDir))\" = \"0755\"",
+            "test ! -L \(escapedParentDir) && test -d \(escapedParentDir) && test $(( 0$(stat -f '%Lp' \(escapedParentDir)) & 05 )) -eq 5",
             "test ! -L \(escapedShmDir) && test -d \(escapedShmDir) && test \"$(stat -f '%u %Sg %Mp%Lp' \(escapedShmDir))\" = \"\(ownerUid) _coreaudiod 0550\"",
             "test ! -L \(escapedShm) && test -f \(escapedShm) && test \"$(stat -f '%l %u %Sg %Mp%Lp' \(escapedShm))\" = \"1 \(ownerUid) _coreaudiod 0660\"",
             "test -d \(escapedDst) && test $(( 0$(stat -f '%Lp' \(escapedDst)) & 05 )) -eq 5",
             "test -f \(escapedDstPlist) && test $(( 0$(stat -f '%Lp' \(escapedDstPlist)) & 04 )) -eq 4",
+            "if [ ! -L \(escapedLegacyAppSupportShm) ] && [ -f \(escapedLegacyAppSupportShm) ]; then rm -f \(escapedLegacyAppSupportShm); fi",
+            "if [ ! -L \(escapedLegacyAppSupportDir) ] && [ -d \(escapedLegacyAppSupportDir) ]; then rmdir \(escapedLegacyAppSupportDir) 2>/dev/null || true; fi",
             "if [ ! -L \(escapedLegacyShm) ] && [ -f \(escapedLegacyShm) ]; then rm -f \(escapedLegacyShm); fi",
             "{ launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || killall coreaudiod >/dev/null 2>&1 || true; }"
         ].joined(separator: " && ")
@@ -273,16 +328,22 @@ enum VirtualMicManager {
         installedDriverPath: String = installedDriverPath,
         shmDir: String = shmDir,
         shmPath: String = shmPath,
-        legacyShmPath: String = legacyShmPath
+        legacyShmPath: String = legacyShmPath,
+        legacyAppSupportShmDir: String = legacyAppSupportShmDir,
+        legacyAppSupportShmPath: String = legacyAppSupportShmPath
     ) -> String {
         let escapedDst = shellEscape(installedDriverPath)
         let escapedShmDir = shellEscape(shmDir)
         let escapedShm = shellEscape(shmPath)
         let escapedLegacyShm = shellEscape(legacyShmPath)
+        let escapedLegacyAppSupportDir = shellEscape(legacyAppSupportShmDir)
+        let escapedLegacyAppSupportShm = shellEscape(legacyAppSupportShmPath)
         return [
             "rm -rf \(escapedDst)",
             "if [ ! -L \(escapedShm) ] && [ -f \(escapedShm) ]; then rm -f \(escapedShm); fi",
             "if [ ! -L \(escapedShmDir) ] && [ -d \(escapedShmDir) ]; then rmdir \(escapedShmDir) 2>/dev/null || true; fi",
+            "if [ ! -L \(escapedLegacyAppSupportShm) ] && [ -f \(escapedLegacyAppSupportShm) ]; then rm -f \(escapedLegacyAppSupportShm); fi",
+            "if [ ! -L \(escapedLegacyAppSupportDir) ] && [ -d \(escapedLegacyAppSupportDir) ]; then rmdir \(escapedLegacyAppSupportDir) 2>/dev/null || true; fi",
             "if [ ! -L \(escapedLegacyShm) ] && [ -f \(escapedLegacyShm) ]; then rm -f \(escapedLegacyShm); fi",
             "{ launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || killall coreaudiod >/dev/null 2>&1 || true; }"
         ].joined(separator: " && ")

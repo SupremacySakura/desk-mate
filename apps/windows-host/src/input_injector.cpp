@@ -20,6 +20,52 @@ double monotonic_seconds() {
 
 float clamp01(float v) { return std::clamp(v, 0.0F, 1.0F); }
 
+constexpr double kWheelDelta = 120.0;
+constexpr double kSmoothScrollUnitsPerDelta = 4.0;
+// Clamp wheel delta to a multiple of WHEEL_DELTA that fits in signed 16-bit
+// GET_WHEEL_DELTA_WPARAM as well as int32_t without overflow.
+constexpr double kMaxWheelDeltaAbs = 32760.0;
+constexpr double kMaxRelativeDeltaAbs = 32767.0;
+
+bool mouse_button_from_protocol(std::uint32_t code,
+                                MouseButtonKind& out) noexcept {
+  switch (code) {
+    case deskmate::protocol::kMouseButtonLeft:
+      out = MouseButtonKind::Left;
+      return true;
+    case deskmate::protocol::kMouseButtonRight:
+      out = MouseButtonKind::Right;
+      return true;
+    case deskmate::protocol::kMouseButtonMiddle:
+      out = MouseButtonKind::Middle;
+      return true;
+    case deskmate::protocol::kMouseButtonBack:
+      out = MouseButtonKind::Back;
+      return true;
+    case deskmate::protocol::kMouseButtonForward:
+      out = MouseButtonKind::Forward;
+      return true;
+    default:
+      return false;
+  }
+}
+
+std::uint8_t mouse_button_bit(std::uint32_t code) noexcept {
+  if (code < deskmate::protocol::kMouseButtonLeft ||
+      code > deskmate::protocol::kMouseButtonForward) {
+    return 0;
+  }
+  return static_cast<std::uint8_t>(1U << (code - 1U));
+}
+
+int clamp_wheel_units(double value) noexcept {
+  if (!std::isfinite(value)) {
+    return 0;
+  }
+  return static_cast<int>(
+      std::trunc(std::clamp(value, -kMaxWheelDeltaAbs, kMaxWheelDeltaAbs)));
+}
+
 
 }  // namespace
 
@@ -114,6 +160,13 @@ void InputInjector::set_drawing_tablet_mode(bool enabled) {
     trackpad_->set_suppress_taps(enabled);
   }
   reset();
+}
+
+void InputInjector::set_pointer_speed_gain(double gain) {
+  if (!std::isfinite(gain)) {
+    return;
+  }
+  pointer_speed_gain_ = std::clamp(gain, 0.1, 5.0);
 }
 
 TouchCapabilityStatus InputInjector::capability_status() const {
@@ -333,8 +386,210 @@ void InputInjector::release_pen_contact_if_down() {
   pen_contact_down_ = false;
 }
 
+void InputInjector::release_all_external_mouse_buttons() {
+  static constexpr std::array<std::pair<std::uint32_t, MouseButtonKind>, 5>
+      kButtons = {{
+          {deskmate::protocol::kMouseButtonLeft, MouseButtonKind::Left},
+          {deskmate::protocol::kMouseButtonRight, MouseButtonKind::Right},
+          {deskmate::protocol::kMouseButtonMiddle, MouseButtonKind::Middle},
+          {deskmate::protocol::kMouseButtonBack, MouseButtonKind::Back},
+          {deskmate::protocol::kMouseButtonForward, MouseButtonKind::Forward},
+      }};
+  if (sink_ != nullptr) {
+    for (const auto& [code, kind] : kButtons) {
+      const std::uint8_t bit = mouse_button_bit(code);
+      if ((pressed_mouse_buttons_ & bit) != 0) {
+        (void)sink_->post_mouse_button(kind, false);
+      }
+    }
+  }
+  pressed_mouse_buttons_ = 0;
+  mouse_rel_rem_x_ = 0.0;
+  mouse_rel_rem_y_ = 0.0;
+  mouse_scroll_rem_x_ = 0.0;
+  mouse_scroll_rem_y_ = 0.0;
+}
+
+DesktopRect InputInjector::resolve_mouse_target_bounds(
+    bool prefer_primary_screen) const {
+  if (!prefer_primary_screen && target_.width > 0 && target_.height > 0) {
+    return {target_.left, target_.top, target_.width, target_.height};
+  }
+  if (sink_ != nullptr) {
+    const DesktopRect primary = sink_->primary_screen_bounds(target_);
+    if (primary.width > 0 && primary.height > 0) {
+      return primary;
+    }
+    const DesktopRect union_bounds = sink_->desktop_union_bounds(target_);
+    if (union_bounds.width > 0 && union_bounds.height > 0) {
+      return union_bounds;
+    }
+  }
+  if (target_.width > 0 && target_.height > 0) {
+    return {target_.left, target_.top, target_.width, target_.height};
+  }
+  return {0, 0, 0, 0};
+}
+
+void InputInjector::map_point_in_rect(float nx, float ny,
+                                      const DesktopRect& rect, int& x,
+                                      int& y) const {
+  x = rect.left +
+      static_cast<int>(std::lround(clamp01(nx) * std::max(0, rect.width - 1)));
+  y = rect.top +
+      static_cast<int>(std::lround(clamp01(ny) * std::max(0, rect.height - 1)));
+  clamp_to_rect(x, y, rect);
+}
+
+bool InputInjector::handle_external_mouse(
+    const deskmate::protocol::InputEvent& event) {
+  const std::uint8_t action = event.pointer_id;
+  const std::uint16_t flags = event.flags;
+  const bool relative = (flags & deskmate::protocol::kMouseFlagRelative) != 0;
+  const bool has_position =
+      (flags & deskmate::protocol::kMouseFlagHasPosition) != 0;
+  const bool prefer_primary =
+      (flags & deskmate::protocol::kMouseFlagPrimaryScreen) != 0;
+
+  auto move_absolute_if_possible = [&]() -> bool {
+    const DesktopRect bounds = resolve_mouse_target_bounds(prefer_primary);
+    if (bounds.width <= 0 || bounds.height <= 0) {
+      return false;
+    }
+    int sx = 0;
+    int sy = 0;
+    map_point_in_rect(event.x, event.y, bounds, sx, sy);
+    last_cursor_x_ = sx;
+    last_cursor_y_ = sy;
+    has_last_cursor_ = true;
+    return sink_->post_mouse(MouseActionKind::Move, sx, sy);
+  };
+
+  switch (action) {
+    case deskmate::protocol::kMouseActionMove: {
+      if (relative) {
+        const double scaled_x =
+            static_cast<double>(event.dx) * pointer_speed_gain_ +
+            mouse_rel_rem_x_;
+        const double scaled_y =
+            static_cast<double>(event.dy) * pointer_speed_gain_ +
+            mouse_rel_rem_y_;
+        const double clamped_x =
+            std::clamp(scaled_x, -kMaxRelativeDeltaAbs, kMaxRelativeDeltaAbs);
+        const double clamped_y =
+            std::clamp(scaled_y, -kMaxRelativeDeltaAbs, kMaxRelativeDeltaAbs);
+        const int ix = static_cast<int>(std::trunc(clamped_x));
+        const int iy = static_cast<int>(std::trunc(clamped_y));
+        mouse_rel_rem_x_ = (scaled_x == clamped_x)
+                               ? (scaled_x - static_cast<double>(ix))
+                               : 0.0;
+        mouse_rel_rem_y_ = (scaled_y == clamped_y)
+                               ? (scaled_y - static_cast<double>(iy))
+                               : 0.0;
+        if (ix == 0 && iy == 0) {
+          return true;
+        }
+        return sink_->post_mouse_relative(ix, iy);
+      }
+      return move_absolute_if_possible();
+    }
+    case deskmate::protocol::kMouseActionButtonDown:
+    case deskmate::protocol::kMouseActionButtonUp: {
+      MouseButtonKind button = MouseButtonKind::Left;
+      if (!mouse_button_from_protocol(event.keycode, button)) {
+        return false;
+      }
+      const std::uint8_t bit = mouse_button_bit(event.keycode);
+      const bool down = (action == deskmate::protocol::kMouseActionButtonDown);
+      if (!relative && has_position) {
+        const DesktopRect bounds = resolve_mouse_target_bounds(prefer_primary);
+        if (bounds.width > 0 && bounds.height > 0) {
+          int sx = 0;
+          int sy = 0;
+          map_point_in_rect(event.x, event.y, bounds, sx, sy);
+          last_cursor_x_ = sx;
+          last_cursor_y_ = sy;
+          has_last_cursor_ = true;
+          (void)sink_->post_mouse(MouseActionKind::Move, sx, sy);
+        }
+      }
+      if (down) {
+        if ((pressed_mouse_buttons_ & bit) != 0) {
+          return true;
+        }
+        if (!sink_->post_mouse_button(button, true)) {
+          return false;
+        }
+        pressed_mouse_buttons_ |= bit;
+        return true;
+      }
+      if ((pressed_mouse_buttons_ & bit) == 0) {
+        return true;
+      }
+      if (!sink_->post_mouse_button(button, false)) {
+        return false;
+      }
+      pressed_mouse_buttons_ =
+          static_cast<std::uint8_t>(pressed_mouse_buttons_ & ~bit);
+      return true;
+    }
+    case deskmate::protocol::kMouseActionScroll: {
+      if (!relative && has_position) {
+        const DesktopRect bounds = resolve_mouse_target_bounds(prefer_primary);
+        if (bounds.width > 0 && bounds.height > 0) {
+          int sx = 0;
+          int sy = 0;
+          map_point_in_rect(event.x, event.y, bounds, sx, sy);
+          last_cursor_x_ = sx;
+          last_cursor_y_ = sy;
+          has_last_cursor_ = true;
+          (void)sink_->post_mouse(MouseActionKind::Move, sx, sy);
+        }
+      }
+      const bool smooth =
+          (flags & deskmate::protocol::kMouseFlagSmoothScroll) != 0;
+      int wheel_x = 0;
+      int wheel_y = 0;
+      if (smooth) {
+        const double scaled_x =
+            static_cast<double>(event.dx) * kSmoothScrollUnitsPerDelta +
+            mouse_scroll_rem_x_;
+        const double scaled_y =
+            static_cast<double>(event.dy) * kSmoothScrollUnitsPerDelta +
+            mouse_scroll_rem_y_;
+        const double clamped_x =
+            std::clamp(scaled_x, -kMaxWheelDeltaAbs, kMaxWheelDeltaAbs);
+        const double clamped_y =
+            std::clamp(scaled_y, -kMaxWheelDeltaAbs, kMaxWheelDeltaAbs);
+        wheel_x = static_cast<int>(std::trunc(clamped_x));
+        wheel_y = static_cast<int>(std::trunc(clamped_y));
+        mouse_scroll_rem_x_ = (scaled_x == clamped_x)
+                                  ? (scaled_x - static_cast<double>(wheel_x))
+                                  : 0.0;
+        mouse_scroll_rem_y_ = (scaled_y == clamped_y)
+                                  ? (scaled_y - static_cast<double>(wheel_y))
+                                  : 0.0;
+      } else {
+        wheel_x = clamp_wheel_units(static_cast<double>(event.dx) * kWheelDelta);
+        wheel_y = clamp_wheel_units(static_cast<double>(event.dy) * kWheelDelta);
+      }
+      if (wheel_x == 0 && wheel_y == 0) {
+        return true;
+      }
+      return sink_->post_wheel_delta(wheel_x, wheel_y);
+    }
+    case deskmate::protocol::kMouseActionReleaseAll: {
+      release_all_external_mouse_buttons();
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
 void InputInjector::reset() {
   reset_touch_state_only(true);
+  release_all_external_mouse_buttons();
   if ((pen_active_ || pen_in_proximity_ || pen_contact_down_) &&
       sink_ != nullptr) {
     if (sink_->pen_injection_available()) {
@@ -546,6 +801,12 @@ bool InputInjector::inject(const deskmate::protocol::InputEvent& event,
   }
   const double now = now_seconds >= 0.0 ? now_seconds : monotonic_seconds();
 
+  if (event.kind == InputKind::Mouse) {
+    const bool ok = handle_external_mouse(event);
+    ok ? ++injected_ : ++dropped_;
+    return ok;
+  }
+
   if (event.kind == InputKind::Key ||
       (event.flags & deskmate::protocol::kInputFlagTrackpadSurface) != 0) {
     if (event.kind != InputKind::Key) {
@@ -699,6 +960,7 @@ bool InputInjector::inject(const deskmate::protocol::InputEvent& event,
     case InputKind::Scroll:
     case InputKind::Key:
     case InputKind::Pen:
+    case InputKind::Mouse:
       ++dropped_;
       return false;
   }

@@ -73,25 +73,25 @@ private func testGeneratedInstallScriptContract() {
   check(chownRange!.lowerBound < chmodRange!.lowerBound && chmodRange!.lowerBound < codesignRange!.lowerBound,
         "Driver `chmod -R a+rX,go-w` must run after `chown -R root:wheel` and before `codesign`")
 
-  // 4. Parent directory `/Library/Application Support/DeskMate` symlink rejection + 0755 root:wheel enforcement.
-  check(cmd.contains("if [ -L '/Library/Application Support/DeskMate' ]"), "Parent dir must reject symlink")
-  check(cmd.contains("install -d -m 0755 -o root -g wheel '/Library/Application Support/DeskMate'"), "Parent dir must create with 0755 root:wheel")
-  check(cmd.contains("chown root:wheel '/Library/Application Support/DeskMate' && chmod 0755 '/Library/Application Support/DeskMate'"), "Existing parent dir must enforce 0755 root:wheel")
+  // 4. Parent directory `/Library/Preferences/Audio` symlink rejection + non-destructive creation (never mutating Apple's existing dir).
+  check(cmd.contains("if [ -L '/Library/Preferences/Audio' ]"), "Parent dir must reject symlink")
+  check(cmd.contains("install -d -m 0775 -o root -g _coreaudiod '/Library/Preferences/Audio'"), "Parent dir must create with 0775 root:_coreaudiod only when missing")
+  check(!cmd.contains("chown root:wheel '/Library/Preferences/Audio'"), "Must not mutate ownership of system /Library/Preferences/Audio")
 
-  // 5. Inner VirtualMic dir locked to root:wheel 0700 while cleanly recreating SHM file (0660)
+  // 5. Inner DeskMateVirtualMic dir locked to root:wheel 0700 while cleanly recreating SHM file (0660)
   //    without symlink-following chown/chmod on shmPath, then dropped to ownerUid:_coreaudiod 0550.
-  let lockRange = cmd.range(of: "if [ ! -d '/Library/Application Support/DeskMate/VirtualMic' ]; then install -d -m 0700 -o root -g wheel '/Library/Application Support/DeskMate/VirtualMic'; else chown root:wheel '/Library/Application Support/DeskMate/VirtualMic' && chmod 0700 '/Library/Application Support/DeskMate/VirtualMic'; fi")
-  let removeShmRange = cmd.range(of: "if [ -L '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm' ]; then rm -f '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm'; elif [ -e '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm' ] && [ ! -f '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm' ]; then echo 'Refusing non-regular SHM path' >&2; exit 1; elif [ -f '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm' ]; then rm -f '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm'; fi")
-  let installShmRange = cmd.range(of: "install -m 0660 -o 501 -g _coreaudiod /dev/null '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm'")
-  let verifyShmInSubshell = cmd.range(of: "test ! -L '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm' && test -f '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm' && test \"$(stat -f '%l %u %Sg %Mp%Lp' '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm')\" = \"1 501 _coreaudiod 0660\"")
-  let finalChownDirRange = cmd.range(of: "chown 501:_coreaudiod '/Library/Application Support/DeskMate/VirtualMic'")
-  let finalChmodDirRange = cmd.range(of: "chmod 0550 '/Library/Application Support/DeskMate/VirtualMic'")
+  let lockRange = cmd.range(of: "if [ ! -d '/Library/Preferences/Audio/DeskMateVirtualMic' ]; then install -d -m 0700 -o root -g wheel '/Library/Preferences/Audio/DeskMateVirtualMic'; else chown root:wheel '/Library/Preferences/Audio/DeskMateVirtualMic' && chmod 0700 '/Library/Preferences/Audio/DeskMateVirtualMic'; fi")
+  let removeShmRange = cmd.range(of: "if [ -L '/Library/Preferences/Audio/DeskMateVirtualMic/mic_ring_v2.shm' ]; then rm -f '/Library/Preferences/Audio/DeskMateVirtualMic/mic_ring_v2.shm'; elif [ -e '/Library/Preferences/Audio/DeskMateVirtualMic/mic_ring_v2.shm' ] && [ ! -f '/Library/Preferences/Audio/DeskMateVirtualMic/mic_ring_v2.shm' ]; then echo 'Refusing non-regular SHM path' >&2; exit 1; elif [ -f '/Library/Preferences/Audio/DeskMateVirtualMic/mic_ring_v2.shm' ]; then rm -f '/Library/Preferences/Audio/DeskMateVirtualMic/mic_ring_v2.shm'; fi")
+  let installShmRange = cmd.range(of: "install -m 0660 -o 501 -g _coreaudiod /dev/null '/Library/Preferences/Audio/DeskMateVirtualMic/mic_ring_v2.shm'")
+  let verifyShmInSubshell = cmd.range(of: "test ! -L '/Library/Preferences/Audio/DeskMateVirtualMic/mic_ring_v2.shm' && test -f '/Library/Preferences/Audio/DeskMateVirtualMic/mic_ring_v2.shm' && test \"$(stat -f '%l %u %Sg %Mp%Lp' '/Library/Preferences/Audio/DeskMateVirtualMic/mic_ring_v2.shm')\" = \"1 501 _coreaudiod 0660\"")
+  let finalChownDirRange = cmd.range(of: "chown 501:_coreaudiod '/Library/Preferences/Audio/DeskMateVirtualMic'")
+  let finalChmodDirRange = cmd.range(of: "chmod 0550 '/Library/Preferences/Audio/DeskMateVirtualMic'")
 
-  check(lockRange != nil, "VirtualMic dir must be locked to root:wheel 0700 before operating on SHM")
+  check(lockRange != nil, "DeskMateVirtualMic dir must be locked to root:wheel 0700 before operating on SHM")
   check(removeShmRange != nil, "Existing symlink/hardlinked/stale SHM must be cleaned inside locked dir")
   check(installShmRange != nil, "SHM pre-creation must use install -m 0660 -o ownerUid -g _coreaudiod /dev/null")
   check(verifyShmInSubshell != nil, "SHM metadata must be verified before dropping dir ownership")
-  check(finalChownDirRange != nil && finalChmodDirRange != nil, "VirtualMic dir must finish as ownerUid:_coreaudiod 0550")
+  check(finalChownDirRange != nil && finalChmodDirRange != nil, "DeskMateVirtualMic dir must finish as ownerUid:_coreaudiod 0550")
   check(lockRange!.lowerBound < removeShmRange!.lowerBound &&
         removeShmRange!.lowerBound < installShmRange!.lowerBound &&
         installShmRange!.lowerBound < verifyShmInSubshell!.lowerBound &&
@@ -100,28 +100,29 @@ private func testGeneratedInstallScriptContract() {
         "Install sequence must be: lock root:wheel 0700 -> remove stale/symlink -> install 0660 -> verify -> chown ownerUid:_coreaudiod -> chmod 0550")
 
   // Never perform symlink-following chown/chmod directly on shmPath.
-  check(!cmd.contains("chown 501:_coreaudiod '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm'"),
+  check(!cmd.contains("chown 501:_coreaudiod '/Library/Preferences/Audio/DeskMateVirtualMic/mic_ring_v2.shm'"),
         "Must never run chown on shmPath")
-  check(!cmd.contains("chmod 0660 '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm'"),
+  check(!cmd.contains("chmod 0660 '/Library/Preferences/Audio/DeskMateVirtualMic/mic_ring_v2.shm'"),
         "Must never run chmod on shmPath")
-  check(!cmd.contains("chmod 2770"), "VirtualMic dir must no longer remain writable (2770)")
+  check(!cmd.contains("chmod 2770"), "DeskMateVirtualMic dir must no longer remain writable (2770)")
 
-  check(cmd.contains("test \"$(stat -f '%u %Sg %Mp%Lp' '/Library/Application Support/DeskMate/VirtualMic')\" = \"501 _coreaudiod 0550\""),
-        "End check must verify VirtualMic uid/_coreaudiod/0550 using %Mp%Lp")
-  check(cmd.contains("test \"$(stat -f '%l %u %Sg %Mp%Lp' '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm')\" = \"1 501 _coreaudiod 0660\""),
+  check(cmd.contains("test \"$(stat -f '%u %Sg %Mp%Lp' '/Library/Preferences/Audio/DeskMateVirtualMic')\" = \"501 _coreaudiod 0550\""),
+        "End check must verify DeskMateVirtualMic uid/_coreaudiod/0550 using %Mp%Lp")
+  check(cmd.contains("test \"$(stat -f '%l %u %Sg %Mp%Lp' '/Library/Preferences/Audio/DeskMateVirtualMic/mic_ring_v2.shm')\" = \"1 501 _coreaudiod 0660\""),
         "End check must verify SHM nlink/uid/_coreaudiod/0660 using %Mp%Lp")
   check(!cmd.contains(" 202 "), "End check must not hardcode GID 202")
 
-  // 6. End-of-script checks for parent 0755 (%Mp%Lp) and driver/Info.plist other read/exec bits.
-  check(cmd.contains("test \"$(stat -f '%Mp%Lp' '/Library/Application Support/DeskMate')\" = \"0755\""),
-        "End check must require parent mode 0755 using %Mp%Lp")
+  // 6. End-of-script checks for parent traversal (other r+x) and driver/Info.plist other read/exec bits.
+  check(cmd.contains("test $(( 0$(stat -f '%Lp' '/Library/Preferences/Audio') & 05 )) -eq 5"),
+        "End check must require parent other read+exec bits")
   check(cmd.contains("test $(( 0$(stat -f '%Lp' '/Library/Audio/Plug-Ins/HAL/DeskMateVirtualMic.driver') & 05 )) -eq 5"),
         "End check must verify driver dir other read+exec bits")
   check(cmd.contains("test $(( 0$(stat -f '%Lp' '/Library/Audio/Plug-Ins/HAL/DeskMateVirtualMic.driver/Contents/Info.plist') & 04 )) -eq 4"),
         "End check must verify Info.plist other read bit")
 
-  // 7. Legacy /tmp cleanup (non-symlink) and grouped coreaudiod refresh preserved in both install & uninstall commands.
+  // 7. Legacy /tmp + old Application Support cleanup (non-symlink) and grouped coreaudiod refresh preserved in both install & uninstall commands.
   let groupedRefresh = "{ launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || killall coreaudiod >/dev/null 2>&1 || true; }"
+  check(cmd.contains("/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm"), "Legacy Application Support shm cleanup must be preserved")
   check(cmd.contains("/tmp/deskmate_virtual_mic_v1.shm"), "Legacy /tmp shm cleanup must be preserved")
   check(cmd.hasSuffix(" && \(groupedRefresh)"), "Install script coreaudiod refresh must be grouped inside `{ ...; }`")
 
@@ -442,6 +443,111 @@ private func testDefaultInputAutoSwitchGuard() {
   print("PASS DefaultInputAutoSwitchGuard state machine tests")
 }
 
+private func testVirtualMicDeviceMatching() {
+  // Audio Tap aggregate devices MUST ALWAYS be rejected, even with DeskMate/dev.deskmate strings.
+  check(
+    !VirtualMicManager.isDeskMateVirtualMicDevice(
+      uid: "dev.deskmate.audiotap.12345678-1234-1234-1234-1234567890AB",
+      name: "DeskMate Audio Tap"
+    ),
+    "Audio Tap aggregate device must never match virtual mic"
+  )
+  check(
+    !VirtualMicManager.isDeskMateVirtualMicDevice(
+      uid: "dev.deskmate.audiotap.abcdef",
+      name: "DeskMate System Audio Tap"
+    ),
+    "System Audio Tap must never match virtual mic"
+  )
+  check(
+    !VirtualMicManager.isDeskMateVirtualMicDevice(
+      uid: "dev.deskmate.virtualmic.device",
+      name: "DeskMate Audio Tap"
+    ),
+    "Any device named Audio Tap must be rejected even if UID collides"
+  )
+  check(
+    !VirtualMicManager.isDeskMateVirtualMicDevice(
+      uid: "custom.uid",
+      name: "Some audio tap device"
+    ),
+    "Audio Tap rejection must be case-insensitive"
+  )
+
+  // Generic DeskMate / dev.deskmate prefixes must NOT match.
+  check(
+    !VirtualMicManager.isDeskMateVirtualMicDevice(uid: "dev.deskmate.other", name: "DeskMate Helper"),
+    "Generic dev.deskmate UID and DeskMate name must not match"
+  )
+  check(
+    !VirtualMicManager.isDeskMateVirtualMicDevice(uid: "com.apple.BuiltInMic", name: "桌伴副屏音频转发"),
+    "Generic 桌伴副屏 name must not match"
+  )
+
+  // Exact driver UID and exact fallback names MUST match.
+  check(
+    VirtualMicManager.isDeskMateVirtualMicDevice(
+      uid: VirtualMicManager.driverDeviceUID,
+      name: "Custom Label"
+    ),
+    "Exact driverDeviceUID must match virtual mic"
+  )
+  check(
+    VirtualMicManager.isDeskMateVirtualMicDevice(uid: nil, name: "桌伴副屏麦克风 (DeskMate Mic)"),
+    "Exact localized virtual mic name must match"
+  )
+  check(
+    VirtualMicManager.isDeskMateVirtualMicDevice(uid: "other.uid", name: "DeskMate Mic"),
+    "Exact 'DeskMate Mic' name must match"
+  )
+  check(
+    VirtualMicManager.isDeskMateVirtualMicDevice(uid: "other.uid", name: "DeskMateVirtualMic"),
+    "Exact 'DeskMateVirtualMic' name must match"
+  )
+
+  // Two-pass selection: Audio Tap before real virtual mic -> picks real virtual mic.
+  let tapFirst: [(id: UInt32, uid: String?, name: String?)] = [
+    (id: 101, uid: "dev.deskmate.audiotap.AAA-BBB", name: "DeskMate Audio Tap"),
+    (id: 102, uid: "dev.deskmate.virtualmic.device", name: "桌伴副屏麦克风 (DeskMate Mic)"),
+  ]
+  check(
+    VirtualMicManager.selectDeskMateVirtualMicDeviceID(from: tapFirst) == 102,
+    "Must skip Audio Tap appearing before real virtual mic"
+  )
+
+  // Only Audio Tap present -> returns nil.
+  let onlyTap: [(id: UInt32, uid: String?, name: String?)] = [
+    (id: 101, uid: "dev.deskmate.audiotap.AAA-BBB", name: "DeskMate Audio Tap"),
+    (id: 103, uid: "dev.deskmate.something", name: "DeskMate Helper"),
+  ]
+  check(
+    VirtualMicManager.selectDeskMateVirtualMicDeviceID(from: onlyTap) == nil,
+    "Must return nil when only Audio Tap or generic DeskMate device exists"
+  )
+
+  // Name-only fallback before exact UID match -> exact UID wins!
+  let nameBeforeUid: [(id: UInt32, uid: String?, name: String?)] = [
+    (id: 201, uid: "other.uid", name: "DeskMate Mic"),
+    (id: 202, uid: VirtualMicManager.driverDeviceUID, name: "Any Name"),
+  ]
+  check(
+    VirtualMicManager.selectDeskMateVirtualMicDeviceID(from: nameBeforeUid) == 202,
+    "Exact UID match must take priority over earlier name-only fallback match"
+  )
+
+  // Name-only fallback when exact UID is absent -> returns fallback device.
+  let nameOnly: [(id: UInt32, uid: String?, name: String?)] = [
+    (id: 301, uid: "dev.deskmate.audiotap.ZZZ", name: "DeskMate Audio Tap"),
+    (id: 302, uid: "hal.alias", name: "DeskMate Mic"),
+  ]
+  check(
+    VirtualMicManager.selectDeskMateVirtualMicDeviceID(from: nameOnly) == 302,
+    "Should fall back to exact virtual mic name when UID is absent"
+  )
+
+  print("PASS VirtualMicManager device matching & Audio Tap rejection tests")
+}
+
 @main
 private enum VirtualMicInstallTest {
   static func main() {
@@ -449,5 +555,6 @@ private enum VirtualMicInstallTest {
     testFailurePathsNeverSwallowErrorsOrRestartCoreAudio()
     testTempDirPermissionsWithoutSudo()
     testDefaultInputAutoSwitchGuard()
+    testVirtualMicDeviceMatching()
   }
 }

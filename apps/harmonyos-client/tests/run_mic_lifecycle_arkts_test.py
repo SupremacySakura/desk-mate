@@ -247,6 +247,8 @@ def check_wiring() -> int:
         "const started: boolean = native.startMicCapture(0, 0, this.micAecEnabled);",
         "native.setMicLocalMuted(true);",
         "this.vibeMicStandbyActive = true;",
+        "this.vibeMicStandbyStartedAtMs = Date.now();",
+        "VIBE_MIC_STANDBY_START_GRACE_MS",
         "this.vibeMicStandbyStartInFlight",
         "未授予麦克风权限，已切换为仅发听写热键",
         "手机麦克风启动失败，已切换为仅发听写热键",
@@ -255,6 +257,29 @@ def check_wiring() -> int:
         if token not in index_src:
             print(f"FAIL [#03 index] Missing '{token}' in Index.ets")
             return 1
+
+    # Verify standby startup grace window guards evaluateMicGate() against worker mirror lag
+    # and vibeMicStandbyStartedAtMs is cleared on background, disconnect, stop, and driverUnavailable.
+    eval_start = index_src.find("private evaluateMicGate(")
+    eval_end = index_src.find("private async requestMicPermissionAndStart(")
+    if eval_start < 0 or eval_end <= eval_start:
+        print("FAIL [#03 index] Could not slice evaluateMicGate()")
+        return 1
+    eval_body = index_src[eval_start:eval_end]
+    for token in (
+        "const withinStandbyGrace: boolean =",
+        "this.vibeMicStandbyActive &&",
+        "this.vibeMicStandbyRequested &&",
+        "micActive &&",
+        "(Date.now() - this.vibeMicStandbyStartedAtMs) < VIBE_MIC_STANDBY_START_GRACE_MS",
+        "if (withinStandbyGrace) {",
+    ):
+        if token not in eval_body:
+            print(f"FAIL [#03 grace] Missing '{token}' in evaluateMicGate()")
+            return 1
+    if index_src.count("this.vibeMicStandbyStartedAtMs = 0;") < 5:
+        print("FAIL [#03 grace] vibeMicStandbyStartedAtMs must be cleared on background, disconnect, stop, driverUnavailable, and standby clear")
+        return 1
 
     if "return this.config.phoneMicEnabled && !this.micDriverUnavailable && this.micActive;" not in panel_src:
         print("FAIL [#03 panel] VibeCodingPanel.canUsePhoneMic() contract broken")

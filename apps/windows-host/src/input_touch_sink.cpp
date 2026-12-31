@@ -607,6 +607,14 @@ class Win32TouchInputSink final : public TouchInputSink {
       case MouseButtonKind::Middle:
         input.mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
         break;
+      case MouseButtonKind::Back:
+        input.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+        input.mi.mouseData = XBUTTON1;
+        break;
+      case MouseButtonKind::Forward:
+        input.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+        input.mi.mouseData = XBUTTON2;
+        break;
     }
     const bool ok = SendInput(1, &input, sizeof(input)) == 1;
     if (!ok) {
@@ -675,6 +683,16 @@ class Win32TouchInputSink final : public TouchInputSink {
     }
     return {GetSystemMetrics(SM_XVIRTUALSCREEN),
             GetSystemMetrics(SM_YVIRTUALSCREEN), w, h};
+  }
+
+  DesktopRect primary_screen_bounds(const InjectorTarget& fallback) override {
+    ScopedPerMonitorV2Dpi dpi_guard;
+    const int w = GetSystemMetrics(SM_CXSCREEN);
+    const int h = GetSystemMetrics(SM_CYSCREEN);
+    if (w > 0 && h > 0) {
+      return {0, 0, w, h};
+    }
+    return desktop_union_bounds(fallback);
   }
 
   [[nodiscard]] bool native_touch_available() const override {
@@ -1258,6 +1276,12 @@ class NullTouchInputSink final : public TouchInputSink {
   bool post_vk_key(std::uint16_t, bool) override { return true; }
   DesktopRect desktop_union_bounds(const InjectorTarget& fallback) override {
     return {fallback.left, fallback.top, fallback.width, fallback.height};
+  }
+  DesktopRect primary_screen_bounds(const InjectorTarget& fallback) override {
+    if (fallback.width > 0 && fallback.height > 0) {
+      return {fallback.left, fallback.top, fallback.width, fallback.height};
+    }
+    return {0, 0, 1920, 1200};
   }
   [[nodiscard]] bool native_touch_available() const override { return false; }
   bool send_native_touch(const std::vector<TouchContactSample>&) override {

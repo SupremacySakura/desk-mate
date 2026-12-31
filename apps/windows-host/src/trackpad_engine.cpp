@@ -527,6 +527,7 @@ bool TrackpadEngine::process_event(const deskmate::protocol::InputEvent& event,
     case InputKind::Scroll:
     case InputKind::Key:
     case InputKind::Pen:
+    case InputKind::Mouse:
       return false;
   }
 

@@ -425,6 +425,15 @@ extension AppController {
         return true
     }
 
+    static func shouldApplyHostP010FallbackLatch(
+        hostLatchActive: Bool,
+        isDeskMateVirtualDisplay: Bool,
+        isMirrorMode: Bool,
+        requestedDynamicRangeMode: DynamicRangeMode
+    ) -> Bool {
+        hostLatchActive && isDeskMateVirtualDisplay && !isMirrorMode && requestedDynamicRangeMode != .hdr10Pq
+    }
+
     private func latchMain10FallbackIfNeeded(
         channel: DeviceChannel,
         pixelFormat: StreamPixelFormat,
@@ -612,10 +621,11 @@ extension AppController {
         } else if autoVirtualDisplay {
             let needsCreate: Bool
             if let existing = channel.displaySession {
-                needsCreate = !existing.info.createdByUs ||
-                    existing.targetPixelWidth != captureWidth ||
-                    existing.targetPixelHeight != captureHeight ||
-                    abs(existing.info.refreshRate - requestedFrameRate) > 0.02
+                needsCreate = !existing.matches(
+                    pixelWidth: captureWidth,
+                    pixelHeight: captureHeight,
+                    refreshRate: requestedFrameRate
+                )
             } else {
                 needsCreate = true
             }
@@ -752,20 +762,29 @@ extension AppController {
         let startDynamicRangeRaw = channel.requestedDynamicRangeRaw
         let startDynamicRangeMode = channel.requestedDynamicRangeMode
         let startForceFallback8Bit = channel.unknownDynamicRangeFallback
+        let isDeskMateVirtualDisplay = !isMirrorMode && displaySession.info.createdByUs
+        let useHostP010FallbackLatch = Self.shouldApplyHostP010FallbackLatch(
+            hostLatchActive: hostP010VirtualDisplayFallbackLatched,
+            isDeskMateVirtualDisplay: isDeskMateVirtualDisplay,
+            isMirrorMode: isMirrorMode,
+            requestedDynamicRangeMode: startDynamicRangeMode
+        )
+        let effectiveFallbackLatch = channel.runtimeMain10FallbackLatched || useHostP010FallbackLatch
         // Before the client sends its first SetColorProfile (revision == 0), honor
         // negotiated P010 with SDR 10-bit (matching Windows Host) so we avoid a
-        // spurious P010 -> NV12 -> P010 double-reconfigure race.
+        // spurious P010 -> NV12 -> P010 double-reconfigure race — unless this host
+        // already latched a P010 virtual-display stall fallback.
         let initialCaptureDynamicRangeMode: DynamicRangeMode = (
             startColorProfileRevision == 0 &&
             capturePixelFormat == .p010 &&
             captureCodec == "hevc" &&
-            !channel.runtimeMain10FallbackLatched &&
+            !effectiveFallbackLatch &&
             !startForceFallback8Bit
         ) ? .sdr10Bit : startDynamicRangeMode
         let boundLinkID = channel.linkID
         let boundBridgeHandle = self.bridgeHandle
         weak var weakPipeline: CapturePipeline?
-        let effectiveForceFallback8Bit = startForceFallback8Bit || channel.runtimeMain10FallbackLatched
+        let effectiveForceFallback8Bit = startForceFallback8Bit || effectiveFallbackLatch
         let pipeline = CapturePipeline(
             displayID: displaySession.info.displayID,
             width: captureWidth,
@@ -843,6 +862,10 @@ extension AppController {
                     if recoverable {
                         if message.hasPrefix(FirstFrameWatchdogPolicy.p010StallPrefix) {
                             channel.runtimeMain10FallbackLatched = true
+                            if channel.displaySession?.info.createdByUs == true && channel.workMode != 3 {
+                                self.hostP010VirtualDisplayFallbackLatched = true
+                                NSLog("DeskMate: latched host-wide P010->NV12 fallback for DeskMate virtual displays")
+                            }
                         }
                         self.scheduleCaptureRecovery(for: channel, reason: message)
                     } else {
@@ -1099,19 +1122,13 @@ extension AppController {
         channel.liveFps = 0
         channel.captureRetryCount += 1
         let attempt = channel.captureRetryCount
-        let delaySeconds: Double
-        switch attempt {
-        case 1: delaySeconds = 0.5
-        case 2: delaySeconds = 1.0
-        case 3: delaySeconds = 2.0
-        default: delaySeconds = 3.0
-        }
+        let delaySeconds = FirstFrameWatchdogPolicy.recoveryDelaySeconds(reason: reason, attempt: attempt)
 
         appendDiagnosticLog(
-            "[link \(channel.linkID)] capture interrupted (\(reason)); scheduling reinit #\(attempt) in \(String(format: "%.1f", delaySeconds))s",
+            "[link \(channel.linkID)] capture interrupted (\(reason)); scheduling reinit #\(attempt) in \(String(format: "%.2f", delaySeconds))s",
             source: "capture"
         )
-        NSLog("DeskMate: [link %llu] capture interrupted (%@); scheduling reinit #%d in %.1fs",
+        NSLog("DeskMate: [link %llu] capture interrupted (%@); scheduling reinit #%d in %.2fs",
               channel.linkID, reason, attempt, delaySeconds)
 
         channel.captureRecoveryTask = Task { @MainActor [weak self, weak channel] in
@@ -1349,8 +1366,14 @@ extension AppController {
         bridge: OpaquePointer,
         appliedConfig: ResolvedStreamColorConfig
     ) {
+        let useHostP010Fallback = Self.shouldApplyHostP010FallbackLatch(
+            hostLatchActive: hostP010VirtualDisplayFallbackLatched,
+            isDeskMateVirtualDisplay: channel.workMode != 3 && (channel.displaySession?.info.createdByUs == true),
+            isMirrorMode: channel.workMode == 3,
+            requestedDynamicRangeMode: channel.requestedDynamicRangeMode
+        )
         guard appliedConfig.pixelFormat == .nv12,
-              channel.lastColorProfileRevision > 0 || channel.runtimeMain10FallbackLatched,
+              channel.lastColorProfileRevision > 0 || channel.runtimeMain10FallbackLatched || useHostP010Fallback,
               dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue,
               dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 else { return }
         _ = dm_bridge_request_pixel_format_for_link(

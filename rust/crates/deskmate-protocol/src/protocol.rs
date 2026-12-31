@@ -129,6 +129,23 @@ pub const K_KEY_MOD_ALT: u16 = 0x0040;
 pub const K_KEY_MOD_META: u16 = 0x0080;
 pub const K_KEY_MOD_MASK: u16 = 0x00F0;
 
+pub const K_MOUSE_ACTION_MOVE: u8 = 1;
+pub const K_MOUSE_ACTION_BUTTON_DOWN: u8 = 2;
+pub const K_MOUSE_ACTION_BUTTON_UP: u8 = 3;
+pub const K_MOUSE_ACTION_SCROLL: u8 = 4;
+pub const K_MOUSE_ACTION_RELEASE_ALL: u8 = 5;
+
+pub const K_MOUSE_BUTTON_LEFT: u32 = 1;
+pub const K_MOUSE_BUTTON_RIGHT: u32 = 2;
+pub const K_MOUSE_BUTTON_MIDDLE: u32 = 3;
+pub const K_MOUSE_BUTTON_BACK: u32 = 4;
+pub const K_MOUSE_BUTTON_FORWARD: u32 = 5;
+
+pub const K_MOUSE_FLAG_RELATIVE: u16 = 0x0001;
+pub const K_MOUSE_FLAG_HAS_POSITION: u16 = 0x0002;
+pub const K_MOUSE_FLAG_SMOOTH_SCROLL: u16 = 0x0004;
+pub const K_MOUSE_FLAG_PRIMARY_SCREEN: u16 = 0x0010;
+
 pub const K_AUDIO_PAYLOAD_HEADER_SIZE: usize = 8;
 pub const K_DEFAULT_AUDIO_SAMPLE_RATE_HZ: u32 = 48000;
 pub const K_DEFAULT_AUDIO_CHANNELS: u8 = 2;
@@ -1262,6 +1279,7 @@ pub enum InputKind {
     Scroll = 5,
     Key = 6,
     Pen = 7,
+    Mouse = 8,
 }
 
 #[repr(u8)]
@@ -1954,6 +1972,15 @@ fn is_ascii_identity_hash(value: &[u8]) -> bool {
 
 fn is_known_input_kind(value: u8) -> bool {
     (InputKind::TouchDown as u8..=InputKind::Key as u8).contains(&value)
+        || value == InputKind::Mouse as u8
+}
+
+fn is_valid_mouse_action(action: u8) -> bool {
+    (K_MOUSE_ACTION_MOVE..=K_MOUSE_ACTION_RELEASE_ALL).contains(&action)
+}
+
+fn is_valid_mouse_button(button: u32) -> bool {
+    (K_MOUSE_BUTTON_LEFT..=K_MOUSE_BUTTON_FORWARD).contains(&button)
 }
 
 fn is_valid_clipboard_chunk_shape(chunk: &ClipboardSyncChunk) -> bool {
@@ -4101,6 +4128,26 @@ pub fn encode_input_payload(event: &InputEvent) -> ProtocolResult<Vec<u8>> {
             "key events require a non-zero keycode unless ReleaseAll is set",
         ));
     }
+    if matches!(event.kind, InputKind::Mouse) {
+        if !is_valid_mouse_action(event.pointer_id) {
+            return Err(proto_err(
+                ErrorCode::InvalidLocalArgument,
+                ErrorAction::RejectLocalArgument,
+                "mouse action is not defined in protocol revision 1",
+            ));
+        }
+        if matches!(
+            event.pointer_id,
+            K_MOUSE_ACTION_BUTTON_DOWN | K_MOUSE_ACTION_BUTTON_UP
+        ) && !is_valid_mouse_button(event.keycode)
+        {
+            return Err(proto_err(
+                ErrorCode::InvalidLocalArgument,
+                ErrorAction::RejectLocalArgument,
+                "mouse button id is not defined in protocol revision 1",
+            ));
+        }
+    }
     let mut payload = vec![0u8; K_INPUT_PAYLOAD_SIZE];
     payload[0] = kind;
     payload[1] = event.pointer_id;
@@ -4130,6 +4177,7 @@ pub fn decode_input_payload(payload: &[u8]) -> ProtocolResult<InputEvent> {
         4 => InputKind::TouchCancel,
         5 => InputKind::Scroll,
         6 => InputKind::Key,
+        8 => InputKind::Mouse,
         _ => {
             return Err(proto_err(
                 ErrorCode::UnsupportedMessageType,
@@ -4145,6 +4193,28 @@ pub fn decode_input_payload(payload: &[u8]) -> ProtocolResult<InputEvent> {
             "input payload reserved field must be zero",
         ));
     }
+    let pointer_id = payload[1];
+    let keycode = read_u32_le(payload, 20);
+    if kind == InputKind::Mouse {
+        if !is_valid_mouse_action(pointer_id) {
+            return Err(proto_err(
+                ErrorCode::InvalidControlPayload,
+                ErrorAction::DiscardMessage,
+                "input payload carries an invalid mouse action",
+            ));
+        }
+        if matches!(
+            pointer_id,
+            K_MOUSE_ACTION_BUTTON_DOWN | K_MOUSE_ACTION_BUTTON_UP
+        ) && !is_valid_mouse_button(keycode)
+        {
+            return Err(proto_err(
+                ErrorCode::InvalidControlPayload,
+                ErrorAction::DiscardMessage,
+                "input payload carries an invalid mouse button id",
+            ));
+        }
+    }
     let x = read_f32_le(payload, 4);
     let y = read_f32_le(payload, 8);
     let dx = read_f32_le(payload, 12);
@@ -4158,13 +4228,13 @@ pub fn decode_input_payload(payload: &[u8]) -> ProtocolResult<InputEvent> {
     }
     Ok(InputEvent {
         kind,
-        pointer_id: payload[1],
+        pointer_id,
         flags: read_u16_le(payload, 2),
         x,
         y,
         dx,
         dy,
-        keycode: read_u32_le(payload, 20),
+        keycode,
         timestamp_us: 0,
     })
 }

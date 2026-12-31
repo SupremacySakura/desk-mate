@@ -435,6 +435,7 @@ impl MicCapturer {
             let ctx = &*user_data.cast::<CapturerCallbackCtx>();
             if hint == AUDIOSTREAM_INTERRUPT_HINT_PAUSE || hint == AUDIOSTREAM_INTERRUPT_HINT_STOP {
                 ctx.reset_accum.store(true, Ordering::Release);
+                ctx.needs_reopen.store(true, Ordering::Release);
             }
         }));
         0

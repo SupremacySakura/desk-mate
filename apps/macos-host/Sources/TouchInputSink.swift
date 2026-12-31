@@ -36,12 +36,27 @@ protocol TouchInputSink: AnyObject {
         deltaY: Int64,
         clickState: Int64
     )
+    func postMouseButton(
+        type: CGEventType,
+        at point: CGPoint,
+        button: CGMouseButton,
+        buttonNumber: Int64,
+        deltaX: Int64,
+        deltaY: Int64,
+        clickState: Int64
+    )
     func postScroll(
         at point: CGPoint,
         deltaX: Int32,
         deltaY: Int32,
         phase: TouchScrollPhase,
         momentumPhase: TouchMomentumPhase
+    )
+    func postScrollUnits(
+        at point: CGPoint,
+        deltaX: Int32,
+        deltaY: Int32,
+        unit: CGScrollEventUnit
     )
     func postMagnify(
         at point: CGPoint,
@@ -53,6 +68,8 @@ protocol TouchInputSink: AnyObject {
     func postModifierFlags(_ modifiers: CGEventFlags, keyCode: CGKeyCode)
     func postConsumerKey(usage: UInt32, down: Bool)
     func desktopUnionBounds(fallback: CGRect) -> CGRect
+    func displayBounds(containing point: CGPoint, fallback: CGRect) -> CGRect
+    func primaryDisplayBounds(fallback: CGRect) -> CGRect
     func virtualHIDAvailable(for mode: TouchInputMode) -> Bool
     func sendVirtualHID(mode: TouchInputMode, contacts: [TouchContactSample], primaryButton: Bool) -> Bool
     func resetVirtualHID()
@@ -72,9 +89,34 @@ protocol TouchInputSink: AnyObject {
 }
 
 extension TouchInputSink {
+    func postMouseButton(
+        type: CGEventType,
+        at point: CGPoint,
+        button: CGMouseButton,
+        buttonNumber: Int64,
+        deltaX: Int64,
+        deltaY: Int64,
+        clickState: Int64
+    ) {
+        postMouse(
+            type: type,
+            at: point,
+            button: button,
+            deltaX: deltaX,
+            deltaY: deltaY,
+            clickState: clickState
+        )
+    }
     func postScroll(at point: CGPoint, deltaX: Int32, deltaY: Int32, phase: TouchScrollPhase) {
         postScroll(at: point, deltaX: deltaX, deltaY: deltaY, phase: phase, momentumPhase: .none)
     }
+    func postScrollUnits(at point: CGPoint, deltaX: Int32, deltaY: Int32, unit: CGScrollEventUnit) {
+        postScroll(at: point, deltaX: deltaX, deltaY: deltaY, phase: .changed, momentumPhase: .none)
+    }
+    func displayBounds(containing point: CGPoint, fallback: CGRect) -> CGRect {
+        desktopUnionBounds(fallback: fallback)
+    }
+    func primaryDisplayBounds(fallback: CGRect) -> CGRect { fallback }
     func postMagnify(at point: CGPoint, magnification: Double, phase: TouchGesturePhase) {}
     func postKey(keyCode: CGKeyCode, down: Bool, modifiers: CGEventFlags, isRepeat: Bool) {}
     func postModifierFlags(_ modifiers: CGEventFlags, keyCode: CGKeyCode) {}

@@ -25,7 +25,8 @@ use crate::protocol::{
     TabletTargetInfoMessage, TextInputMessage, TrackpadBackend, VideoFrameToSend, WorkMode,
     K_AUDIO_FLAG_UPLINK_MIC, K_FLAG_KEY_FRAME, K_INPUT_CAP_CLIPBOARD_SYNC, K_INPUT_CAP_INPUT_SHARE,
     K_INPUT_CAP_READINESS_FEEDBACK, K_INPUT_CAP_TEXT_INPUT, K_KEY_FLAG_DOWN,
-    K_KEY_FLAG_RELEASE_ALL, K_STREAM_QUALITY_FLAG_ACK, K_WORK_MODE_FLAG_ACK,
+    K_KEY_FLAG_RELEASE_ALL, K_MOUSE_ACTION_BUTTON_DOWN, K_MOUSE_ACTION_BUTTON_UP,
+    K_MOUSE_ACTION_RELEASE_ALL, K_STREAM_QUALITY_FLAG_ACK, K_WORK_MODE_FLAG_ACK,
     K_WORK_MODE_FLAG_REJECTED,
 };
 use crate::recovery::decode_recovery_id;
@@ -69,14 +70,30 @@ const fn is_keyboard_input_kind(kind: InputKind) -> bool {
     matches!(kind, InputKind::Key)
 }
 
+const fn is_mouse_input_kind(kind: InputKind) -> bool {
+    matches!(kind, InputKind::Mouse)
+}
+
+const fn is_mouse_button_state_event(ev: &InputEvent) -> bool {
+    is_mouse_input_kind(ev.kind)
+        && matches!(
+            ev.pointer_id,
+            K_MOUSE_ACTION_BUTTON_DOWN | K_MOUSE_ACTION_BUTTON_UP | K_MOUSE_ACTION_RELEASE_ALL
+        )
+}
+
 /// Returns `true` for events whose eviction could leave a touch contact, primary
-/// button, or keyboard key/modifier stuck down on the host.
+/// button, mouse button, or keyboard key/modifier stuck down on the host.
 const fn is_critical_release_event(ev: &InputEvent) -> bool {
     match ev.kind {
         InputKind::TouchUp | InputKind::TouchCancel => true,
         InputKind::Key => {
             (ev.flags & K_KEY_FLAG_DOWN) == 0 || (ev.flags & K_KEY_FLAG_RELEASE_ALL) != 0
         }
+        InputKind::Mouse => matches!(
+            ev.pointer_id,
+            K_MOUSE_ACTION_BUTTON_UP | K_MOUSE_ACTION_RELEASE_ALL
+        ),
         _ => false,
     }
 }
@@ -190,6 +207,7 @@ pub struct HostSession<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> {
     input_events_dropped: u64,
     input_resync_seq: Option<u64>,
     key_resync_seq: Option<u64>,
+    mouse_resync_seq: Option<u64>,
     incomplete_mt_tail_since_ns: Option<u64>,
     pending_overflow_mt_frame: Vec<InputEvent>,
     pending_overflow_mt_since_ns: Option<u64>,
@@ -272,6 +290,7 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
             input_events_dropped: 0,
             input_resync_seq: None,
             key_resync_seq: None,
+            mouse_resync_seq: None,
             incomplete_mt_tail_since_ns: None,
             pending_overflow_mt_frame: Vec::new(),
             pending_overflow_mt_since_ns: None,
@@ -1280,6 +1299,14 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
             }
             (None, _) => false,
         };
+        let mouse_resync = match (self.mouse_resync_seq, tail_first_seq) {
+            (Some(seq), Some(limit)) if seq >= limit => false,
+            (Some(_), _) => {
+                self.mouse_resync_seq = None;
+                true
+            }
+            (None, _) => false,
+        };
         let mut events = if complete_end < self.input_events.len() {
             let remaining_events = self.input_events.split_off(complete_end);
             let remaining_seqs = self.input_event_seqs.split_off(complete_end);
@@ -1291,6 +1318,9 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
             self.incomplete_mt_tail_since_ns = None;
             std::mem::take(&mut self.input_events)
         };
+        if mouse_resync {
+            events.insert(0, self.make_mouse_resync_event());
+        }
         if key_resync {
             events.insert(0, self.make_key_resync_event());
         }
@@ -1313,7 +1343,7 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
         self.expire_stale_incomplete_mt_tail(true);
         let complete_end = incomplete_tail_frame_start(&self.input_events);
         let tail_first_seq = self.held_incomplete_tail_first_seq(complete_end);
-        let mut resync_items = Vec::with_capacity(2);
+        let mut resync_items = Vec::with_capacity(3);
         if let Some(seq) = self.input_resync_seq {
             if tail_first_seq.is_none_or(|limit| seq < limit) {
                 self.input_resync_seq = None;
@@ -1332,6 +1362,17 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
                     seq,
                     is_text: false,
                     input: self.make_key_resync_event(),
+                    text: TextInputMessage::default(),
+                });
+            }
+        }
+        if let Some(seq) = self.mouse_resync_seq {
+            if tail_first_seq.is_none_or(|limit| seq < limit) {
+                self.mouse_resync_seq = None;
+                resync_items.push(OrderedHostInputItem {
+                    seq,
+                    is_text: false,
+                    input: self.make_mouse_resync_event(),
                     text: TextInputMessage::default(),
                 });
             }
@@ -1951,6 +1992,20 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
         }
     }
 
+    fn make_mouse_resync_event(&self) -> InputEvent {
+        InputEvent {
+            kind: InputKind::Mouse,
+            pointer_id: K_MOUSE_ACTION_RELEASE_ALL,
+            flags: 0,
+            x: 0.0,
+            y: 0.0,
+            dx: 0.0,
+            dy: 0.0,
+            keycode: 0,
+            timestamp_us: self.clock.now_ns() / 1_000,
+        }
+    }
+
     fn record_input_resync_seq(&mut self, evicted_last_seq: u64) {
         self.input_resync_seq = Some(match self.input_resync_seq {
             Some(existing) => existing.max(evicted_last_seq),
@@ -1960,6 +2015,13 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
 
     fn record_key_resync_seq(&mut self, evicted_last_seq: u64) {
         self.key_resync_seq = Some(match self.key_resync_seq {
+            Some(existing) => existing.max(evicted_last_seq),
+            None => evicted_last_seq,
+        });
+    }
+
+    fn record_mouse_resync_seq(&mut self, evicted_last_seq: u64) {
+        self.mouse_resync_seq = Some(match self.mouse_resync_seq {
             Some(existing) => existing.max(evicted_last_seq),
             None => evicted_last_seq,
         });
@@ -2074,12 +2136,15 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
         }
         let mut last_touch_seq = None;
         let mut last_key_seq = None;
+        let mut last_mouse_seq = None;
         if non_coalescable {
             for idx in start..end {
                 let ev = &self.input_events[idx];
                 let seq = self.input_event_seqs[idx];
                 if is_keyboard_input_kind(ev.kind) {
                     last_key_seq = Some(seq);
+                } else if is_mouse_button_state_event(ev) {
+                    last_mouse_seq = Some(seq);
                 } else if is_touch_input_kind(ev.kind) {
                     last_touch_seq = Some(seq);
                 }
@@ -2093,6 +2158,9 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
         }
         if let Some(seq) = last_key_seq {
             self.record_key_resync_seq(seq);
+        }
+        if let Some(seq) = last_mouse_seq {
+            self.record_mouse_resync_seq(seq);
         }
         debug_assert_eq!(self.input_events.len(), self.input_event_seqs.len());
     }
@@ -2116,6 +2184,7 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
                     .input_events
                     .iter()
                     .any(|e| is_keyboard_input_kind(e.kind));
+                let had_mouse = self.input_events.iter().any(is_mouse_button_state_event);
                 self.input_events.clear();
                 self.input_event_seqs.clear();
                 self.incomplete_mt_tail_since_ns = None;
@@ -2126,6 +2195,11 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
                     self.next_input_rx_seq += 1;
                     let seq = self.next_input_rx_seq;
                     self.record_key_resync_seq(seq);
+                }
+                if had_mouse {
+                    self.next_input_rx_seq += 1;
+                    let seq = self.next_input_rx_seq;
+                    self.record_mouse_resync_seq(seq);
                 }
                 if incoming_is_mt {
                     self.input_events_dropped = self.input_events_dropped.saturating_add(1);
@@ -2420,11 +2494,69 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
             self.fail_with(SessionFailure::MalformedControlMessage, true);
             return;
         };
-        if self.core.state() != SessionState::Streaming || self.core.negotiated_stream().is_none() {
-            if matches!(
-                self.core.state(),
-                SessionState::Paused | SessionState::Reconfiguring
-            ) {
+        let state = self.core.state();
+        if state != SessionState::Streaming || self.core.negotiated_stream().is_none() {
+            if state == SessionState::Paused || self.core.negotiated_stream().is_none() {
+                if state == SessionState::Paused {
+                    return;
+                }
+                self.fail_with(SessionFailure::UnexpectedMessage, true);
+                return;
+            }
+            if state == SessionState::Reconfiguring {
+                let next_mode = decoded.mode;
+                if !is_video_paused_work_mode(next_mode) {
+                    return;
+                }
+                let config_id = self.core.negotiated_stream().unwrap().config_id;
+                let needs_physical_display =
+                    matches!(next_mode, WorkMode::MirrorDisplay | WorkMode::DrawingTablet);
+                let needs_input_share = next_mode == WorkMode::InputShare;
+                if (needs_physical_display && !self.mirror_available)
+                    || (needs_input_share
+                        && !(self.input_share_available && self.input_share_negotiated()))
+                {
+                    if let Ok(rejected) = encode_set_work_mode(&SetWorkModeMessage {
+                        mode: self.work_mode,
+                        flags: K_WORK_MODE_FLAG_ACK | K_WORK_MODE_FLAG_REJECTED,
+                    }) {
+                        self.queue_control(ControlOpcode::SetWorkMode, 0, config_id, rejected, 0);
+                    }
+                    return;
+                }
+                // Cancel pending video reconfiguration cleanly because video capture stops
+                // in paused-video modes and no IDR will arrive to complete AwaitingFirstIdr.
+                self.clear_reconfiguration_commit_retry();
+                if let Some(pending_cfg) = self.pending_config_id.take() {
+                    self.retired_config_ids.insert(pending_cfg);
+                }
+                if let Some(pending_sid) = self.pending_video_stream_id.take() {
+                    self.retired_video_stream_ids.insert(pending_sid);
+                }
+                self.pending_profile = None;
+                self.pending_committed_stream = None;
+                self.reconfiguration = None;
+                self.resuming = false;
+                self.pause_after_reconfiguration = false;
+                self.scheduler.discard_pending_video_frames();
+                if let Some(stream_id) = self.core.negotiated_stream().map(|s| s.video_stream_id) {
+                    self.core.update_decoder_stream(stream_id);
+                    self.sent_initial_idr = false;
+                }
+                let now = self.clock.now_ns();
+                self.core.transition(SessionState::Streaming, None, now);
+                self.core.begin_liveness(now);
+                self.pause_deadline_ns = None;
+                self.resume_required = false;
+                self.apply_work_mode_transition(next_mode);
+                self.set_input_intent(!self.accessibility_revoked && !self.display_error);
+                self.refresh_states();
+                if let Ok(ack) = encode_set_work_mode(&SetWorkModeMessage {
+                    mode: self.work_mode,
+                    flags: K_WORK_MODE_FLAG_ACK,
+                }) {
+                    self.queue_control(ControlOpcode::SetWorkMode, 0, config_id, ack, 0);
+                }
                 return;
             }
             self.fail_with(SessionFailure::UnexpectedMessage, true);
@@ -2889,6 +3021,7 @@ impl<I: ByteIo, C: MonotonicClock + Clone, B: HostBoundary> HostSession<I, C, B>
         self.input_event_seqs.clear();
         self.input_resync_seq = None;
         self.key_resync_seq = None;
+        self.mouse_resync_seq = None;
         self.incomplete_mt_tail_since_ns = None;
         self.pending_overflow_mt_frame.clear();
         self.pending_overflow_mt_since_ns = None;
@@ -4168,5 +4301,176 @@ mod tests {
                 "ordered seqs must stay strictly monotonic"
             );
         }
+    }
+
+    #[test]
+    fn reconfiguring_awaiting_first_idr_accepts_video_paused_work_mode_immediately() {
+        let clock = Arc::new(ManualClock::default());
+        let profile1 = base_profile(1280, 720);
+        let profile2 = base_profile(1920, 1080);
+        let caps = CapabilitySet {
+            encoders: vec![VideoEncoder::H264],
+            pixel_formats: vec![PixelFormat::Nv12],
+            resolutions: vec![profile1.resolution, profile2.resolution],
+        };
+        let mut config = HostSessionConfig {
+            capabilities: caps.clone(),
+            video_stream_id: 1,
+            initial_config_id: 1,
+            ..HostSessionConfig::default()
+        };
+        config.limits.stage_timeout_ns = 1_000_000_000;
+        config.limits.initial_idr_timeout_ns = 1_000_000_000;
+        config.scheduler.recovery_retry_ns = 50_000_000;
+
+        let mut host = HostSession::new(
+            ScriptedIo::default(),
+            Arc::clone(&clock),
+            config,
+            NoopHostBoundary,
+        );
+        host.start();
+        host.io.push_control(
+            ControlOpcode::ClientHello,
+            0,
+            0,
+            encode_capabilities(&caps).unwrap(),
+        );
+        host.pump();
+        host.io.drain_outbound_controls();
+        host.io.push_control(
+            ControlOpcode::StreamReady,
+            1,
+            0,
+            encode_stream_profile(&profile1).unwrap(),
+        );
+        host.pump();
+        host.io
+            .push_control(ControlOpcode::StreamCommitted, 1, 1, write_u32(1));
+        host.pump();
+        assert_eq!(
+            host.send_video_frame(&[0xAA; 16], 1_000, true),
+            VideoSendStatus::Sent
+        );
+        host.pump();
+        assert_eq!(host.state(), SessionState::Streaming);
+        host.io.drain_outbound_controls();
+
+        // Advance into Reconfiguring::AwaitingFirstIdr.
+        assert_eq!(host.reconfigure(profile2, 2, 2), SessionCommandStatus::Ok);
+        host.pump();
+        host.io.push_control(
+            ControlOpcode::StreamReady,
+            2,
+            0,
+            encode_stream_profile(&profile2).unwrap(),
+        );
+        host.pump();
+        host.io
+            .push_control(ControlOpcode::StreamCommitted, 2, 2, write_u32(2));
+        host.pump();
+        assert_eq!(host.state(), SessionState::Reconfiguring);
+        assert_eq!(
+            host.reconfiguration().map(|r| r.phase),
+            Some(ReconfigurationPhase::AwaitingFirstIdr)
+        );
+        host.io.drain_outbound_controls();
+
+        // Switch to KeyboardTrackpad while awaiting IDR.
+        let body = encode_set_work_mode(&SetWorkModeMessage {
+            mode: WorkMode::KeyboardTrackpad,
+            flags: 0,
+        })
+        .unwrap();
+        host.io.push_control(ControlOpcode::SetWorkMode, 1, 0, body);
+        host.pump();
+
+        assert_eq!(host.state(), SessionState::Streaming);
+        assert_eq!(host.work_mode(), WorkMode::KeyboardTrackpad);
+        assert!(!host.capture_encoding_intent);
+        assert!(host.pending_config_id.is_none());
+        assert!(host.reconfiguration().is_none());
+        assert!(host.retired_config_ids.contains(&2));
+        let outbound = host.io.drain_outbound_controls();
+        let ack = outbound
+            .iter()
+            .find(|(_, m)| m.opcode == ControlOpcode::SetWorkMode)
+            .expect("SetWorkMode ACK must be sent");
+        let decoded = decode_set_work_mode(&ack.1.body).unwrap();
+        assert_eq!(decoded.mode, WorkMode::KeyboardTrackpad);
+        assert_eq!(decoded.flags, K_WORK_MODE_FLAG_ACK);
+
+        // Advancing well past the old IDR timeout must keep the session in Streaming
+        // without aborting or retrying StreamCommit.
+        clock.advance_ns(5_000_000_000);
+        host.io
+            .push_control(ControlOpcode::Heartbeat, 0, 0, Vec::new());
+        host.pump();
+        assert_eq!(host.state(), SessionState::Streaming);
+        assert_eq!(host.work_mode(), WorkMode::KeyboardTrackpad);
+        let late_outbound = host.io.drain_outbound_controls();
+        assert!(late_outbound
+            .iter()
+            .all(|(_, m)| m.opcode != ControlOpcode::StreamCommit));
+    }
+
+    #[test]
+    fn mouse_button_up_protected_and_button_down_eviction_emits_release_all_resync() {
+        let mut host = streaming_host();
+        // Fill queue with 1 ButtonDown, 1 ButtonUp, and remaining ButtonDown events.
+        push_wire_input(
+            &mut host,
+            &InputEvent {
+                kind: InputKind::Mouse,
+                pointer_id: K_MOUSE_ACTION_BUTTON_DOWN,
+                keycode: 1,
+                ..InputEvent::default()
+            },
+        );
+        push_wire_input(
+            &mut host,
+            &InputEvent {
+                kind: InputKind::Mouse,
+                pointer_id: K_MOUSE_ACTION_BUTTON_UP,
+                keycode: 1,
+                ..InputEvent::default()
+            },
+        );
+        for i in 2..K_MAX_QUEUED_INPUT_EVENTS {
+            push_wire_input(
+                &mut host,
+                &InputEvent {
+                    kind: InputKind::Mouse,
+                    pointer_id: K_MOUSE_ACTION_BUTTON_DOWN,
+                    keycode: ((i % 5) + 1) as u32,
+                    ..InputEvent::default()
+                },
+            );
+        }
+        assert_eq!(host.input_events.len(), K_MAX_QUEUED_INPUT_EVENTS);
+
+        // Incoming ButtonDown must evict the oldest ButtonDown (Pass 2), protect ButtonUp,
+        // and schedule a Mouse ReleaseAll resync event.
+        push_wire_input(
+            &mut host,
+            &InputEvent {
+                kind: InputKind::Mouse,
+                pointer_id: K_MOUSE_ACTION_BUTTON_DOWN,
+                keycode: 2,
+                ..InputEvent::default()
+            },
+        );
+        assert_eq!(host.input_events.len(), K_MAX_QUEUED_INPUT_EVENTS);
+        assert!(host.mouse_resync_seq.is_some());
+        assert!(host
+            .input_events
+            .iter()
+            .any(|e| e.kind == InputKind::Mouse && e.pointer_id == K_MOUSE_ACTION_BUTTON_UP));
+
+        let events = host.take_input_events();
+        assert!(events
+            .iter()
+            .any(|e| e.kind == InputKind::Mouse && e.pointer_id == K_MOUSE_ACTION_RELEASE_ALL));
+        assert!(host.mouse_resync_seq.is_none());
     }
 }

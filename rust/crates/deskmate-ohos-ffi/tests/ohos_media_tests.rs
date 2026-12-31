@@ -186,7 +186,7 @@ fn mic_capturer_chunks_20ms_computes_rms_and_mutes() {
         "expected speech RMS > 0.5, got {rms}"
     );
 
-    // Pause interrupt clears accumulated remainder.
+    // Stop interrupt clears accumulated remainder and requests reopen.
     assert_eq!(
         mock::invoke_capturer_interrupt(
             capturer,
@@ -195,6 +195,7 @@ fn mic_capturer_chunks_20ms_computes_rms_and_mutes() {
         ),
         0
     );
+    assert!(mic.needs_reopen());
     assert_eq!(mock::invoke_capturer_read(capturer, &loud[..1000]), 0);
     assert_eq!(received.lock().unwrap().len(), 1);
 
@@ -206,6 +207,7 @@ fn mic_capturer_chunks_20ms_computes_rms_and_mutes() {
 
     mic.close();
     assert!(!mic.is_open());
+    assert!(!mic.needs_reopen());
 
     // Without AEC/NS, uses raw MIC source.
     assert!(mic.open(48_000, 1, false, Box::new(|_, _, _| {})));
@@ -214,6 +216,16 @@ fn mic_capturer_chunks_20ms_computes_rms_and_mutes() {
         mock::capturer_snapshot(cap2).unwrap().source_type,
         AUDIOSTREAM_SOURCE_TYPE_MIC
     );
+    assert!(!mic.needs_reopen());
+    assert_eq!(
+        mock::invoke_capturer_interrupt(
+            cap2,
+            AUDIOSTREAM_INTERRUPT_FORCE,
+            AUDIOSTREAM_INTERRUPT_HINT_PAUSE
+        ),
+        0
+    );
+    assert!(mic.needs_reopen());
     mic.close();
 }
 

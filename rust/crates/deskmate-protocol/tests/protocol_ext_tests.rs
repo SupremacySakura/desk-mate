@@ -1193,3 +1193,96 @@ fn byte_io_write_with_completion_skips_would_block() {
     assert_eq!(r, IoResult::ok(3));
     assert_eq!(called, 1);
 }
+
+#[test]
+fn input_mouse_round_trip_and_validation() {
+    let move_ev = InputEvent {
+        kind: InputKind::Mouse,
+        pointer_id: K_MOUSE_ACTION_MOVE,
+        flags: K_MOUSE_FLAG_RELATIVE | K_MOUSE_FLAG_HAS_POSITION | K_MOUSE_FLAG_PRIMARY_SCREEN,
+        x: 0.4,
+        y: 0.6,
+        dx: 12.5,
+        dy: -3.25,
+        keycode: 0x03, // held buttons bitmask on Move
+        timestamp_us: 0,
+    };
+    assert!(!is_touch_input_kind(InputKind::Mouse));
+    assert_eq!(InputKind::Mouse as u8, 8);
+    let enc = encode_input_payload(&move_ev).unwrap();
+    assert_eq!(enc.len(), 28);
+    assert_eq!(enc[0], 8);
+    assert_eq!(decode_input_payload(&enc).unwrap(), move_ev);
+
+    let down_ev = InputEvent {
+        kind: InputKind::Mouse,
+        pointer_id: K_MOUSE_ACTION_BUTTON_DOWN,
+        flags: K_MOUSE_FLAG_PRIMARY_SCREEN,
+        x: 0.5,
+        y: 0.5,
+        dx: 0.0,
+        dy: 0.0,
+        keycode: K_MOUSE_BUTTON_FORWARD,
+        timestamp_us: 0,
+    };
+    assert_eq!(
+        decode_input_payload(&encode_input_payload(&down_ev).unwrap()).unwrap(),
+        down_ev
+    );
+
+    let scroll_ev = InputEvent {
+        kind: InputKind::Mouse,
+        pointer_id: K_MOUSE_ACTION_SCROLL,
+        flags: K_MOUSE_FLAG_SMOOTH_SCROLL,
+        dx: 1.5,
+        dy: -4.0,
+        keycode: 0,
+        ..InputEvent::default()
+    };
+    assert_eq!(
+        decode_input_payload(&encode_input_payload(&scroll_ev).unwrap()).unwrap(),
+        scroll_ev
+    );
+
+    let release_all_ev = InputEvent {
+        kind: InputKind::Mouse,
+        pointer_id: K_MOUSE_ACTION_RELEASE_ALL,
+        ..InputEvent::default()
+    };
+    assert_eq!(
+        decode_input_payload(&encode_input_payload(&release_all_ev).unwrap()).unwrap(),
+        release_all_ev
+    );
+
+    // Invalid action (0 or > 5) rejected on encode and decode.
+    for bad_action in [0u8, 6u8] {
+        assert!(encode_input_payload(&InputEvent {
+            kind: InputKind::Mouse,
+            pointer_id: bad_action,
+            ..InputEvent::default()
+        })
+        .is_err());
+        let mut raw = [0u8; 28];
+        raw[0] = InputKind::Mouse as u8;
+        raw[1] = bad_action;
+        assert!(decode_input_payload(&raw).is_err());
+    }
+
+    // Invalid button id (0 or > 5) rejected for ButtonDown/ButtonUp on encode and decode.
+    for action in [K_MOUSE_ACTION_BUTTON_DOWN, K_MOUSE_ACTION_BUTTON_UP] {
+        for bad_btn in [0u32, 6u32] {
+            assert!(encode_input_payload(&InputEvent {
+                kind: InputKind::Mouse,
+                pointer_id: action,
+                keycode: bad_btn,
+                ..InputEvent::default()
+            })
+            .is_err());
+            let mut raw = [0u8; 28];
+            raw[0] = InputKind::Mouse as u8;
+            raw[1] = action;
+            raw[20..24].copy_from_slice(&bad_btn.to_le_bytes());
+            assert!(decode_input_payload(&raw).is_err());
+        }
+    }
+}

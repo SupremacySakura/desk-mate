@@ -942,7 +942,11 @@ impl AppState {
                     in_flight_status,
                     pending_work_mode,
                     last_confirmed_work_mode: confirmed_mode,
-                    ready: sess.streaming,
+                    ready: if crate::work_modes::is_video_work_mode(confirmed_mode) {
+                        sess.streaming
+                    } else {
+                        sess.streaming || sess.state == "streaming" || sess.readiness_stage >= 5
+                    },
                     peer_protocol_caps: sess.peer_protocol_caps,
                     peer_is_legacy: sess.peer_is_legacy,
                     aoa_hid_verified: sess.aoa_hid_verified,
@@ -3552,5 +3556,71 @@ mod tests {
         // Leaving Settings resets the latch even when settings_section stays SystemDiagnostics.
         assert!(!tracker.observe(NavMode::Devices, SettingsSection::SystemDiagnostics));
         assert!(tracker.observe(NavMode::Settings, SettingsSection::SystemDiagnostics));
+    }
+
+    #[test]
+    fn non_video_work_mode_streaming_state_resolves_ready_without_video_streaming() {
+        let mut state = AppState::new(Vec::new());
+        let snap: crate::snapshot::HostStateSnapshot = serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "revision": 10,
+            "platform": "macos",
+            "host_name": "Mac",
+            "active_sessions": [
+                {
+                    "link_id": 1,
+                    "device_id": "pad-kbd",
+                    "device_name": "MatePad",
+                    "platform": "harmonyos",
+                    "state": "streaming",
+                    "linked": true,
+                    "streaming": false,
+                    "work_mode": 2,
+                    "readiness_stage": 5
+                },
+                {
+                    "link_id": 2,
+                    "device_id": "pad-pen",
+                    "device_name": "MatePad Pen",
+                    "platform": "harmonyos",
+                    "state": "streaming",
+                    "linked": true,
+                    "streaming": false,
+                    "work_mode": 4,
+                    "readiness_stage": 5
+                },
+                {
+                    "link_id": 3,
+                    "device_id": "pad-ext",
+                    "device_name": "MatePad Ext",
+                    "platform": "harmonyos",
+                    "state": "streaming",
+                    "linked": true,
+                    "streaming": false,
+                    "work_mode": 1,
+                    "readiness_stage": 5
+                }
+            ]
+        }))
+        .unwrap();
+        state.apply_host_snapshot(&snap);
+
+        let kbd = state.devices.iter().find(|d| d.id == "pad-kbd").unwrap();
+        assert!(kbd.ready);
+        assert_eq!(
+            crate::work_modes::work_mode_status_label(kbd.work_mode, kbd.ready, None),
+            "键盘与触控板"
+        );
+
+        let pen = state.devices.iter().find(|d| d.id == "pad-pen").unwrap();
+        assert!(pen.ready);
+        assert_eq!(
+            crate::work_modes::work_mode_status_label(pen.work_mode, pen.ready, None),
+            "数位板"
+        );
+
+        // Video work modes still require active video streaming.
+        let ext = state.devices.iter().find(|d| d.id == "pad-ext").unwrap();
+        assert!(!ext.ready);
     }
 }

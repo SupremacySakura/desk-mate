@@ -168,6 +168,11 @@ import {
   TP_KIND_CANCEL,
   trackpadBackendLabel
 } from '../deskmate/KeyboardLayout';
+import {
+  ExternalInputSession,
+  ExternalMouseAction,
+  ExternalWireInputEvent
+} from '../deskmate/ExternalInputMapper';
 import { REDUCE_MOTION_STORAGE_KEY, uiSpringAnimateParam } from '../deskmate/Motion';
 import {
   EXPRESS_KEYS_STORAGE_KEY_COLLAPSED,
@@ -185,10 +190,17 @@ import {
 } from '../deskmate/VibeCodingModel';
 import native from 'libdeskmate_device.so';
 import { abilityAccessCtrl, bundleManager, common } from '@kit.AbilityKit';
+import { audio } from '@kit.AudioKit';
 import { batteryInfo, deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { display, UIContext, window } from '@kit.ArkUI';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { buildCanvasPointerInputs } from '../deskmate/CanvasPointerInputs';
 import { DisplayTouchRouter } from '../deskmate/DisplayTouchRouter';
+
+const EXTERNAL_INPUT_HOST_ID: string = 'deskmate_external_input_host';
+const EXTERNAL_INPUT_LOG_DOMAIN: number = 0x0000;
+const EXTERNAL_INPUT_LOG_TAG: string = 'DeskMateInput';
+const MIC_ROUTE_LOG_TAG: string = 'DeskMateMicRoute';
 
 PersistentStorage.persistProp('deskMateShowFps', false);
 PersistentStorage.persistProp('deskMateCodec', 'auto');
@@ -230,12 +242,17 @@ PersistentStorage.persistProp('deskMateWiredFirst', true);
 PersistentStorage.persistProp('deskMateAutoReconnect', true);
 PersistentStorage.persistProp('deskMateThreeFingerGesture', true);
 PersistentStorage.persistProp('deskMateFourFingerMissionControl', true);
+PersistentStorage.persistProp('deskMateExternalInputEnabled', true);
+PersistentStorage.persistProp('deskMateExternalMouseRelativeMode', false);
+PersistentStorage.persistProp('deskMateExternalKeyboardSwapCtrlCmd', false);
 PersistentStorage.persistProp('deskMateAudioPlayback', true);
 PersistentStorage.persistProp('deskMateMicAec', true);
 PersistentStorage.persistProp(MODE_ORDER_STORAGE_KEY_TABLET, '');
 PersistentStorage.persistProp(MODE_ORDER_STORAGE_KEY_PHONE, '');
 PersistentStorage.persistProp(PER_HOST_MODE_MEMORY_STORAGE_KEY, '[]');
 PersistentStorage.persistProp(HUD_PRIMARY_ACTIONS_STORAGE_KEY, '');
+
+const VIBE_MIC_STANDBY_START_GRACE_MS: number = 1500;
 
 interface LanHostCacheEntry {
   host: DiscoveredLanHost;
@@ -289,6 +306,9 @@ struct Index {
   @StorageLink('deskMateAutoReconnect') private autoReconnectEnabled: boolean = true;
   @StorageLink('deskMateThreeFingerGesture') private threeFingerGestureEnabled: boolean = true;
   @StorageLink('deskMateFourFingerMissionControl') private fourFingerMissionControlEnabled: boolean = true;
+  @StorageLink('deskMateExternalInputEnabled') private externalInputEnabled: boolean = true;
+  @StorageLink('deskMateExternalMouseRelativeMode') private externalMouseRelativeMode: boolean = false;
+  @StorageLink('deskMateExternalKeyboardSwapCtrlCmd') private externalKeyboardSwapCtrlCmd: boolean = false;
   @StorageLink('deskMateAudioPlayback') private audioPlaybackEnabled: boolean = true;
   @StorageLink('deskMateMicAec') private micAecEnabled: boolean = true;
   @StorageLink(MODE_ORDER_STORAGE_KEY_TABLET) private modeOrderTabletJson: string = '';
@@ -357,6 +377,16 @@ struct Index {
   private vibeMicStandbyFailed: boolean = false;
   private vibeMicStandbyToken: number = 0;
   private vibeMicStandbyPausedForBackground: boolean = false;
+  private vibeMicStandbyStartedAtMs: number = 0;
+  private readonly externalInput: ExternalInputSession = new ExternalInputSession();
+  private externalFocusTimer: number = -1;
+  private lastExternalKeyTickToken: string = '';
+  private lastExternalMouseX: number = 0;
+  private lastExternalMouseY: number = 0;
+  private hasLastExternalMousePos: boolean = false;
+  private externalInputLogBudget: number = 12;
+  private micBuiltInFallbackAttempted: boolean = false;
+  private micZeroRmsConsecutivePolls: number = 0;
   private audioDownlinkActive: boolean = false;
   private micGate: MicSessionGate = new MicSessionGate();
   private micEchoHintShownThisSession: boolean = false;
@@ -1818,7 +1848,11 @@ struct Index {
         parsed.session === 'streaming' || parsed.session === 'paused' || inLiveReconfigure;
       if (parsed.session === 'streaming' && inForegroundWithSurface && renderedNow > 0) {
         const renderActive: boolean = (now - this.lastRenderProgressAt) < 2000;
+        const wasFrameReady: boolean = this.frameReady;
         this.frameReady = true;
+        if (!wasFrameReady && this.page === 'display') {
+          this.requestExternalInputFocus();
+        }
         this.recordRecentUsbHost();
         if (!this.displayReconnectPending && renderActive) {
           this.nonStreamingSince = 0;
@@ -2020,6 +2054,7 @@ struct Index {
     this.micGate.onDisconnect();
     this.teardownNativeMicForDisconnect();
     this.clearAutoRotateTimer();
+    this.clearExternalFocusTimer();
     this.clearDisplayGestureGateTimer();
     this.clearDisplayGestureToastTimer();
     if (this.copiedDiagnosticTimer !== -1) {
@@ -2053,6 +2088,7 @@ struct Index {
     }
     this.displayGestureRecognizer.reset(true, this.displayGestureListener);
     this.displayPenRouter.cancelIfActive(false);
+    this.releaseExternalInput();
     try {
       native.setClipboardCallback(null);
     } catch (_err) {
@@ -2070,6 +2106,7 @@ struct Index {
   onPageHide(): void {
     this.pressureCurveModalOpen = false;
     this.closeDisplayKeyboard(true);
+    this.releaseExternalInput();
     this.clearDisplayGestureGateTimer();
     this.clearDisplayGestureToastTimer();
     this.displayGestureToastVisible = false;
@@ -2417,6 +2454,7 @@ struct Index {
       const hadStandby: boolean = this.vibeMicStandbyRequested || this.vibeMicStandbyActive;
       this.vibeMicStandbyRequested = false;
       this.vibeMicStandbyActive = false;
+      this.vibeMicStandbyStartedAtMs = 0;
       if (hadStandby) {
         if (!this.micDriverUnavailable) {
           this.vibeMicStandbyPausedForBackground = true;
@@ -2446,6 +2484,7 @@ struct Index {
       this.micMuted = false;
       this.micHostAck = false;
       this.closeDisplayKeyboard(true);
+      this.releaseExternalInput();
       if (this.page === 'keyboard') {
         this.sendReleaseAllAndCancel();
       }
@@ -2499,6 +2538,9 @@ struct Index {
     this.vibeMicStandbyActive = false;
     this.vibeMicStandbyFailed = false;
     this.vibeMicStandbyPausedForBackground = false;
+    this.vibeMicStandbyStartedAtMs = 0;
+    this.micBuiltInFallbackAttempted = false;
+    this.micZeroRmsConsecutivePolls = 0;
     try {
       native.stopMicCapture();
       if (hadStandby) {
@@ -2545,6 +2587,7 @@ struct Index {
         this.vibeMicStandbyActive = false;
         this.vibeMicStandbyRequested = false;
         this.vibeMicStandbyPausedForBackground = false;
+        this.vibeMicStandbyStartedAtMs = 0;
         if (micActive || this.micActive) {
           try {
             native.stopMicCapture();
@@ -2556,8 +2599,18 @@ struct Index {
         this.micMuted = false;
         this.micHostAck = false;
       } else if (!this.snapshotMicHotStandby() && !this.vibeMicStandbyStartInFlight) {
+        const withinStandbyGrace: boolean =
+          this.vibeMicStandbyActive &&
+          this.vibeMicStandbyRequested &&
+          micActive &&
+          this.vibeMicStandbyStartedAtMs > 0 &&
+          (Date.now() - this.vibeMicStandbyStartedAtMs) < VIBE_MIC_STANDBY_START_GRACE_MS;
+        if (withinStandbyGrace) {
+          return;
+        }
         if (this.vibeMicStandbyActive) {
           this.vibeMicStandbyActive = false;
+          this.vibeMicStandbyStartedAtMs = 0;
           if (!micActive) {
             this.vibeMicStandbyRequested = false;
           }
@@ -2574,6 +2627,28 @@ struct Index {
         }
       }
       return;
+    }
+    if (micActive && parsed.micMuted !== true) {
+      let rms: number = 0;
+      try {
+        rms = native.micRmsLevel();
+      } catch (_err) {
+        rms = 0;
+      }
+      if (rms > 0.00001) {
+        this.micZeroRmsConsecutivePolls = 0;
+      } else {
+        this.micZeroRmsConsecutivePolls += 1;
+        if (this.micZeroRmsConsecutivePolls >= 4 && !this.micBuiltInFallbackAttempted) {
+          this.micBuiltInFallbackAttempted = true;
+          void this.ensureBuiltInMicIfUsbHubSilent(true);
+        }
+      }
+    } else {
+      this.micZeroRmsConsecutivePolls = 0;
+      if (!micActive) {
+        this.micBuiltInFallbackAttempted = false;
+      }
     }
     const token: MicPermissionToken | undefined = this.micGate.beginPermissionRequestIfNeeded(
       connected,
@@ -2653,6 +2728,9 @@ struct Index {
           this.micAecEnabled
         );
         if (started) {
+          this.micBuiltInFallbackAttempted = false;
+          this.micZeroRmsConsecutivePolls = 0;
+          void this.ensureBuiltInMicIfUsbHubSilent(false);
           this.latestEngineJson = native.snapshotJson();
           const afterStart: EngineSnapshot | undefined = this.parseEngine();
           this.micActive = true;
@@ -2717,6 +2795,7 @@ struct Index {
       this.vibeMicStandbyActive = false;
       this.vibeMicStandbyFailed = false;
       this.vibeMicStandbyPausedForBackground = false;
+      this.vibeMicStandbyStartedAtMs = 0;
       try {
         native.setMicLocalMuted(true);
         native.stopMicCapture();
@@ -2833,6 +2912,10 @@ struct Index {
       }
       this.vibeMicStandbyPausedForBackground = false;
       this.vibeMicStandbyActive = true;
+      this.vibeMicStandbyStartedAtMs = Date.now();
+      this.micBuiltInFallbackAttempted = false;
+      this.micZeroRmsConsecutivePolls = 0;
+      void this.ensureBuiltInMicIfUsbHubSilent(false);
       this.latestEngineJson = native.snapshotJson();
       const afterStart: EngineSnapshot | undefined = this.parseEngine();
       this.micActive = afterStart?.micActive === true;
@@ -2852,6 +2935,100 @@ struct Index {
       }
     } finally {
       this.vibeMicStandbyStartInFlight = false;
+    }
+  }
+
+  private async ensureBuiltInMicIfUsbHubSilent(forceSwitch: boolean): Promise<void> {
+    if (this.isDisappeared) {
+      return;
+    }
+    try {
+      const audioMgr: audio.AudioManager = audio.getAudioManager();
+      let devices: audio.AudioDeviceDescriptors = [];
+      try {
+        devices = audioMgr.getRoutingManager().getAvailableDevices(audio.DeviceUsage.MEDIA_INPUT_DEVICES);
+      } catch (_err) {
+        try {
+          devices = audioMgr.getSessionManager().getAvailableDevices(audio.DeviceUsage.MEDIA_INPUT_DEVICES);
+        } catch (_innerErr) {
+          return;
+        }
+      }
+      let builtinMic: audio.AudioDeviceDescriptor | undefined = undefined;
+      let hasExternalInput: boolean = false;
+      let hasUnknownUsbHubMic: boolean = false;
+      for (let i: number = 0; i < devices.length; i++) {
+        const dev: audio.AudioDeviceDescriptor = devices[i];
+        const dt: number = dev.deviceType as number;
+        if (dev.deviceType === audio.DeviceType.MIC) {
+          builtinMic = dev;
+        } else {
+          hasExternalInput = true;
+          // USB-C hubs/docks (e.g. Hagibis-2 Usb_arm_mic) often register as
+          // deviceType 1001 / INVALID with an empty 3.5mm jack that outputs pure digital zeros.
+          if (dt >= 1000 || dev.deviceType === audio.DeviceType.INVALID) {
+            hasUnknownUsbHubMic = true;
+          }
+        }
+      }
+      if (builtinMic === undefined || (!hasUnknownUsbHubMic && !(forceSwitch && hasExternalInput))) {
+        return;
+      }
+      let enhancedSelected: boolean = false;
+      try {
+        const enhanceMgr: audio.AudioDeviceEnhanceManager = audioMgr.getDeviceEnhanceManager();
+        if (enhanceMgr.isEnhancedRoutingSupported()) {
+          await enhanceMgr.selectInputDevice(builtinMic);
+          enhancedSelected = true;
+          hilog.info(
+            EXTERNAL_INPUT_LOG_DOMAIN,
+            MIC_ROUTE_LOG_TAG,
+            'selected built-in MIC via DeviceEnhanceManager (force=%{public}d, unknownHub=%{public}d, devices=%{public}d)',
+            forceSwitch ? 1 : 0, hasUnknownUsbHubMic ? 1 : 0, devices.length
+          );
+        }
+      } catch (enhanceErr) {
+        hilog.warn(
+          EXTERNAL_INPUT_LOG_DOMAIN,
+          MIC_ROUTE_LOG_TAG,
+          'DeviceEnhanceManager.selectInputDevice failed: %{public}s',
+          String(enhanceErr)
+        );
+      }
+      try {
+        await audioMgr.getSessionManager().selectMediaInputDevice(builtinMic);
+        hilog.info(
+          EXTERNAL_INPUT_LOG_DOMAIN,
+          MIC_ROUTE_LOG_TAG,
+          'selected built-in MIC via AudioSessionManager (enhanced=%{public}d)',
+          enhancedSelected ? 1 : 0
+        );
+      } catch (sessionErr) {
+        hilog.warn(
+          EXTERNAL_INPUT_LOG_DOMAIN,
+          MIC_ROUTE_LOG_TAG,
+          'AudioSessionManager.selectMediaInputDevice failed: %{public}s',
+          String(sessionErr)
+        );
+      }
+      // AudioSessionManager.selectMediaInputDevice only applies to SOURCE_TYPE_MIC
+      // (not SOURCE_TYPE_VOICE_COMMUNICATION). If DeviceEnhanceManager was not
+      // supported and unmuted capture is still pure digital zero under AEC, switch
+      // this session's capturer to SOURCE_TYPE_MIC so built-in MIC routing takes effect.
+      if (!enhancedSelected && forceSwitch && this.micAecEnabled) {
+        try {
+          native.setMicAecEnabled(false);
+          hilog.info(
+            EXTERNAL_INPUT_LOG_DOMAIN,
+            MIC_ROUTE_LOG_TAG,
+            'switched capturer to SOURCE_TYPE_MIC for built-in MIC fallback'
+          );
+        } catch (_aecErr) {
+          // Guard older native binary.
+        }
+      }
+    } catch (_outerErr) {
+      // Ignore audio routing errors on unsupported OS builds.
     }
   }
 
@@ -3396,6 +3573,7 @@ struct Index {
     this.stopBackgroundKeepAlive();
     this.syncTouchCapture();
     if (shouldReturnHomeOnDisconnect(this.page, false, true, false, false)) {
+      this.releaseExternalInput();
       if (this.page === 'keyboard' || this.page === 'drawing_tablet') {
         this.clearKeyboardReconnectState();
         this.sendReleaseAllAndCancel();
@@ -3485,9 +3663,309 @@ struct Index {
   }
 
   private sendReleaseAllAndCancel(): void {
+    this.releaseExternalInput();
     native.sendInput(KEY_KIND, 0, HID_FLAG_RELEASE_ALL, 0, 0, 0, 0, 0);
     native.sendInput(TP_KIND_CANCEL, 0, TP_FLAG_SURFACE, 0, 0, 0, 0, 0);
     this.keyboardReleaseModifiersToken += 1;
+  }
+
+  private flushExternalInputEvents(events: Array<ExternalWireInputEvent>): void {
+    for (let i: number = 0; i < events.length; i++) {
+      const ev: ExternalWireInputEvent = events[i];
+      try {
+        native.sendInput(ev.kind, ev.pointerId, ev.flags, ev.x, ev.y, ev.dx, ev.dy, ev.keycode);
+      } catch (_err) {
+        // Guard older native binary that may not support MOUSE_KIND yet.
+      }
+    }
+  }
+
+  private releaseExternalInput(): void {
+    const events: Array<ExternalWireInputEvent> = this.externalInput.buildReleaseAll();
+    if (events.length > 0) {
+      this.flushExternalInputEvents(events);
+    }
+  }
+
+  private externalMouseSpeedGain(): number {
+    const ratio: number = normalizeTrackpadSpeed(this.trackpadSpeed) / DEFAULT_TRACKPAD_SPEED;
+    if (!Number.isFinite(ratio)) {
+      return 1.0;
+    }
+    if (ratio < 0.25) {
+      return 0.25;
+    }
+    if (ratio > 3.0) {
+      return 3.0;
+    }
+    return ratio;
+  }
+
+  private canRouteExternalInputForDisplay(): boolean {
+    return this.externalInputEnabled &&
+      this.page === 'display' &&
+      this.link.state === 'connected' &&
+      this.frameReady &&
+      !this.controlsExpanded &&
+      !this.displayKeyboardOpen &&
+      !this.pressureCurveModalOpen;
+  }
+
+  private canRouteExternalInputForKeyboard(): boolean {
+    return this.externalInputEnabled &&
+      this.page === 'keyboard' &&
+      this.link.state === 'connected' &&
+      !this.keyboardModalOpen;
+  }
+
+  private mapArkMouseAction(action: MouseAction): ExternalMouseAction | undefined {
+    if (action === MouseAction.Press) {
+      return 'press';
+    }
+    if (action === MouseAction.Release) {
+      return 'release';
+    }
+    if (action === MouseAction.Move) {
+      return 'move';
+    }
+    if (action === MouseAction.Hover) {
+      return 'hover';
+    }
+    if (action === MouseAction.CANCEL) {
+      return 'cancel';
+    }
+    return undefined;
+  }
+
+  private mapArkMouseButton(button: MouseButton): number {
+    if (button === MouseButton.Left) {
+      return 1;
+    }
+    if (button === MouseButton.Right) {
+      return 2;
+    }
+    if (button === MouseButton.Middle) {
+      return 4;
+    }
+    if (button === MouseButton.Back) {
+      return 8;
+    }
+    if (button === MouseButton.Forward) {
+      return 16;
+    }
+    return 0;
+  }
+
+  private clearExternalFocusTimer(): void {
+    if (this.externalFocusTimer >= 0) {
+      clearTimeout(this.externalFocusTimer);
+      this.externalFocusTimer = -1;
+    }
+  }
+
+  private focusExternalInputHostNow(): void {
+    if (this.isDisappeared || (this.page !== 'display' && this.page !== 'keyboard')) {
+      return;
+    }
+    try {
+      this.getUIContext().getFocusController().requestFocus(EXTERNAL_INPUT_HOST_ID);
+    } catch (_err) {
+      // Ignore when UIContext or focus host is not mounted yet.
+    }
+  }
+
+  private requestExternalInputFocus(): void {
+    if (this.isDisappeared) {
+      return;
+    }
+    if (this.page !== 'display' && this.page !== 'keyboard') {
+      return;
+    }
+    this.focusExternalInputHostNow();
+    this.clearExternalFocusTimer();
+    this.externalFocusTimer = setTimeout(() => {
+      this.externalFocusTimer = -1;
+      this.focusExternalInputHostNow();
+    }, 60);
+  }
+
+  private externalScrollSpeedGain(): number {
+    const ratio: number = normalizeTrackpadScrollSpeed(this.trackpadScrollSpeed) / DEFAULT_TRACKPAD_SCROLL_SPEED;
+    if (!Number.isFinite(ratio)) {
+      return 1.0;
+    }
+    if (ratio < 0.25) {
+      return 0.25;
+    }
+    if (ratio > 3.0) {
+      return 3.0;
+    }
+    return ratio;
+  }
+
+  private handleExternalKeyEvent(event: KeyEvent, forDisplay: boolean): boolean {
+    const allowed: boolean = forDisplay
+      ? this.canRouteExternalInputForDisplay()
+      : this.canRouteExternalInputForKeyboard();
+    if (!allowed) {
+      return false;
+    }
+    const tickToken: string = `${event.keyCode}:${event.type}`;
+    if (this.lastExternalKeyTickToken === tickToken) {
+      return true;
+    }
+    const isDown: boolean = event.type === KeyType.Down;
+    const isRepeat: boolean = isDown && this.externalInput.isKeyCodePressed(event.keyCode);
+    const wire: ExternalWireInputEvent | undefined = this.externalInput.handleKeyEvent(
+      event.keyCode,
+      isDown,
+      isRepeat,
+      this.externalKeyboardSwapCtrlCmd
+    );
+    if (wire === undefined) {
+      return false;
+    }
+    this.lastExternalKeyTickToken = tickToken;
+    Promise.resolve().then(() => {
+      if (this.lastExternalKeyTickToken === tickToken) {
+        this.lastExternalKeyTickToken = '';
+      }
+    });
+    if (this.externalInputLogBudget > 0) {
+      this.externalInputLogBudget -= 1;
+      hilog.info(
+        EXTERNAL_INPUT_LOG_DOMAIN,
+        EXTERNAL_INPUT_LOG_TAG,
+        'ext key page=%{public}s keyCode=%{public}d down=%{public}d hid=0x%{public}x flags=0x%{public}x',
+        this.page, event.keyCode, isDown ? 1 : 0, wire.keycode, wire.flags
+      );
+    }
+    this.flushExternalInputEvents([wire]);
+    return true;
+  }
+
+  private handleRootExternalKeyEvent(event: KeyEvent): boolean {
+    if (this.page === 'display') {
+      return this.handleExternalKeyEvent(event, true);
+    }
+    if (this.page === 'keyboard') {
+      return this.handleExternalKeyEvent(event, false);
+    }
+    return false;
+  }
+
+  private handleExternalMouseEvent(event: MouseEvent, forDisplay: boolean): void {
+    if (isStylusSourceTool(event.sourceTool)) {
+      return;
+    }
+    const allowed: boolean = forDisplay
+      ? this.canRouteExternalInputForDisplay()
+      : this.canRouteExternalInputForKeyboard();
+    if (!allowed) {
+      return;
+    }
+    const mappedAction: ExternalMouseAction | undefined = this.mapArkMouseAction(event.action);
+    if (mappedAction === undefined) {
+      return;
+    }
+    if (mappedAction === 'press') {
+      this.focusExternalInputHostNow();
+    }
+    if (Number.isFinite(event.x) && Number.isFinite(event.y)) {
+      this.lastExternalMouseX = event.x;
+      this.lastExternalMouseY = event.y;
+      this.hasLastExternalMousePos = true;
+    }
+    const vp: DisplayViewport = this.currentDisplayViewport();
+    const viewW: number = forDisplay ? vp.widthVp : this.windowWidthVp;
+    const viewH: number = forDisplay ? vp.heightVp : this.windowHeightVp;
+    const relativeMode: boolean = forDisplay ? this.externalMouseRelativeMode : true;
+    const events: Array<ExternalWireInputEvent> = this.externalInput.handleMouseEvent(
+      mappedAction,
+      this.mapArkMouseButton(event.button),
+      event.x,
+      event.y,
+      viewW,
+      viewH,
+      relativeMode,
+      false,
+      this.externalMouseSpeedGain()
+    );
+    if (events.length > 0) {
+      this.flushExternalInputEvents(events);
+    }
+  }
+
+  private handleExternalAxisEvent(
+    event: AxisEvent,
+    forDisplay: boolean,
+    fromRoot: boolean = false
+  ): void {
+    const allowed: boolean = forDisplay
+      ? this.canRouteExternalInputForDisplay()
+      : this.canRouteExternalInputForKeyboard();
+    if (!allowed) {
+      return;
+    }
+    if (event.action === AxisAction.END || event.action === AxisAction.CANCEL) {
+      return;
+    }
+    const rawDy: number = event.getVerticalAxisValue();
+    const rawDx: number = event.getHorizontalAxisValue();
+    if (rawDx === 0 && rawDy === 0) {
+      return;
+    }
+
+    const vp: DisplayViewport = this.currentDisplayViewport();
+    const viewW: number = forDisplay ? vp.widthVp : this.windowWidthVp;
+    const viewH: number = forDisplay ? vp.heightVp : this.windowHeightVp;
+    let localX: number = (forDisplay && fromRoot) ? (event.x - vp.leftVp) : event.x;
+    let localY: number = (forDisplay && fromRoot) ? (event.y - vp.topVp) : event.y;
+    if (forDisplay && this.hasLastExternalMousePos &&
+      (!Number.isFinite(localX) || !Number.isFinite(localY) || (localX <= 0 && localY <= 0))) {
+      localX = this.lastExternalMouseX;
+      localY = this.lastExternalMouseY;
+    }
+    const relativeMode: boolean = forDisplay ? this.externalMouseRelativeMode : true;
+    const scrollGain: number = this.externalScrollSpeedGain();
+    const isDiscreteWheel: boolean = event.sourceTool === SourceTool.MOUSE;
+    // OpenHarmony AxisEvent reports positive vertical values when scrolling down
+    // (content moving up), whereas DeskMate wire scroll matches macOS/Windows/Android
+    // where negative dy scrolls down and positive dy scrolls up.
+    const wireDx: number = isDiscreteWheel ? (-rawDx / 5.0) * scrollGain : (-rawDx * scrollGain);
+    const wireDy: number = isDiscreteWheel ? (-rawDy / 5.0) * scrollGain : (-rawDy * scrollGain);
+    const wire: ExternalWireInputEvent | undefined = this.externalInput.handleScrollEvent(
+      wireDx,
+      wireDy,
+      localX,
+      localY,
+      viewW,
+      viewH,
+      relativeMode,
+      false,
+      false,
+      !isDiscreteWheel
+    );
+    if (wire !== undefined) {
+      if (this.externalInputLogBudget > 0) {
+        this.externalInputLogBudget -= 1;
+        hilog.info(
+          EXTERNAL_INPUT_LOG_DOMAIN,
+          EXTERNAL_INPUT_LOG_TAG,
+          'ext axis page=%{public}s action=%{public}d tool=%{public}d raw=(%{public}.2f,%{public}.2f) wire=(%{public}.2f,%{public}.2f) smooth=%{public}d',
+          this.page, event.action, event.sourceTool, rawDx, rawDy, wire.dx, wire.dy, isDiscreteWheel ? 0 : 1
+        );
+      }
+      this.flushExternalInputEvents([wire]);
+    }
+  }
+
+  private handleRootExternalAxisEvent(event: AxisEvent): void {
+    if (this.page === 'display') {
+      this.handleExternalAxisEvent(event, true, true);
+    } else if (this.page === 'keyboard') {
+      this.handleExternalAxisEvent(event, false, true);
+    }
   }
 
   private clearKeyboardReconnectState(): void {
@@ -4124,6 +4602,9 @@ struct Index {
     if (this.page === 'drawing_tablet' && page !== 'drawing_tablet') {
       this.drawingTabletHideToken += 1;
     }
+    if (this.page !== page) {
+      this.releaseExternalInput();
+    }
     if (page !== 'display') {
       this.closeDisplayKeyboard(true);
       this.clearAutoRotateTimer();
@@ -4150,6 +4631,11 @@ struct Index {
     }
     if (page === 'display') {
       this.refreshBatteryLevel(true);
+    }
+    if (page === 'display' || page === 'keyboard') {
+      this.requestExternalInputFocus();
+    } else {
+      this.clearExternalFocusTimer();
     }
     this.syncTouchCapture();
     this.syncWindowPresentation();
@@ -4762,6 +5248,9 @@ struct Index {
           trackpadScrollSpeed: normalizeTrackpadScrollSpeed(this.trackpadScrollSpeed),
           threeFingerGestureEnabled: this.threeFingerGestureEnabled,
           fourFingerMissionControlEnabled: this.fourFingerMissionControlEnabled,
+          externalInputEnabled: this.externalInputEnabled,
+          externalMouseRelativeMode: this.externalMouseRelativeMode,
+          externalKeyboardSwapCtrlCmd: this.externalKeyboardSwapCtrlCmd,
           pressureCurveConfig: this.pressureCurveConfig,
           canvasGesturesEnabled: this.canvasGesturesEnabled,
           canvasGestureActivation: normalizeCanvasGestureActivationMode(this.canvasGestureActivationRaw),
@@ -4821,6 +5310,19 @@ struct Index {
           },
           onToggleKeyboardHaptics: (enabled: boolean) => {
             this.keyboardHaptics = enabled;
+          },
+          onToggleExternalInput: (enabled: boolean) => {
+            this.externalInputEnabled = enabled;
+            if (!enabled) {
+              this.releaseExternalInput();
+            }
+          },
+          onToggleExternalMouseRelative: (enabled: boolean) => {
+            this.externalMouseRelativeMode = enabled;
+            this.externalInput.resetPointerAnchor();
+          },
+          onToggleExternalKeyboardSwapCtrlCmd: (enabled: boolean) => {
+            this.externalKeyboardSwapCtrlCmd = enabled;
           },
           onSelectTrackpadSpeed: (speed: number) => {
             this.trackpadSpeed = normalizeTrackpadSpeed(speed);
@@ -5048,9 +5550,23 @@ struct Index {
           })
           .backgroundColor(Color.Transparent)
           .hitTestBehavior(HitTestMode.Transparent)
+          .focusable(true)
+          .defaultFocus(true)
           .zIndex(1)
+          .onKeyEvent((event: KeyEvent): boolean => {
+            return this.handleExternalKeyEvent(event, true);
+          })
+          .onMouse((event: MouseEvent) => {
+            this.handleExternalMouseEvent(event, true);
+          })
+          .onAxisEvent((event: AxisEvent) => {
+            this.handleExternalAxisEvent(event, true);
+          })
           .onTouch((event: TouchEvent) => {
             if (this.page !== 'display' || this.link.state !== 'connected' || !this.frameReady) {
+              return;
+            }
+            if (event.sourceTool === SourceTool.MOUSE) {
               return;
             }
             if (isStylusSourceTool(event.sourceTool)) {
@@ -5154,7 +5670,8 @@ struct Index {
           .height('100%')
           .zIndex(2)
       } else if (this.page === 'keyboard') {
-        KeyboardTrackpadView({
+        Stack() {
+          KeyboardTrackpadView({
           isPhone: this.isPhone,
           hostName: this.activeHostIdentity().name,
           hostOs: this.activeHostIdentity().os,
@@ -5216,6 +5733,11 @@ struct Index {
           },
           onModalOpenChanged: (open: boolean) => {
             this.keyboardModalOpen = open;
+            if (open) {
+              this.releaseExternalInput();
+            } else {
+              this.requestExternalInputFocus();
+            }
           },
           onReturnHome: () => this.exitKeyboardToHome(),
           onSwitchToDisplay: () => this.switchKeyboardToDisplayMode(),
@@ -5231,7 +5753,21 @@ struct Index {
         })
           .width('100%')
           .height('100%')
-          .zIndex(2)
+        }
+        .width('100%')
+        .height('100%')
+        .focusable(true)
+        .defaultFocus(true)
+        .onKeyEvent((event: KeyEvent): boolean => {
+          return this.handleExternalKeyEvent(event, false);
+        })
+        .onMouse((event: MouseEvent) => {
+          this.handleExternalMouseEvent(event, false);
+        })
+        .onAxisEvent((event: AxisEvent) => {
+          this.handleExternalAxisEvent(event, false);
+        })
+        .zIndex(2)
       } else if (this.page !== 'display') {
         this.shell()
         if (this.pressureCurveModalOpen) {
@@ -5385,8 +5921,14 @@ struct Index {
             this.hudPrimaryActionsJson = json;
           },
           onToggleControls: () => {
+            const nextExpanded: boolean = !this.controlsExpanded;
+            if (nextExpanded) {
+              this.releaseExternalInput();
+            } else {
+              this.requestExternalInputFocus();
+            }
             this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.28, 1.0), () => {
-              this.controlsExpanded = !this.controlsExpanded;
+              this.controlsExpanded = nextExpanded;
             });
           }
         })
@@ -5406,6 +5948,7 @@ struct Index {
             padBottom: Math.max(10, this.currentDisplayViewport().safeBottomVp + 8),
             onClose: () => {
               this.closeDisplayKeyboard(true);
+              this.requestExternalInputFocus();
             }
           })
         }
@@ -5440,8 +5983,24 @@ struct Index {
         }
       }
     }
+    .id(EXTERNAL_INPUT_HOST_ID)
     .width('100%')
     .height('100%')
     .backgroundColor('#000000')
+    .focusable(true)
+    .defaultFocus(true)
+    .focusOnTouch(true)
+    .onKeyPreIme((event: KeyEvent): boolean => {
+      return this.handleRootExternalKeyEvent(event);
+    })
+    .onKeyEventDispatch((event: KeyEvent): boolean => {
+      return this.handleRootExternalKeyEvent(event);
+    })
+    .onKeyEvent((event: KeyEvent): boolean => {
+      return this.handleRootExternalKeyEvent(event);
+    })
+    .onAxisEvent((event: AxisEvent) => {
+      this.handleRootExternalAxisEvent(event);
+    })
   }
 }

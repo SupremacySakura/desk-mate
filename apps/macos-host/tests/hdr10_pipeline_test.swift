@@ -2058,6 +2058,129 @@ private func testBoundedTeardownAndFirstFrameWatchdog() {
         "P010 stall message must carry p010StallPrefix so AppController latches NV12 fallback"
     )
 
+    // Fast P010 stall watchdog policy.
+    expect(
+        FirstFrameWatchdogPolicy.initialTimeoutSeconds(pixelFormat: .p010) == FirstFrameWatchdogPolicy.p010FastTimeoutSeconds,
+        "P010 initial watchdog timeout must use fast 1.0s check"
+    )
+    expect(
+        FirstFrameWatchdogPolicy.initialTimeoutSeconds(pixelFormat: .nv12) == FirstFrameWatchdogPolicy.defaultTimeoutSeconds,
+        "NV12 initial watchdog timeout must keep default 3.5s"
+    )
+    expect(
+        FirstFrameWatchdogPolicy.initialTimeoutSeconds(pixelFormat: .p010, fullTimeoutSeconds: 0.2) == 0.2,
+        "P010 watchdog must not extend explicit shorter timeouts"
+    )
+    expect(
+        FirstFrameWatchdogPolicy.evaluateCheck(
+            framesReceived: 20,
+            framesEncoded: 0,
+            pixelFormat: .p010,
+            elapsedSeconds: 1.0
+        ) == .fail(.encoderStalled(shouldFallbackToNV12: true)),
+        "P010 with >=20 captured frames and 0 encoded at 1.0s must immediately fail with P010 fallback"
+    )
+    expect(
+        FirstFrameWatchdogPolicy.evaluateCheck(
+            framesReceived: 19,
+            framesEncoded: 0,
+            pixelFormat: .p010,
+            elapsedSeconds: 1.0
+        ) == .rearm(remainingSeconds: 2.5),
+        "P010 with <20 captured frames at 1.0s must re-arm for remaining 2.5s"
+    )
+    expect(
+        FirstFrameWatchdogPolicy.evaluateCheck(
+            framesReceived: 0,
+            framesEncoded: 0,
+            pixelFormat: .p010,
+            elapsedSeconds: 1.0
+        ) == .rearm(remainingSeconds: 2.5),
+        "P010 with 0 captured frames at 1.0s must re-arm instead of falsely blaming P010"
+    )
+    expect(
+        FirstFrameWatchdogPolicy.evaluateCheck(
+            framesReceived: 0,
+            framesEncoded: 0,
+            pixelFormat: .p010,
+            elapsedSeconds: 3.5
+        ) == .fail(.screenCaptureStalled),
+        "P010 with 0 captured frames at 3.5s must classify as screenCaptureStalled"
+    )
+    expect(
+        FirstFrameWatchdogPolicy.evaluateCheck(
+            framesReceived: 5,
+            framesEncoded: 0,
+            pixelFormat: .p010,
+            elapsedSeconds: 3.5
+        ) == .fail(.encoderStalled(shouldFallbackToNV12: true)),
+        "P010 with 5 captured frames and 0 encoded at 3.5s must trigger P010 fallback"
+    )
+    expect(
+        FirstFrameWatchdogPolicy.evaluateCheck(
+            framesReceived: 25,
+            framesEncoded: 0,
+            pixelFormat: .nv12,
+            elapsedSeconds: 1.0
+        ) == .rearm(remainingSeconds: 2.5),
+        "NV12 must not trigger fast P010 stall at 1.0s"
+    )
+    expect(
+        FirstFrameWatchdogPolicy.evaluateCheck(
+            framesReceived: 25,
+            framesEncoded: 0,
+            pixelFormat: .nv12,
+            elapsedSeconds: 3.5
+        ) == .fail(.encoderStalled(shouldFallbackToNV12: false)),
+        "NV12 at 3.5s with 0 encoded frames must fail without P010 fallback"
+    )
+    expect(
+        FirstFrameWatchdogPolicy.evaluateCheck(
+            framesReceived: 30,
+            framesEncoded: 1,
+            pixelFormat: .p010,
+            elapsedSeconds: 1.0
+        ) == .cancel,
+        "Any encoded frame must cancel watchdog"
+    )
+
+    // Fast recovery delay for P010 stalls vs normal backoff.
+    expect(
+        FirstFrameWatchdogPolicy.recoveryDelaySeconds(
+            reason: "\(FirstFrameWatchdogPolicy.p010StallPrefix) stalled",
+            attempt: 1
+        ) == 0.05,
+        "P010 stall recovery delay must be 0.05s"
+    )
+    expect(
+        FirstFrameWatchdogPolicy.recoveryDelaySeconds(
+            reason: "\(FirstFrameWatchdogPolicy.captureStallPrefix) stalled",
+            attempt: 1
+        ) == 0.5,
+        "General attempt #1 recovery delay must remain 0.5s"
+    )
+    expect(
+        FirstFrameWatchdogPolicy.recoveryDelaySeconds(
+            reason: "\(FirstFrameWatchdogPolicy.encoderStallPrefix) stalled",
+            attempt: 2
+        ) == 1.0,
+        "General attempt #2 recovery delay must remain 1.0s"
+    )
+    expect(
+        FirstFrameWatchdogPolicy.recoveryDelaySeconds(
+            reason: "other",
+            attempt: 3
+        ) == 2.0,
+        "General attempt #3 recovery delay must remain 2.0s"
+    )
+    expect(
+        FirstFrameWatchdogPolicy.recoveryDelaySeconds(
+            reason: "other",
+            attempt: 4
+        ) == 3.0,
+        "General attempt #4 recovery delay must remain 3.0s"
+    )
+
     print("PASS BoundedTeardownPolicy and FirstFrameWatchdogPolicy checks")
 }
 

@@ -352,18 +352,18 @@ Input body 固定为 28 字节，全部显式小端（包头 32 字节的 `Heade
 
 | 偏移 | 字段 | 编码 |
 | ---: | --- | --- |
-| 0 | `kind` | `uint8`，`TOUCH_DOWN=1`、`TOUCH_MOVE=2`、`TOUCH_UP=3`、`TOUCH_CANCEL=4`、`SCROLL=5`、`KEY=6` |
-| 1 | `pointer_id` | `uint8` |
-| 2 | `flags` | `uint16`；触控共用：`0x0001` 主键按下、`0x0002` 多指帧、`0x0004` 帧提交、`0x0008` 独立触控板表面、`0x0010` 触控板实体按压、`0x0020` 画布原生触控手势透传（`kInputFlagCanvasTouch`，与 `0x0F00` 互不冲突）、`0x0F00` 触点数掩码；`KEY` 事件专属：`0x0001` KeyDown、`0x0002` KeyRepeat、`0x0004` Consumer Page (0x0C)、`0x0008` ReleaseAll、`0x00F0` 修饰键快照（Shift/Ctrl/Alt/Meta） |
+| 0 | `kind` | `uint8`，`TOUCH_DOWN=1`、`TOUCH_MOVE=2`、`TOUCH_UP=3`、`TOUCH_CANCEL=4`、`SCROLL=5`、`KEY=6`、`MOUSE=8` |
+| 1 | `pointer_id` | `uint8`（`MOUSE=8` 时作为动作类型：`1=Move`、`2=ButtonDown`、`3=ButtonUp`、`4=Scroll`、`5=ReleaseAll`） |
+| 2 | `flags` | `uint16`；触控共用：`0x0001` 主键按下、`0x0002` 多指帧、`0x0004` 帧提交、`0x0008` 独立触控板表面、`0x0010` 触控板实体按压、`0x0020` 画布原生触控手势透传（`kInputFlagCanvasTouch`，与 `0x0F00` 互不冲突）、`0x0F00` 触点数掩码；`KEY` 事件专属：`0x0001` KeyDown、`0x0002` KeyRepeat、`0x0004` Consumer Page (0x0C)、`0x0008` ReleaseAll、`0x00F0` 修饰键快照（Shift/Ctrl/Alt/Meta）；`MOUSE` 事件专属：`0x0001` 相对位移（使用 `dx`/`dy`）、`0x0002` 携带有效归一化坐标（`ButtonDown`/`ButtonUp`/`Scroll` 先定位）、`0x0004` 平滑像素滚动（未置位时为离散滚轮格数）、`0x0010` 映射至主屏（无视频模式兜底） |
 | 4 | `x` | `float32`，副屏或触控板区域归一化坐标 `0..1` |
 | 8 | `y` | `float32`，副屏或触控板区域归一化坐标 `0..1` |
-| 12 | `dx` | `float32`，滚动增量（或触控板宽高比等元信息） |
-| 16 | `dy` | `float32`，滚动增量 |
-| 20 | `keycode` | `uint32`，仅 `KEY` 使用；统一采用 USB HID Usage ID（Page `0x07` / Consumer Page `0x0C`）；含用于无冲突自定义听写热键的 `F13–F20`（`0x68..0x6F`）以及 `Fn (0xFF)`、`Right Ctrl (0xE4)`、`Right Option/Alt (0xE6)`、`Right Cmd/Win (0xE7)`；常规按键非零，置位 `ReleaseAll (0x0008)` 时允许为 0 |
+| 12 | `dx` | `float32`，滚动增量、`MOUSE` 相对水平位移（或触控板宽高比等元信息） |
+| 16 | `dy` | `float32`，滚动增量或 `MOUSE` 相对垂直位移 |
+| 20 | `keycode` | `uint32`：`KEY` 采用 USB HID Usage ID（Page `0x07` / Consumer Page `0x0C`，含 `F13–F20`、`Fn (0xFF)` 与右侧修饰键，置位 `ReleaseAll (0x0008)` 时允许为 0）；`MOUSE` 在 `ButtonDown`/`ButtonUp` 承载按键编号（`1=左键`、`2=右键`、`3=中键`、`4=后退`、`5=前进`），在 `Move` 承载当前按住的按键位掩码（`bit0..4`）供主机区分悬停与拖拽 |
 | 24 | reserved | `uint32`，必须为 0 |
 
 `x`/`y`/`dx`/`dy` 必须为有限值；保留位非零、长度不符或未知 `kind` 会被丢弃而不
-终止 Session。当置位 `kInputFlagTrackpadSurface = 0x0008` 时，触点帧路由至独立触控板手势/物理引擎，不走副屏绝对屏幕触控映射。
+终止 Session（旧版不识别 `kind=8` 的主控端会安全静默丢弃而不影响会话）。`HostSession` 输入队列溢出淘汰时对 `MOUSE` `ButtonUp`/`ReleaseAll` 施加与 `KeyUp`/`ReleaseAll` 相同的释放保护，并在按键态丢失时补发 `Mouse ReleaseAll` 防卡键。当置位 `kInputFlagTrackpadSurface = 0x0008` 时，触点帧路由至独立触控板手势/物理引擎，不走副屏绝对屏幕触控映射。在 `Reconfiguring` / 重配等待首帧 IDR 期间切入无视频工作模式（`KeyboardTrackpad`/`DrawingTablet`/`InputShare`）时，双端安全取消待完成视频重配并立即恢复 `Streaming`，避免无采集帧时的长时间卡顿。
 
 当 `Input` 首字节 `kind = 7`（`InputKind::Pen`）时，载荷采用独立的 **32 字节**显式小端 `PenInputEvent` 格式，承载手写笔悬停、压感、倾角与橡皮擦状态：
 

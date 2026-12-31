@@ -297,11 +297,68 @@ enum FirstFrameWatchdogVerdict: Equatable {
     case encoderStalled(shouldFallbackToNV12: Bool)
 }
 
+enum FirstFrameWatchdogCheckAction: Equatable {
+    case cancel
+    case rearm(remainingSeconds: TimeInterval)
+    case fail(FirstFrameWatchdogVerdict)
+}
+
 enum FirstFrameWatchdogPolicy {
     static let defaultTimeoutSeconds: TimeInterval = 3.5
+    static let p010FastTimeoutSeconds: TimeInterval = 1.0
+    static let p010MinReceivedFrames: Int = 20
+    static let p010FastRecoveryDelaySeconds: TimeInterval = 0.05
     static let p010StallPrefix = "FIRST_FRAME_WATCHDOG_P010_STALL:"
     static let captureStallPrefix = "FIRST_FRAME_WATCHDOG_CAPTURE_STALL:"
     static let encoderStallPrefix = "FIRST_FRAME_WATCHDOG_ENCODE_STALL:"
+
+    static func initialTimeoutSeconds(
+        pixelFormat: StreamPixelFormat,
+        fullTimeoutSeconds: TimeInterval = defaultTimeoutSeconds
+    ) -> TimeInterval {
+        if pixelFormat == .p010 && fullTimeoutSeconds > p010FastTimeoutSeconds {
+            return p010FastTimeoutSeconds
+        }
+        return fullTimeoutSeconds
+    }
+
+    static func evaluateCheck(
+        framesReceived: Int,
+        framesEncoded: Int,
+        pixelFormat: StreamPixelFormat,
+        elapsedSeconds: TimeInterval,
+        fullTimeoutSeconds: TimeInterval = defaultTimeoutSeconds,
+        minP010ReceivedFrames: Int = p010MinReceivedFrames
+    ) -> FirstFrameWatchdogCheckAction {
+        if framesEncoded > 0 {
+            return .cancel
+        }
+        let remaining = fullTimeoutSeconds - elapsedSeconds
+        if remaining > 0.001 {
+            if pixelFormat == .p010 && framesReceived >= minP010ReceivedFrames {
+                return .fail(.encoderStalled(shouldFallbackToNV12: true))
+            }
+            return .rearm(remainingSeconds: remaining)
+        }
+        let verdict = evaluate(
+            framesReceived: framesReceived,
+            framesEncoded: framesEncoded,
+            pixelFormat: pixelFormat
+        )
+        return .fail(verdict)
+    }
+
+    static func recoveryDelaySeconds(reason: String, attempt: Int) -> TimeInterval {
+        if reason.hasPrefix(p010StallPrefix) {
+            return p010FastRecoveryDelaySeconds
+        }
+        switch attempt {
+        case 1: return 0.5
+        case 2: return 1.0
+        case 3: return 2.0
+        default: return 3.0
+        }
+    }
 
     static func evaluate(
         framesReceived: Int,
@@ -640,7 +697,24 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     private func startFirstFrameWatchdog(
         timeoutSeconds: TimeInterval = FirstFrameWatchdogPolicy.defaultTimeoutSeconds
     ) {
-        let delayNs = max(100_000_000, Int((timeoutSeconds * 1_000_000_000.0).rounded()))
+        let pixelFormat = locked { resolvedColorConfig.pixelFormat }
+        let initialDelay = FirstFrameWatchdogPolicy.initialTimeoutSeconds(
+            pixelFormat: pixelFormat,
+            fullTimeoutSeconds: timeoutSeconds
+        )
+        scheduleFirstFrameWatchdogStep(
+            delaySeconds: initialDelay,
+            elapsedSeconds: initialDelay,
+            fullTimeoutSeconds: timeoutSeconds
+        )
+    }
+
+    private func scheduleFirstFrameWatchdogStep(
+        delaySeconds: TimeInterval,
+        elapsedSeconds: TimeInterval,
+        fullTimeoutSeconds: TimeInterval
+    ) {
+        let delayNs = max(100_000_000, Int((delaySeconds * 1_000_000_000.0).rounded()))
         // Create, configure, install, and resume the DispatchSourceTimer under the
         // same lock so no concurrent cancel/stop/deinit can ever release a
         // suspended DispatchSource (which triggers libdispatch SIGTRAP).
@@ -654,7 +728,11 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             newTimer.schedule(deadline: .now() + .nanoseconds(delayNs))
             newTimer.setEventHandler { [weak self, weak newTimer] in
                 guard let self, let fired = newTimer else { return }
-                self.handleFirstFrameWatchdogFired(timer: fired, timeoutSeconds: timeoutSeconds)
+                self.handleFirstFrameWatchdogFired(
+                    timer: fired,
+                    elapsedSeconds: elapsedSeconds,
+                    fullTimeoutSeconds: fullTimeoutSeconds
+                )
             }
             firstFrameWatchdogTimer = newTimer
             newTimer.resume()
@@ -665,7 +743,8 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func handleFirstFrameWatchdogFired(
         timer: DispatchSourceTimer,
-        timeoutSeconds: TimeInterval
+        elapsedSeconds: TimeInterval,
+        fullTimeoutSeconds: TimeInterval
     ) {
         let snapshot = locked { () -> (Int, VideoEncoderCore?, ResolvedStreamColorConfig)? in
             guard firstFrameWatchdogTimer === timer else { return nil }
@@ -675,22 +754,34 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         guard let (received, activeEncoder, colorConfig) = snapshot else { return }
         let encoded = activeEncoder?.encodedFrameCount ?? 0
-        let verdict = FirstFrameWatchdogPolicy.evaluate(
+        switch FirstFrameWatchdogPolicy.evaluateCheck(
             framesReceived: received,
             framesEncoded: encoded,
-            pixelFormat: colorConfig.pixelFormat
-        )
-        guard let message = FirstFrameWatchdogPolicy.failureMessage(
-            verdict: verdict,
-            displayID: displayID,
-            framesReceived: received,
-            timeoutSeconds: timeoutSeconds,
-            pixelFormatLabel: colorConfig.diagnosticLabel
-        ) else {
+            pixelFormat: colorConfig.pixelFormat,
+            elapsedSeconds: elapsedSeconds,
+            fullTimeoutSeconds: fullTimeoutSeconds
+        ) {
+        case .cancel:
             return
+        case .rearm(let remainingSeconds):
+            scheduleFirstFrameWatchdogStep(
+                delaySeconds: remainingSeconds,
+                elapsedSeconds: fullTimeoutSeconds,
+                fullTimeoutSeconds: fullTimeoutSeconds
+            )
+        case .fail(let verdict):
+            guard let message = FirstFrameWatchdogPolicy.failureMessage(
+                verdict: verdict,
+                displayID: displayID,
+                framesReceived: received,
+                timeoutSeconds: elapsedSeconds,
+                pixelFormatLabel: colorConfig.diagnosticLabel
+            ) else {
+                return
+            }
+            NSLog("DeskMate: %@", message)
+            recordFailure(message, recoverable: true)
         }
-        NSLog("DeskMate: %@", message)
-        recordFailure(message, recoverable: true)
     }
 
     func didTriggerRuntimeMain10Fallback() -> Bool {

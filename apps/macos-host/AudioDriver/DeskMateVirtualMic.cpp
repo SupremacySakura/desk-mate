@@ -3,6 +3,7 @@
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach/mach_time.h>
+#include <os/log.h>
 
 #include <atomic>
 #include <cmath>
@@ -105,13 +106,34 @@ ULONG dm_Release(void*) {
   return prev > 0U ? (prev - 1U) : 0U;
 }
 
+void ensure_driver_shm_open_locked(const char* stage) {
+  if (g_state.shm.is_open()) {
+    if (g_state.shm.matches_path_inode()) {
+      return;
+    }
+    g_state.shm.close();
+  }
+  if (g_state.shm.open(false, nullptr, std::nullopt, true,
+                       /*non_blocking_lock=*/true)) {
+    os_log_info(OS_LOG_DEFAULT,
+                "DeskMateVirtualMic [%s]: opened shm %{public}s",
+                stage, deskmate::macos_mic::kMicShmPath);
+  } else {
+    os_log_error(
+        OS_LOG_DEFAULT,
+        "DeskMateVirtualMic [%s]: shm.open(%{public}s) failed err=%{public}s errno=%d",
+        stage, deskmate::macos_mic::kMicShmPath,
+        deskmate::macos_mic::shm_open_error_name(g_state.shm.last_error()),
+        g_state.shm.last_errno());
+  }
+}
+
 OSStatus dm_Initialize(AudioServerPlugInDriverRef,
                        AudioServerPlugInHostRef inHost) {
   ensure_timebase_initialized();
   std::lock_guard lock(g_state.mutex);
   g_state.host = inHost;
-  (void)g_state.shm.open(false, nullptr, std::nullopt, true,
-                         /*non_blocking_lock=*/true);
+  ensure_driver_shm_open_locked("initialize");
   return kAudioHardwareNoError;
 }
 
@@ -868,8 +890,7 @@ OSStatus dm_StartIO(AudioServerPlugInDriverRef, AudioObjectID inDeviceObjectID,
   ensure_timebase_initialized();
   std::lock_guard lock(g_state.mutex);
   if (g_state.io_running_count == 0U) {
-    (void)g_state.shm.open(false, nullptr, std::nullopt, true,
-                           /*non_blocking_lock=*/true);
+    ensure_driver_shm_open_locked("start_io");
     g_state.anchor_host_time.store(mach_absolute_time(),
                                    std::memory_order_release);
     g_state.number_time_stamps = 0ULL;

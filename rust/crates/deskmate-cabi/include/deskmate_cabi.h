@@ -128,6 +128,25 @@ typedef struct DmInputEvent {
   uint64_t timestamp_us;
 } DmInputEvent;
 
+#define DM_INPUT_KIND_MOUSE 8
+
+#define DM_MOUSE_ACTION_MOVE 1
+#define DM_MOUSE_ACTION_BUTTON_DOWN 2
+#define DM_MOUSE_ACTION_BUTTON_UP 3
+#define DM_MOUSE_ACTION_SCROLL 4
+#define DM_MOUSE_ACTION_RELEASE_ALL 5
+
+#define DM_MOUSE_BUTTON_LEFT 1
+#define DM_MOUSE_BUTTON_RIGHT 2
+#define DM_MOUSE_BUTTON_MIDDLE 3
+#define DM_MOUSE_BUTTON_BACK 4
+#define DM_MOUSE_BUTTON_FORWARD 5
+
+#define DM_MOUSE_FLAG_RELATIVE 0x0001
+#define DM_MOUSE_FLAG_HAS_POSITION 0x0002
+#define DM_MOUSE_FLAG_SMOOTH_SCROLL 0x0004
+#define DM_MOUSE_FLAG_PRIMARY_SCREEN 0x0010
+
 typedef struct DmPenInputEvent {
   uint8_t phase;
   uint16_t flags;

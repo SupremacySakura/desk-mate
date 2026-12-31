@@ -953,7 +953,7 @@ export const SETTINGS_SEARCH_CATALOG: Array<SettingsSearchItem> = [
   makeSearchItem(
     'input_keyboard_trackpad', SettingsGroupId.INPUT, '键盘与触控板', '键盘与触控板',
     'global_default', 'immediate', '无需额外权限', ['键盘与触控板', '无线触控板', '触控板', '鼠标', '指针',
-    '滚动', '手势', '三指', '四指'], 'touch',
+    '滚动', '手势', '三指', '四指', '外接键盘', '外接鼠标', '相对位移', 'ctrl', 'cmd', '互换'], 'touch',
   ),
   makeSearchItem(
     'input_drawing_stylus', SettingsGroupId.INPUT, '数位板与手写笔', '数位板与手写笔',

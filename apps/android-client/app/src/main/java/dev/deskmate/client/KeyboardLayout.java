@@ -31,6 +31,24 @@ final class KeyboardLayout {
     static final int TP_KIND_UP = 3;
     static final int TP_KIND_CANCEL = 4;
     static final int KEY_KIND = 6;
+    static final int MOUSE_KIND = 8;
+
+    static final int MOUSE_ACTION_MOVE = 1;
+    static final int MOUSE_ACTION_BUTTON_DOWN = 2;
+    static final int MOUSE_ACTION_BUTTON_UP = 3;
+    static final int MOUSE_ACTION_SCROLL = 4;
+    static final int MOUSE_ACTION_RELEASE_ALL = 5;
+
+    static final int MOUSE_BUTTON_LEFT = 1;
+    static final int MOUSE_BUTTON_RIGHT = 2;
+    static final int MOUSE_BUTTON_MIDDLE = 3;
+    static final int MOUSE_BUTTON_BACK = 4;
+    static final int MOUSE_BUTTON_FORWARD = 5;
+
+    static final int MOUSE_FLAG_RELATIVE = 0x0001;
+    static final int MOUSE_FLAG_HAS_POSITION = 0x0002;
+    static final int MOUSE_FLAG_SMOOTH_SCROLL = 0x0004;
+    static final int MOUSE_FLAG_PRIMARY_SCREEN = 0x0010;
 
     static final int TP_FLAG_PRIMARY_BUTTON = 0x0001;
     static final int TP_FLAG_MULTI_TOUCH = 0x0002;

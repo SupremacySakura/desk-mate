@@ -14,6 +14,24 @@ export const TP_KIND_MOVE: number = 2;
 export const TP_KIND_UP: number = 3;
 export const TP_KIND_CANCEL: number = 4;
 export const KEY_KIND: number = 6;
+export const MOUSE_KIND: number = 8;
+
+export const MOUSE_ACTION_MOVE: number = 1;
+export const MOUSE_ACTION_BUTTON_DOWN: number = 2;
+export const MOUSE_ACTION_BUTTON_UP: number = 3;
+export const MOUSE_ACTION_SCROLL: number = 4;
+export const MOUSE_ACTION_RELEASE_ALL: number = 5;
+
+export const MOUSE_FLAG_RELATIVE: number = 0x0001;
+export const MOUSE_FLAG_HAS_POSITION: number = 0x0002;
+export const MOUSE_FLAG_SMOOTH_SCROLL: number = 0x0004;
+export const MOUSE_FLAG_PRIMARY_SCREEN: number = 0x0010;
+
+export const MOUSE_BUTTON_LEFT: number = 1;
+export const MOUSE_BUTTON_RIGHT: number = 2;
+export const MOUSE_BUTTON_MIDDLE: number = 3;
+export const MOUSE_BUTTON_BACK: number = 4;
+export const MOUSE_BUTTON_FORWARD: number = 5;
 
 export const TP_FLAG_PRIMARY_BUTTON: number = 0x0001;
 export const TP_FLAG_MULTI_TOUCH: number = 0x0002;

@@ -437,6 +437,19 @@ void DispatchTouchEvent(OH_NativeXComponent *component, void *window)
         OH_NATIVEXCOMPONENT_RESULT_SUCCESS) {
         return;
     }
+    // Physical mouse clicks, drags, and double-clicks are handled in ArkTS
+    // onMouse -> InputKind::Mouse (8). Because the ArkTS overlay uses
+    // HitTestMode.Transparent, XComponent also receives synthetic touch events
+    // for mouse clicks; drop them here so mouse drag & double-click never
+    // collide with single-finger touch/trackpad forwarding.
+    OH_NativeXComponent_EventSourceType root_src =
+        OH_NATIVEXCOMPONENT_SOURCE_TYPE_UNKNOWN;
+    if (OH_NativeXComponent_GetTouchEventSourceType(component, event.id,
+                                                    &root_src) ==
+            OH_NATIVEXCOMPONENT_RESULT_SUCCESS &&
+        root_src == OH_NATIVEXCOMPONENT_SOURCE_TYPE_MOUSE) {
+        return;
+    }
     // When the ArkTS CanvasGestureRecognizer owns display touch (stylus window active
     // or "always" gesture mode enabled), C++ XComponent forwarding yields cleanly to
     // avoid duplicate touch streams while keeping any active slots released.
@@ -456,10 +469,23 @@ void DispatchTouchEvent(OH_NativeXComponent *component, void *window)
     bool has_stylus_point = false;
     if (raw_count > 0) {
         for (std::uint32_t i = 0; i < raw_count; ++i) {
-            OH_NativeXComponent_TouchPointToolType pt_tool = OH_NATIVEXCOMPONENT_TOOL_TYPE_UNKNOWN;
-            const bool is_pen =
-                OH_NativeXComponent_GetTouchPointToolType(component, i, &pt_tool) ==
+            OH_NativeXComponent_EventSourceType pt_src =
+                OH_NATIVEXCOMPONENT_SOURCE_TYPE_UNKNOWN;
+            if (OH_NativeXComponent_GetTouchEventSourceType(
+                    component, event.touchPoints[i].id, &pt_src) ==
                     OH_NATIVEXCOMPONENT_RESULT_SUCCESS &&
+                pt_src == OH_NATIVEXCOMPONENT_SOURCE_TYPE_MOUSE) {
+                return;
+            }
+            OH_NativeXComponent_TouchPointToolType pt_tool = OH_NATIVEXCOMPONENT_TOOL_TYPE_UNKNOWN;
+            const bool got_tool =
+                OH_NativeXComponent_GetTouchPointToolType(component, i, &pt_tool) ==
+                OH_NATIVEXCOMPONENT_RESULT_SUCCESS;
+            if (got_tool && pt_tool == OH_NATIVEXCOMPONENT_TOOL_TYPE_MOUSE) {
+                return;
+            }
+            const bool is_pen =
+                got_tool &&
                 (pt_tool == OH_NATIVEXCOMPONENT_TOOL_TYPE_PEN ||
                  pt_tool == OH_NATIVEXCOMPONENT_TOOL_TYPE_RUBBER);
             is_stylus_point[i] = is_pen;
@@ -480,7 +506,8 @@ void DispatchTouchEvent(OH_NativeXComponent *component, void *window)
         if (OH_NativeXComponent_GetTouchPointToolType(component, 0, &tool_type) ==
                 OH_NATIVEXCOMPONENT_RESULT_SUCCESS &&
             (tool_type == OH_NATIVEXCOMPONENT_TOOL_TYPE_PEN ||
-             tool_type == OH_NATIVEXCOMPONENT_TOOL_TYPE_RUBBER)) {
+             tool_type == OH_NATIVEXCOMPONENT_TOOL_TYPE_RUBBER ||
+             tool_type == OH_NATIVEXCOMPONENT_TOOL_TYPE_MOUSE)) {
             return;
         }
         non_stylus_count = 1U;

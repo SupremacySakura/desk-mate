@@ -17,6 +17,7 @@ enum class InputKind : std::uint8_t {
   Scroll = 5,
   Key = 6,
   Pen = 7,
+  Mouse = 8,
 };
 
 enum class PenPhase : std::uint8_t {
@@ -55,6 +56,23 @@ inline constexpr std::uint16_t kKeyModCtrl = 0x0020;
 inline constexpr std::uint16_t kKeyModAlt = 0x0040;
 inline constexpr std::uint16_t kKeyModMeta = 0x0080;
 inline constexpr std::uint16_t kKeyModMask = 0x00F0;
+
+inline constexpr std::uint8_t kMouseActionMove = 1;
+inline constexpr std::uint8_t kMouseActionButtonDown = 2;
+inline constexpr std::uint8_t kMouseActionButtonUp = 3;
+inline constexpr std::uint8_t kMouseActionScroll = 4;
+inline constexpr std::uint8_t kMouseActionReleaseAll = 5;
+
+inline constexpr std::uint32_t kMouseButtonLeft = 1;
+inline constexpr std::uint32_t kMouseButtonRight = 2;
+inline constexpr std::uint32_t kMouseButtonMiddle = 3;
+inline constexpr std::uint32_t kMouseButtonBack = 4;
+inline constexpr std::uint32_t kMouseButtonForward = 5;
+
+inline constexpr std::uint16_t kMouseFlagRelative = 0x0001;
+inline constexpr std::uint16_t kMouseFlagHasPosition = 0x0002;
+inline constexpr std::uint16_t kMouseFlagSmoothScroll = 0x0004;
+inline constexpr std::uint16_t kMouseFlagPrimaryScreen = 0x0010;
 
 struct InputEvent {
   InputKind kind{InputKind::TouchMove};

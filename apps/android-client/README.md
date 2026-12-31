@@ -107,7 +107,7 @@ Android Studio 自带的 JBR，最后回退到 PATH 上可用的 `javac`。
 bash apps/android-client/tests/run_java_tests.sh
 ```
 
-- `run_java_tests.sh` 使用 JDK 17（自动探测 `JAVA_HOME` 或 Android Studio JBR）以 `javac --release 17 -Werror -Xlint:all` 编译并运行 `apps/android-client/tests/` 下全部 20 个 `*Test.java`（含 `DrawingTabletLogicTest`、`PressureCurveTest`、`CanvasGestureRecognizerTest`、`ClipboardSyncHelperTest`、`MultiFingerTouchPassthroughTest`、`MobileThemeAndSettingsModelTest`、`AppUpdatePolicyTest`，以及 `Step3aParityTest`、`Step3bUiAndKeyboardTest`、`DisplayTransitionStateTest`、`VibeCodingLogicTest` 等），零 Android SDK/Gradle 依赖（Android 注解/音频类最小 stub 位于 `tests/stubs/`）。
+- `run_java_tests.sh` 使用 JDK 17（自动探测 `JAVA_HOME` 或 Android Studio JBR）以 `javac --release 17 -Werror -Xlint:all` 编译并运行 `apps/android-client/tests/` 下全部 24 套纯 Java 测试（含 `ExternalInputMapperTest`、`DrawingTabletLogicTest`、`PressureCurveTest`、`CanvasGestureRecognizerTest`、`ClipboardSyncHelperTest`、`MultiFingerTouchPassthroughTest`、`MobileThemeAndSettingsModelTest`、`AppUpdatePolicyTest`、`AppUpdaterRaceTest`，以及 `Step3aParityTest`、`Step3bUiAndKeyboardTest`、`DisplayTransitionStateTest`、`VibeCodingLogicTest` 等），零 Android SDK/Gradle 依赖（Android 注解/音频类最小 stub 位于 `tests/stubs/`）。
 - 原 C++ `ClientEngine` / fd / 重连 / 解码恢复测试已随旧 C++ 引擎退役，其契约由 Rust 测试承接：数位板模式切换与 `TabletTargetInfo`/手写笔/0x1D FIFO 见 `deskmate-mobile-engine/tests/mobile_engine_session_tests.rs`（`drawing_tablet_target_pen_flow_and_text_fifo`）及 `tests/cpp/session_extensions_tests.cpp`，配件 fd `POLLIN` 契约见 `deskmate-mobile-engine/tests/mobile_engine_phase4a_tests.rs`（`fd_io_tests`），媒体 C ABI 见 `deskmate-android-ffi/tests/android_media_tests.rs`。
 
 ## 结构
@@ -140,7 +140,8 @@ app/src/main/java/.../PressureCurveModal.java   深色 OLED 压感曲线交互�
 app/src/main/java/.../TabletExpressKeys.java    纯 Java ExpressKeys 多方案数据模型、3 套内置预设（Mac/Win）、键位目录与严格 JSON 序列化/修复
 app/src/main/java/.../DrawingTabletView.java    数位板极简深色 OLED 画布、零延迟手写笔准星、等比映射框与左右手可折叠 ExpressKeys 快捷键栏
 app/src/main/java/.../ExpressKeysEditorModal.java 全功能 ExpressKeys 方案管理与槽位快捷键可视化编辑弹窗
-app/src/main/java/.../KeyboardLayout.java       HID/触控板/Touch Bar 协议常量、Mac/Win 14.5u 键位表与分级触觉反馈
+app/src/main/java/.../KeyboardLayout.java       HID/鼠标/触控板/Touch Bar 协议常量、Mac/Win 14.5u 键位表与分级触觉反馈
+app/src/main/java/.../ExternalInputMapper.java  纯 Java 外接物理键盘 KeyCode→HID 映射、Ctrl↔Cmd 互换、5 键鼠标绝对/相对（含 API 26+ `requestPointerCapture`）与滚轮映射状态机
 app/src/main/java/.../KeyboardTrackpadView.java 键盘与触控板工作台（Canvas 零 Diff 键盘、掌压抑制多点触控板、顶栏含 Vibe 入口与调校抽屉）
 app/src/main/java/.../VibeCodingModel.java    纯 Java Vibe Coding 听写预设、3 套可编辑 8 槽位 AI 方案与 350 ms 防抖自动切换
 app/src/main/java/.../VibePttController.java  纯 Java Vibe PTT 四向手势（左滑取消/上滑锁定/右滑自动发送）状态机

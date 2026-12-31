@@ -171,6 +171,9 @@ export struct SettingsView {
   @Prop trackpadScrollSpeed: number = DEFAULT_TRACKPAD_SCROLL_SPEED;
   @Prop threeFingerGestureEnabled: boolean = true;
   @Prop fourFingerMissionControlEnabled: boolean = true;
+  @Prop externalInputEnabled: boolean = true;
+  @Prop externalMouseRelativeMode: boolean = false;
+  @Prop externalKeyboardSwapCtrlCmd: boolean = false;
 
   @Prop pressureCurveConfig: PressureCurveConfig = createDefaultPressureCurveConfig();
   @Prop canvasGesturesEnabled: boolean = true;
@@ -237,6 +240,9 @@ export struct SettingsView {
   onToggleThreeFingerGesture: (enabled: boolean) => void = () => {};
   onToggleFourFingerMissionControl: (enabled: boolean) => void = () => {};
   onToggleKeyboardHaptics: (enabled: boolean) => void = () => {};
+  onToggleExternalInput: (enabled: boolean) => void = () => {};
+  onToggleExternalMouseRelative: (enabled: boolean) => void = () => {};
+  onToggleExternalKeyboardSwapCtrlCmd: (enabled: boolean) => void = () => {};
   onSelectTrackpadSpeed: (speed: number) => void = () => {};
   onSelectTrackpadScrollSpeed: (speed: number) => void = () => {};
   onSelectSafeArea: (mode: string) => void = () => {};
@@ -989,6 +995,35 @@ export struct SettingsView {
         isOn: this.keyboardHaptics,
         onChange: (enabled: boolean) => this.onToggleKeyboardHaptics(enabled)
       })
+
+      this.rowDivider()
+
+      SettingsToggleRow({
+        title: '外接键鼠映射',
+        subtitle: '识别平板外接键盘与鼠标并映射到电脑',
+        isOn: this.externalInputEnabled,
+        onChange: (enabled: boolean) => this.onToggleExternalInput(enabled)
+      })
+
+      if (this.externalInputEnabled) {
+        this.rowDivider()
+
+        SettingsToggleRow({
+          title: '外接鼠标相对位移模式',
+          subtitle: '开启后按相对位移移动指针，关闭时为副屏绝对定位',
+          isOn: this.externalMouseRelativeMode,
+          onChange: (enabled: boolean) => this.onToggleExternalMouseRelative(enabled)
+        })
+
+        this.rowDivider()
+
+        SettingsToggleRow({
+          title: '外接键盘 Ctrl 与 Cmd 互换',
+          subtitle: '适配 Mac 快捷键布局',
+          isOn: this.externalKeyboardSwapCtrlCmd,
+          onChange: (enabled: boolean) => this.onToggleExternalKeyboardSwapCtrlCmd(enabled)
+        })
+      }
     }
     .width('100%')
   }

@@ -463,7 +463,10 @@ pub const fn should_restart_session_on_same_link(
 // --- Internal shared helpers ---
 
 pub(crate) fn is_video_paused_work_mode(mode: WorkMode) -> bool {
-    matches!(mode, WorkMode::KeyboardTrackpad | WorkMode::DrawingTablet)
+    matches!(
+        mode,
+        WorkMode::KeyboardTrackpad | WorkMode::DrawingTablet | WorkMode::InputShare
+    )
 }
 
 pub(crate) fn write_u32(value: u32) -> Vec<u8> {

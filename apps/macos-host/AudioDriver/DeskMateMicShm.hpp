@@ -21,11 +21,16 @@
 namespace deskmate::macos_mic {
 
 // Least-privilege macOS App <-> coreaudiod HAL shared memory layout:
-// - Dedicated parent directory `/Library/Application Support/DeskMate/VirtualMic`
+// - Dedicated parent directory `/Library/Preferences/Audio/DeskMateVirtualMic`
 //   and shared file `mic_ring_v2.shm` are pre-created and verified during
 //   privileged HAL installation with owner `<installing_uid>:_coreaudiod`,
 //   directory mode `0550` (r-xr-x---, read+traverse only so neither side can
 //   replace/unlink entries after installation), and file mode `0660` (rw-rw----).
+// - Placed under `/Library/Preferences/Audio` because macOS sandboxes
+//   `coreaudiod` and `Core-Audio-Driver-Service.helper` with
+//   `com.apple.audio.coreaudiod.sb`, which denies `/Library/Application Support`
+//   but explicitly grants `file-read-metadata`, `file-read*`, and `file-write*`
+//   on `(subpath "/Library/Preferences/Audio")`.
 // - Dual-identity authorization invariant:
 //   * App runs as `<installing_uid>:<staff>` and authorizes via POSIX owner bits
 //     (`caller_euid == st_uid`) while verifying group == `_coreaudiod`.
@@ -40,9 +45,9 @@ namespace deskmate::macos_mic {
 //   unlinked if `lstat` confirms it is a regular file with `st_nlink == 1` owned
 //   by the current user/root.
 inline constexpr const char* kMicShmDir =
-    "/Library/Application Support/DeskMate/VirtualMic";
+    "/Library/Preferences/Audio/DeskMateVirtualMic";
 inline constexpr const char* kMicShmPath =
-    "/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm";
+    "/Library/Preferences/Audio/DeskMateVirtualMic/mic_ring_v2.shm";
 inline constexpr const char* kLegacyMicShmPath =
     "/tmp/deskmate_virtual_mic_v1.shm";
 inline constexpr std::uint32_t kMicShmMagic = 0x444D4D43U;  // "DMMC"

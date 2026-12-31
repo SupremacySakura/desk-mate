@@ -62,6 +62,9 @@ final class SettingsSection {
         void onToggleThreeFingerGesture(boolean enabled);
         void onToggleMacFourFingerGesture(boolean enabled);
         void onToggleHaptics(boolean enabled);
+        void onToggleExternalInput(boolean enabled);
+        void onToggleExternalMouseRelative(boolean enabled);
+        void onToggleExternalKeyboardSwapCtrlCmd(boolean enabled);
         void onOpenPressureCurveDialog();
         void onToggleStylusOnly(boolean enabled);
         void onTogglePenFingerGesture(boolean enabled);
@@ -136,6 +139,9 @@ final class SettingsSection {
         boolean threeFingerGesture = true;
         boolean macFourFingerGesture = true;
         boolean hapticsEnabled = true;
+        boolean externalInputEnabled = true;
+        boolean externalMouseRelativeMode;
+        boolean externalKeyboardSwapCtrlCmd;
 
         // 5. 手写笔
         String pressureCurveSummary = "默认线性";
@@ -898,6 +904,7 @@ final class SettingsSection {
             } else if ("trackpad_speed".equals(itemId)) {
                 tagChild(card, before, "trackpad_speed");
                 tagChild(card, before + 4, "gestures");
+                tagChild(card, before + 10, "external_input");
             } else if ("audio_output".equals(itemId)) {
                 tagChild(card, before, "audio_output");
                 tagChild(card, before + 2, "mic_uplink");
@@ -1309,6 +1316,20 @@ final class SettingsSection {
         SettingsRows.addDivider(activity, p, card);
         SettingsRows.addSwitchRow(activity, p, card, "虚拟键盘触感反馈", "按键时触发轻度线性震动",
             s.hapticsEnabled, cb::onToggleHaptics);
+
+        SettingsRows.addDivider(activity, p, card);
+        SettingsRows.addSwitchRow(activity, p, card, "外接键鼠映射", "将蓝牙或 USB 键盘鼠标直通至电脑",
+            s.externalInputEnabled, cb::onToggleExternalInput);
+
+        if (s.externalInputEnabled) {
+            SettingsRows.addDivider(activity, p, card);
+            SettingsRows.addSwitchRow(activity, p, card, "鼠标相对移动模式", "捕获指针并发送相对位移（适合全屏与游戏）",
+                s.externalMouseRelativeMode, cb::onToggleExternalMouseRelative);
+
+            SettingsRows.addDivider(activity, p, card);
+            SettingsRows.addSwitchRow(activity, p, card, "交换 Ctrl 与 Command", "连接 Mac 时将外接键盘 Ctrl 与 ⌘ 互换",
+                s.externalKeyboardSwapCtrlCmd, cb::onToggleExternalKeyboardSwapCtrlCmd);
+        }
     }
 
     // ==================== 5. 手写笔 ====================

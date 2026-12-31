@@ -91,6 +91,18 @@ final class TouchInputEngine {
     private var heldModifierSnapshotMask: Int = 0
     private var activeModifierFlags: CGEventFlags = []
 
+    // External native mouse state (InputKind::Mouse = 8)
+    private var pressedMouseButtons: Set<UInt32> = []
+    private var lastMouseClickTime: TimeInterval = 0
+    private var lastMouseClickPoint: CGPoint?
+    private var lastMouseClickButton: UInt32 = 0
+    private var mouseClickCount: Int64 = 1
+    private var mouseScrollRemainderX: Double = 0
+    private var mouseScrollRemainderY: Double = 0
+    private var mouseAtBottomEdge = false
+    private var dockEdgeNudgeGeneration: UInt64 = 0
+    var enableDockEdgeNudge: Bool = true
+
     // Stylus / Pen high-priority absolute routing state
     private var penInProximity = false
     private var penActive = false
@@ -221,6 +233,9 @@ final class TouchInputEngine {
         if event.kind == .key {
             return processKeyEvent(event)
         }
+        if event.kind == .mouse {
+            return processMouseEvent(event, displayBounds: displayBounds, now: effectiveTime)
+        }
         if event.isTrackpadSurface {
             if penTipDown && (event.kind == .touchDown || event.kind == .touchMove) {
                 let pt = penLastPoint ?? lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
@@ -298,7 +313,7 @@ final class TouchInputEngine {
             } else {
                 contacts.removeValue(forKey: id)
             }
-        case .scroll, .key:
+        case .scroll, .key, .mouse:
             return false
         }
 
@@ -500,6 +515,7 @@ final class TouchInputEngine {
         releaseAllKeys()
         quartzTrackpad.reset(displayBounds: displayBounds, sink: sink)
         let point = penLastPoint ?? lastCursorPoint ?? legacyLastPoint ?? (displayBounds.map { CGPoint(x: $0.midX, y: $0.midY) } ?? .zero)
+        releaseAllMouseButtons(at: point)
         if penTipDown {
             postPenTipUp(at: point)
         }
@@ -542,6 +558,9 @@ final class TouchInputEngine {
         canvasPrevDistPts = 0
         scrollRemainderX = 0
         scrollRemainderY = 0
+        mouseScrollRemainderX = 0
+        mouseScrollRemainderY = 0
+        cancelDockEdgeNudge()
     }
 
     private func isPenPalmProtected(at time: TimeInterval) -> Bool {
@@ -1360,6 +1379,9 @@ final class TouchInputEngine {
         maxFingersInGesture = 0
         scrollRemainderX = 0
         scrollRemainderY = 0
+        mouseScrollRemainderX = 0
+        mouseScrollRemainderY = 0
+        cancelDockEdgeNudge()
     }
 
     // MARK: - Mode 4: Single Touch Only
@@ -1471,7 +1493,7 @@ final class TouchInputEngine {
             guard vertical != 0 || horizontal != 0 else { return false }
             sink.postScroll(at: point, deltaX: horizontal, deltaY: vertical, phase: .changed)
             return true
-        case .key:
+        case .key, .mouse:
             return false
         }
     }
@@ -1586,7 +1608,7 @@ final class TouchInputEngine {
             }
         case .touchUp:
             contacts.removeValue(forKey: id)
-        case .touchCancel, .scroll, .key:
+        case .touchCancel, .scroll, .key, .mouse:
             return false
         }
         maxFingersInGesture = max(maxFingersInGesture, contacts.count)
@@ -1594,6 +1616,301 @@ final class TouchInputEngine {
             return true
         }
         return dispatchVirtualTrackpadHID(displayBounds: displayBounds, now: now)
+    }
+
+    private func cancelDockEdgeNudge() {
+        mouseAtBottomEdge = false
+        dockEdgeNudgeGeneration &+= 1
+    }
+
+    private func scheduleDockEdgeNudge(at point: CGPoint) {
+        guard enableDockEdgeNudge else { return }
+        dockEdgeNudgeGeneration &+= 1
+        let gen = dockEdgeNudgeGeneration
+        let delays: [TimeInterval] = [0.045, 0.095, 0.145, 0.195]
+        for delay in delays {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.dockEdgeNudgeGeneration == gen, self.mouseAtBottomEdge else { return }
+                self.sink.postMouseButton(
+                    type: .mouseMoved,
+                    at: point,
+                    button: .left,
+                    buttonNumber: 0,
+                    deltaX: 0,
+                    deltaY: 12,
+                    clickState: 0
+                )
+            }
+        }
+    }
+
+    private func processMouseEvent(_ event: DMInputEventValue, displayBounds: CGRect, now: TimeInterval) -> Bool {
+        guard let action = event.mouseAction else { return false }
+        let absBounds = resolveMouseAbsoluteBounds(for: event, displayBounds: displayBounds)
+        let fallbackCursorBounds = (absBounds.width > 0 && absBounds.height > 0) ? absBounds : displayBounds
+
+        switch action {
+        case .move:
+            let current = currentMousePoint(fallbackBounds: fallbackCursorBounds)
+            let target: CGPoint
+            let activeBounds: CGRect
+            var deltaX: Int64
+            var deltaY: Int64
+            if event.isMouseRelative {
+                let rawDx = event.dx.isFinite ? Double(event.dx) : 0.0
+                let rawDy = event.dy.isFinite ? Double(event.dy) : 0.0
+                let scaledDx = rawDx * hostPointerSpeedGain
+                let scaledDy = rawDy * hostPointerSpeedGain
+                let rawTarget = CGPoint(x: current.x + CGFloat(scaledDx), y: current.y + CGFloat(scaledDy))
+                let unionBounds = sink.desktopUnionBounds(fallback: absBounds)
+                let candidateBounds = sink.displayBounds(containing: rawTarget, fallback: unionBounds)
+                if candidateBounds.width > 0, candidateBounds.height > 0, candidateBounds.contains(rawTarget) {
+                    activeBounds = candidateBounds
+                    target = clampPoint(rawTarget, to: candidateBounds)
+                } else {
+                    let currentBounds = sink.displayBounds(containing: current, fallback: unionBounds)
+                    activeBounds = (currentBounds.width > 0 && currentBounds.height > 0) ? currentBounds : unionBounds
+                    target = (activeBounds.width > 0 && activeBounds.height > 0)
+                        ? clampPoint(rawTarget, to: activeBounds)
+                        : rawTarget
+                }
+                deltaX = Int64(scaledDx.rounded())
+                deltaY = Int64(scaledDy.rounded())
+                if scaledDy > 0, activeBounds.height > 0, target.y >= activeBounds.maxY - 1.5 {
+                    deltaY = max(deltaY, 8)
+                }
+            } else {
+                guard absBounds.width > 0, absBounds.height > 0 else { return false }
+                activeBounds = absBounds
+                var mapped = clampPoint(mapPoint(event.x, event.y, in: absBounds), to: absBounds)
+                // Snap bottom 0.8% of tablet viewport to the exact bottom pixel so
+                // system gesture bars / edge rounding never stop short of macOS Dock.
+                if event.y >= 0.992 {
+                    mapped.y = max(absBounds.minY, absBounds.maxY - 1)
+                }
+                target = mapped
+                deltaX = Int64((target.x - current.x).rounded())
+                deltaY = Int64((target.y - current.y).rounded())
+            }
+            lastCursorPoint = target
+            if let dragButton = dominantDraggedMouseButton(heldMask: event.keycode) {
+                cancelDockEdgeNudge()
+                let clicks = (lastMouseClickButton == dragButton.rawValue) ? mouseClickCount : 1
+                sink.postMouseButton(
+                    type: dragButton.draggedEventType,
+                    at: target,
+                    button: dragButton.cgMouseButton,
+                    buttonNumber: dragButton.buttonNumber,
+                    deltaX: deltaX,
+                    deltaY: deltaY,
+                    clickState: clicks
+                )
+            } else {
+                let atBottomEdge = activeBounds.height > 0 && target.y >= activeBounds.maxY - 1.5
+                if atBottomEdge {
+                    if !event.isMouseRelative {
+                        deltaY = max(deltaY, 12)
+                    }
+                    let wasAtBottom = mouseAtBottomEdge
+                    mouseAtBottomEdge = true
+                    if !event.isMouseRelative && !wasAtBottom {
+                        scheduleDockEdgeNudge(at: target)
+                    }
+                } else if activeBounds.height > 0 && target.y < activeBounds.maxY - 4 {
+                    cancelDockEdgeNudge()
+                }
+                sink.postMouseButton(
+                    type: .mouseMoved,
+                    at: target,
+                    button: .left,
+                    buttonNumber: 0,
+                    deltaX: deltaX,
+                    deltaY: deltaY,
+                    clickState: 0
+                )
+            }
+            return true
+
+        case .buttonDown:
+            guard let button = event.mouseButton else { return false }
+            cancelDockEdgeNudge()
+            if quartzTrackpad.hasActiveTouchOrMomentum {
+                quartzTrackpad.resetTouchOnly(displayBounds: displayBounds, sink: sink)
+            }
+            let target = resolveMouseActionPoint(
+                for: event,
+                absBounds: absBounds,
+                fallbackCursorBounds: fallbackCursorBounds
+            )
+            lastCursorPoint = target
+            pressedMouseButtons.insert(button.rawValue)
+            let clicks = nextMouseClickCount(button: button.rawValue, at: target, now: now)
+            sink.postMouseButton(
+                type: button.downEventType,
+                at: target,
+                button: button.cgMouseButton,
+                buttonNumber: button.buttonNumber,
+                deltaX: 0,
+                deltaY: 0,
+                clickState: clicks
+            )
+            return true
+
+        case .buttonUp:
+            guard let button = event.mouseButton else { return false }
+            cancelDockEdgeNudge()
+            let target = resolveMouseActionPoint(
+                for: event,
+                absBounds: absBounds,
+                fallbackCursorBounds: fallbackCursorBounds
+            )
+            lastCursorPoint = target
+            pressedMouseButtons.remove(button.rawValue)
+            let clicks = (lastMouseClickButton == button.rawValue) ? mouseClickCount : 1
+            sink.postMouseButton(
+                type: button.upEventType,
+                at: target,
+                button: button.cgMouseButton,
+                buttonNumber: button.buttonNumber,
+                deltaX: 0,
+                deltaY: 0,
+                clickState: clicks
+            )
+            return true
+
+        case .scroll:
+            let target = resolveMouseActionPoint(
+                for: event,
+                absBounds: absBounds,
+                fallbackCursorBounds: fallbackCursorBounds
+            )
+            let maxScroll = Double(Int32.max / 2)
+            let safeDx = event.dx.isFinite ? max(-maxScroll, min(maxScroll, Double(event.dx))) : 0.0
+            let safeDy = event.dy.isFinite ? max(-maxScroll, min(maxScroll, Double(event.dy))) : 0.0
+            guard safeDx != 0.0 || safeDy != 0.0 else { return false }
+
+            if (safeDx > 0 && mouseScrollRemainderX < 0) || (safeDx < 0 && mouseScrollRemainderX > 0) {
+                mouseScrollRemainderX = 0
+            }
+            if (safeDy > 0 && mouseScrollRemainderY < 0) || (safeDy < 0 && mouseScrollRemainderY > 0) {
+                mouseScrollRemainderY = 0
+            }
+            mouseScrollRemainderX += safeDx
+            mouseScrollRemainderY += safeDy
+
+            var dx = Int32(clamping: Int64(mouseScrollRemainderX.rounded(.towardZero)))
+            var dy = Int32(clamping: Int64(mouseScrollRemainderY.rounded(.towardZero)))
+            mouseScrollRemainderX -= Double(dx)
+            mouseScrollRemainderY -= Double(dy)
+
+            // Guarantee a discrete mouse wheel notch never gets dropped by sub-1 scaling.
+            if !event.isMouseSmoothScroll {
+                if dx == 0 && abs(safeDx) >= 0.25 {
+                    dx = safeDx > 0 ? 1 : -1
+                    mouseScrollRemainderX = 0
+                }
+                if dy == 0 && abs(safeDy) >= 0.25 {
+                    dy = safeDy > 0 ? 1 : -1
+                    mouseScrollRemainderY = 0
+                }
+            }
+            guard dx != 0 || dy != 0 else { return false }
+            lastCursorPoint = target
+            sink.postScrollUnits(
+                at: target,
+                deltaX: dx,
+                deltaY: dy,
+                unit: event.isMouseSmoothScroll ? .pixel : .line
+            )
+            return true
+
+        case .releaseAll:
+            cancelDockEdgeNudge()
+            mouseScrollRemainderX = 0
+            mouseScrollRemainderY = 0
+            let target = currentMousePoint(fallbackBounds: fallbackCursorBounds)
+            releaseAllMouseButtons(at: target)
+            return true
+        }
+    }
+
+    private func resolveMouseAbsoluteBounds(for event: DMInputEventValue, displayBounds: CGRect) -> CGRect {
+        let hasDisplayBounds = displayBounds.width > 0 && displayBounds.height > 0
+        if event.isMousePrimaryScreen || !hasDisplayBounds {
+            let fallback = hasDisplayBounds ? displayBounds : sink.desktopUnionBounds(fallback: .zero)
+            return sink.primaryDisplayBounds(fallback: fallback)
+        }
+        return displayBounds
+    }
+
+    private func resolveMouseActionPoint(
+        for event: DMInputEventValue,
+        absBounds: CGRect,
+        fallbackCursorBounds: CGRect
+    ) -> CGPoint {
+        if event.mouseHasPosition && !event.isMouseRelative && absBounds.width > 0 && absBounds.height > 0 {
+            return clampPoint(mapPoint(event.x, event.y, in: absBounds), to: absBounds)
+        }
+        return currentMousePoint(fallbackBounds: fallbackCursorBounds)
+    }
+
+    private func currentMousePoint(fallbackBounds: CGRect) -> CGPoint {
+        if let live = sink.currentCursorLocation() {
+            return live
+        }
+        if let lastCursorPoint {
+            return lastCursorPoint
+        }
+        if fallbackBounds.width > 0 && fallbackBounds.height > 0 {
+            return CGPoint(x: fallbackBounds.midX, y: fallbackBounds.midY)
+        }
+        return .zero
+    }
+
+    private func dominantDraggedMouseButton(heldMask: UInt32) -> DMMouseButton? {
+        for button in DMMouseButton.orderedForDrag where pressedMouseButtons.contains(button.rawValue) {
+            return button
+        }
+        if heldMask != 0 {
+            for button in DMMouseButton.orderedForDrag where (heldMask & button.heldMaskBit) != 0 {
+                return button
+            }
+        }
+        return nil
+    }
+
+    private func nextMouseClickCount(button: UInt32, at point: CGPoint, now: TimeInterval) -> Int64 {
+        if lastMouseClickButton == button,
+           let prev = lastMouseClickPoint,
+           (now - lastMouseClickTime) >= 0,
+           (now - lastMouseClickTime) <= 0.5,
+           hypot(point.x - prev.x, point.y - prev.y) <= 10.0 {
+            mouseClickCount = min(mouseClickCount + 1, 3)
+        } else {
+            mouseClickCount = 1
+        }
+        lastMouseClickTime = now
+        lastMouseClickPoint = point
+        lastMouseClickButton = button
+        return mouseClickCount
+    }
+
+    func releaseAllMouseButtons(at point: CGPoint) {
+        let held = pressedMouseButtons.sorted()
+        pressedMouseButtons.removeAll()
+        for raw in held {
+            guard let button = DMMouseButton(rawValue: raw) else { continue }
+            let clicks = (lastMouseClickButton == raw) ? mouseClickCount : 1
+            sink.postMouseButton(
+                type: button.upEventType,
+                at: point,
+                button: button.cgMouseButton,
+                buttonNumber: button.buttonNumber,
+                deltaX: 0,
+                deltaY: 0,
+                clickState: clicks
+            )
+        }
     }
 
     private func processKeyEvent(_ event: DMInputEventValue) -> Bool {

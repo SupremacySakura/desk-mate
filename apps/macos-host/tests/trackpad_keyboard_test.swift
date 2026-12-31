@@ -43,7 +43,7 @@ protocol TouchInputSink: AnyObject {
 }
 
 struct DMInputEventValue {
-    enum Kind { case touchDown, touchMove, touchUp, touchCancel, scroll, key }
+    enum Kind { case touchDown, touchMove, touchUp, touchCancel, scroll, key, mouse }
     let kind: Kind
     let pointerID: Int
     let flags: Int

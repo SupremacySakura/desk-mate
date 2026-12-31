@@ -254,6 +254,11 @@ final class KeyboardTrackpadView extends FrameLayout {
         }
     }
 
+    boolean isModalOpen() {
+        return (vibeEditorModal != null && vibeEditorModal.getVisibility() == VISIBLE)
+            || (touchBarEditorModal != null && touchBarEditorModal.getVisibility() == VISIBLE);
+    }
+
     boolean handleBackPressed() {
         if (vibeEditorModal != null && vibeEditorModal.getVisibility() == VISIBLE) {
             vibeEditorModal.closeModal();
