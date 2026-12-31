@@ -33,21 +33,28 @@
       <sub><b>桌面主控工作台</b>：Quiet Squircle 双栏极简工作台，左侧展示「本机 / 在线 / 离线」设备与音频路由，右侧为多设备空间拓扑画布。</sub>
     </td>
     <td align="center" width="50%">
-      <img src="./website/src/assets/screenshot-home-modes.png" alt="桌伴副屏客户端工作模式首页：活跃主机主卡、工作模式卡片与历史设备记录" width="420" />
+      <img src="./website/src/assets/screenshot-home-modes-phone.jpg" alt="桌伴副屏手机端工作模式首页：活跃主机、Vibe Coding、键盘与触控板、扩展副屏、镜像主屏与历史设备" width="420" />
       <br />
-      <sub><b>客户端工作模式首页</b>：活跃主机主卡 + 工作模式卡片（扩展副屏 / 镜像主屏 / 键盘与触控板 / 数位板）与历史设备记录（v2.5.0 定义的第五模式「键鼠共享」需通过真机验证后开放）。</sub>
+      <sub><b>客户端工作模式首页</b>：展示当前活跃主机、Vibe Coding、键盘与触控板、扩展副屏、镜像主屏快捷入口与已配对电脑列表。</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="./website/src/assets/screenshot-drawing-tablet.png" alt="桌伴副屏数位板画布：零视频流 OLED 深色画布与左侧可折叠 ExpressKeys 快捷键栏" width="420" />
+      <img src="./website/src/assets/screenshot-extended-display.jpg" alt="桌伴副屏平板端扩展副屏画面与性能浮窗：HEVC 10-bit、2488×1320、119.88 FPS" width="420" />
       <br />
-      <sub><b>数位板画布</b>：零视频流 OLED 深色画布等比映射物理显示器，配零延迟双环悬停光标与左右手可折叠 ExpressKeys 栏。</sub>
+      <sub><b>扩展副屏</b>：平板接收 macOS 桌面画面，顶部性能浮窗显示帧率、码率、丢帧、链路与解码耗时。</sub>
     </td>
     <td align="center" width="50%">
-      <img src="./website/src/assets/screenshot-expresskeys-editor.png" alt="桌伴副屏自定义 ExpressKeys 编辑器：多方案管理、4 种触发动作与分组可视化选键" width="420" />
+      <img src="./website/src/assets/screenshot-keyboard.jpg" alt="桌伴副屏平板端键盘与媒体控制界面：完整屏幕键盘、播放控制与亮度音量按钮" width="420" />
       <br />
-      <sub><b>自定义 ExpressKeys 编辑器</b>：支持最多 12 套场景方案、macOS / Windows 自动键帽适配、4 种触发动作与分组可视化选键。</sub>
+      <sub><b>键盘控制</b>：完整屏幕键盘、系统修饰键、方向键，以及媒体播放、亮度和音量快捷控制。</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2" width="100%">
+      <img src="./website/src/assets/screenshot-trackpad.jpg" alt="桌伴副屏平板端触控板界面：单指移动、多指手势与底部左右键" width="420" />
+      <br />
+      <sub><b>触控板</b>：单指移动、多指手势与底部左右键，与键盘、Vibe 模式可在同一控制台中切换。</sub>
     </td>
   </tr>
 </table>

@@ -19,8 +19,8 @@ android {
         applicationId = "dev.deskmate.client"
         minSdk = 26
         targetSdk = 35
-        versionCode = 34
-        versionName = "2.5.4"
+        versionCode = 35
+        versionName = "2.6.0"
         ndk {
             abiFilters += rustTargets.keys
         }

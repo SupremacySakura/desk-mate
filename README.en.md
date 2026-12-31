@@ -33,21 +33,28 @@
       <sub><b>Desktop Host Studio</b>: Minimalist Quiet Squircle two-column UI with Local / Online / Offline devices & audio routing on the left and a multi-display spatial topology canvas on the right.</sub>
     </td>
     <td align="center" width="50%">
-      <img src="./website/src/assets/screenshot-home-modes.png" alt="DeskMate client work mode home screen showing active host hero card, work mode cards, and recent hosts" width="420" />
+      <img src="./website/src/assets/screenshot-home-modes-phone.jpg" alt="DeskMate phone work mode home screen showing the active host, Vibe Coding, keyboard and trackpad, extended display, mirror display, and paired computers" width="420" />
       <br />
-      <sub><b>Client Work Mode Home</b>: Active host hero card, work mode cards (Extended Display / Mirror Primary Display / Keyboard & Trackpad / Drawing Tablet), and recent host history (v2.5.0 adds Keyboard & Mouse Sharing behind per-combination hardware verification).</sub>
+      <sub><b>Client Work Mode Home</b>: The active host, shortcuts for Vibe Coding, Keyboard & Trackpad, Extended Display and Mirror Primary Display, and the list of paired computers.</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="./website/src/assets/screenshot-drawing-tablet.png" alt="DeskMate Drawing Tablet mode dark OLED canvas with collapsible left ExpressKeys bar" width="420" />
+      <img src="./website/src/assets/screenshot-extended-display.jpg" alt="DeskMate tablet extended display with the performance overlay showing HEVC 10-bit, 2488×1320, and 119.88 FPS" width="420" />
       <br />
-      <sub><b>Drawing Tablet Canvas</b>: Zero-video dark OLED canvas proportionally mapped to a physical display, paired with a zero-lag hover reticle and collapsible left/right ExpressKeys bar.</sub>
+      <sub><b>Extended Display</b>: The tablet receives the macOS desktop while the top performance overlay shows frame rate, bitrate, dropped frames, link latency, and decode time.</sub>
     </td>
     <td align="center" width="50%">
-      <img src="./website/src/assets/screenshot-expresskeys-editor.png" alt="DeskMate Custom ExpressKeys Editor modal with multi-profile tabs, 4 trigger actions, and grouped key picker" width="420" />
+      <img src="./website/src/assets/screenshot-keyboard.jpg" alt="DeskMate tablet keyboard and media controls with a full on-screen keyboard, playback controls, brightness, and volume buttons" width="420" />
       <br />
-      <sub><b>Custom ExpressKeys Editor</b>: Up to 12 scene profiles, automatic macOS / Windows keycap adaptation, 4 trigger actions, and a grouped visual key picker.</sub>
+      <sub><b>Keyboard Controls</b>: A full on-screen keyboard, system modifiers and arrow keys, plus quick media playback, brightness, and volume controls.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2" width="100%">
+      <img src="./website/src/assets/screenshot-trackpad.jpg" alt="DeskMate tablet trackpad with one-finger movement, multi-finger gestures, and bottom left and right buttons" width="420" />
+      <br />
+      <sub><b>Trackpad</b>: One-finger movement, multi-finger gestures, and bottom left and right buttons, with keyboard and Vibe modes available in the same console.</sub>
     </td>
   </tr>
 </table>

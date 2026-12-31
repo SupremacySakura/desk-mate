@@ -39,7 +39,7 @@ enum UpdatePhase: Equatable {
 }
 
 struct UpdateStateSnapshot: Equatable {
-    var currentVersion: String = "2.5.4"
+    var currentVersion: String = "2.6.0"
     var phase: UpdatePhase = .idle
     var availableVersion: String? = nil
     var releaseNotes: String = ""
@@ -388,7 +388,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         super.init()
         let ver = currentVersionOverride
             ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
-            ?? "2.5.4"
+            ?? "2.6.0"
         state.currentVersion = ver
         if defaults.object(forKey: Self.autoCheckPref) != nil {
             state.autoCheckEnabled = defaults.bool(forKey: Self.autoCheckPref)
