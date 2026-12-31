@@ -1779,3 +1779,255 @@ fn stream_switch_resets_received_any_udp_reassembler_and_stats() {
     let _ = fs::remove_file(host_store);
     let _ = fs::remove_file(client_store);
 }
+
+#[test]
+fn duplicate_self_fallback_acks_preserve_recoverable_udp_fallback_and_renegotiate() {
+    let (
+        mut client,
+        mut device_session,
+        mut host_session,
+        udp_sender,
+        clock,
+        stop,
+        host_thread,
+        host_store,
+        client_store,
+    ) = setup_streaming_lan_pair("dup_fb_ack", false);
+
+    let stream_id = device_session.video_stream_id();
+    let mut now_us = 1_000_000u64;
+    assert!(client.ensure_video_config(&mut device_session, stream_id, 0, now_us));
+
+    // Step 1: Host ACKs UDP, but intentionally does not pump DMBD bind yet.
+    let mut ack_seen = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        device_session.pump();
+        host_session.pump();
+        for cfg_req in host_session.take_lan_video_config_messages() {
+            let ack = udp_sender.handle_video_config(&cfg_req, clock.now_ns());
+            let _ = host_session.send_lan_video_config(&ack);
+        }
+        for ack in device_session.take_lan_video_config_messages() {
+            client.handle_video_config_ack(&ack, now_us);
+            ack_seen = true;
+        }
+        if ack_seen {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(ack_seen);
+
+    // Exhaust bind retries -> recoverable TCP fallback.
+    for _ in 0..4 {
+        now_us += K_LAN_UDP_BIND_RETRY_DELAY_US + 10_000;
+        let _ = client.pump_media(&mut device_session, now_us, 16_667, 500);
+    }
+    assert!(client.stats().fallback_tcp);
+    assert!(client.stats().udp_fallback_recoverable);
+
+    // Delay ACK past retry delay so client retransmits the FALLBACK_TCP config request.
+    let mut collected_reqs = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        device_session.pump();
+        host_session.pump();
+        for cfg_req in host_session.take_lan_video_config_messages() {
+            assert_ne!(cfg_req.flags & K_LAN_VIDEO_CONFIG_FLAG_FALLBACK_TCP, 0);
+            collected_reqs.push(cfg_req);
+        }
+        if collected_reqs.len() >= 2 {
+            break;
+        }
+        now_us += 250_000;
+        let _ = client.ensure_video_config(&mut device_session, stream_id, 0, now_us);
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        collected_reqs.len() >= 2,
+        "expected client to retransmit fallback config request, got {}",
+        collected_reqs.len()
+    );
+
+    // Host generates and sends one ACK per request (plus one extra duplicate echo).
+    let mut first_ack = None;
+    for req in &collected_reqs {
+        let ack = udp_sender.handle_video_config(req, clock.now_ns());
+        assert_ne!(ack.udp_port, 0);
+        if first_ack.is_none() {
+            first_ack = Some(ack);
+        }
+        let _ = host_session.send_lan_video_config(&ack);
+    }
+    if let Some(dup) = first_ack {
+        let _ = host_session.send_lan_video_config(&dup);
+    }
+
+    let expected_acks = collected_reqs.len() + 1;
+    let mut received_acks = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        host_session.pump();
+        device_session.pump();
+        for ack in device_session.take_lan_video_config_messages() {
+            client.handle_video_config_ack(&ack, now_us);
+            received_acks += 1;
+            assert!(
+                client.stats().udp_fallback_recoverable,
+                "duplicate self-fallback ACK #{received_acks} must preserve recoverable_udp_fallback"
+            );
+        }
+        if received_acks >= expected_acks {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        received_acks, expected_acks,
+        "expected all duplicate self-fallback ACKs"
+    );
+    assert!(client.stats().udp_fallback_recoverable);
+    assert!(client.stats().fallback_tcp);
+
+    // Confirm TCP frames resumed, advance past backoff -> renegotiation fires and succeeds!
+    client.note_tcp_fallback_frame();
+    now_us += K_LAN_UDP_RENEGOTIATE_BASE_DELAY_US + 10_000;
+    let _ = client.pump_media(&mut device_session, now_us, 16_667, 500);
+    assert_eq!(client.stats().udp_renegotiate_attempts, 1);
+
+    let mut reneg_acked = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        device_session.pump();
+        host_session.pump();
+        for cfg_req in host_session.take_lan_video_config_messages() {
+            if (cfg_req.flags & K_LAN_VIDEO_CONFIG_FLAG_FALLBACK_TCP) == 0 {
+                let ack = udp_sender.handle_video_config(&cfg_req, clock.now_ns());
+                let _ = host_session.send_lan_video_config(&ack);
+            }
+        }
+        let _ = client.pump_media(&mut device_session, now_us, 16_667, 500);
+        let _ = udp_sender.pump_bind_packets(clock.now_ns());
+        if client.stats().udp_active && udp_sender.is_udp_bound() {
+            reneg_acked = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        reneg_acked,
+        "renegotiation to UDP must succeed after duplicate ACKs"
+    );
+
+    let frame = vec![0x00, 0x00, 0x00, 0x01, 0x65, 0xaa, 0xbb, 0xcc];
+    assert_eq!(
+        udp_sender.send_video_frame(&frame, 20_000, true, true, clock.now_ns()),
+        LanVideoSendOutcome::UdpSent
+    );
+    let mut got_frame = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let out = client.pump_media(&mut device_session, now_us, 16_667, 500);
+        if !out.udp_frames.is_empty() {
+            got_frame = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(got_frame, "UDP frame must arrive after auto-renegotiation");
+    assert_eq!(client.stats().udp_renegotiate_successes, 1);
+
+    client.disconnect();
+    udp_sender.stop();
+    stop.store(true, Ordering::Release);
+    host_thread.join().unwrap();
+    let _ = fs::remove_file(host_store);
+    let _ = fs::remove_file(client_store);
+}
+
+#[test]
+fn host_forced_tcp_clears_recoverable_udp_fallback() {
+    let (
+        mut client,
+        mut device_session,
+        mut host_session,
+        udp_sender,
+        clock,
+        stop,
+        host_thread,
+        host_store,
+        client_store,
+    ) = setup_streaming_lan_pair("host_force_tcp", false);
+
+    let stream_id = device_session.video_stream_id();
+    let mut now_us = 1_000_000u64;
+    assert!(client.ensure_video_config(&mut device_session, stream_id, 0, now_us));
+
+    let mut ack_template = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        device_session.pump();
+        host_session.pump();
+        for cfg_req in host_session.take_lan_video_config_messages() {
+            let ack = udp_sender.handle_video_config(&cfg_req, clock.now_ns());
+            let _ = host_session.send_lan_video_config(&ack);
+        }
+        for ack in device_session.take_lan_video_config_messages() {
+            ack_template = Some(ack);
+            client.handle_video_config_ack(&ack, now_us);
+        }
+        if ack_template.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    let udp_ack = ack_template.expect("initial UDP ACK");
+
+    // Exhaust bind retries -> recoverable TCP fallback.
+    for _ in 0..4 {
+        now_us += K_LAN_UDP_BIND_RETRY_DELAY_US + 10_000;
+        let _ = client.pump_media(&mut device_session, now_us, 16_667, 500);
+    }
+    assert!(client.stats().udp_fallback_recoverable);
+
+    // Case A: Host forces TCP with udp_port == 0.
+    let mut forced_zero_port = udp_ack;
+    forced_zero_port.flags = K_LAN_VIDEO_CONFIG_FLAG_ACK | K_LAN_VIDEO_CONFIG_FLAG_FALLBACK_TCP;
+    forced_zero_port.udp_port = 0;
+    client.handle_video_config_ack(&forced_zero_port, now_us);
+    assert!(
+        !client.stats().udp_fallback_recoverable,
+        "host-forced TCP (udp_port == 0) must clear recoverable_udp_fallback"
+    );
+    client.note_tcp_fallback_frame();
+    now_us += K_LAN_UDP_RENEGOTIATE_BASE_DELAY_US + 10_000;
+    let _ = client.pump_media(&mut device_session, now_us, 16_667, 500);
+    assert_eq!(client.stats().udp_renegotiate_attempts, 0);
+
+    // Case B: Re-establish UDP, hit bind timeout again, then receive ACK with changed flags.
+    client.handle_video_config_ack(&udp_ack, now_us);
+    assert!(client.stats().udp_active);
+    for _ in 0..4 {
+        now_us += K_LAN_UDP_BIND_RETRY_DELAY_US + 10_000;
+        let _ = client.pump_media(&mut device_session, now_us, 16_667, 500);
+    }
+    assert!(client.stats().udp_fallback_recoverable);
+
+    let mut changed_flags_ack = udp_ack;
+    changed_flags_ack.flags = K_LAN_VIDEO_CONFIG_FLAG_ACK
+        | K_LAN_VIDEO_CONFIG_FLAG_FALLBACK_TCP
+        | K_LAN_VIDEO_CONFIG_FLAG_MULTI_BLOCK_UDP;
+    client.handle_video_config_ack(&changed_flags_ack, now_us);
+    assert!(
+        !client.stats().udp_fallback_recoverable,
+        "unexpected FALLBACK_TCP flag combination must clear recoverable_udp_fallback"
+    );
+
+    client.disconnect();
+    udp_sender.stop();
+    stop.store(true, Ordering::Release);
+    host_thread.join().unwrap();
+    let _ = fs::remove_file(host_store);
+    let _ = fs::remove_file(client_store);
+}

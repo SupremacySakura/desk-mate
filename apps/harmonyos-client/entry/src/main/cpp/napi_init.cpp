@@ -1069,6 +1069,19 @@ napi_value SetAudioPlaybackEnabled(napi_env env, napi_callback_info info)
     return undef;
 }
 
+napi_value SetAutoReconnect(napi_env env, napi_callback_info info)
+{
+    const auto argv = OptionalArgs<1>(env, info);
+    bool enabled = true;
+    if (argv[0] != nullptr) {
+        (void)ReadArg(env, argv[0], enabled);
+    }
+    dm_ohos_rt_set_auto_reconnect(EnsureRuntime(), enabled);
+    napi_value undef = nullptr;
+    (void)napi_get_undefined(env, &undef);
+    return undef;
+}
+
 napi_value SetMicAecEnabled(napi_env env, napi_callback_info info)
 {
     bool enabled = true;
@@ -1803,6 +1816,7 @@ napi_value Init(napi_env env, napi_value exports)
         Method("setColorProfile", SetColorProfile),
         Method("setDynamicRangeMode", SetDynamicRangeMode),
         Method("setAudioPlaybackEnabled", SetAudioPlaybackEnabled),
+        Method("setAutoReconnect", SetAutoReconnect),
         Method("setMicAecEnabled", SetMicAecEnabled),
         Method("startMicCapture", StartMicCapture),
         Method("stopMicCapture", StopMicCapture),

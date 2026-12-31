@@ -655,6 +655,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         syncPreferredResolutionToNative();
         syncDisplayTrackpadTuning();
         NativeBridge.setAudioPlaybackEnabled(nativeHandle, audioPlayback);
+        NativeBridge.setAutoReconnect(nativeHandle, autoReconnect);
         NativeBridge.setTouchEnabled(nativeHandle, false);
 
         keyboardTrackpadView = new KeyboardTrackpadView(this, nativeHandle, isPhone,
@@ -2673,14 +2674,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             } else if ("failed".equals(engine.session)
                     || "disconnected".equals(engine.session)
                     || "stopped".equals(engine.session)) {
-                final String rawErr = !engine.lanError.isEmpty() ? engine.lanError : engine.error;
-                final boolean needPair = rawErr != null && rawErr.toLowerCase(Locale.US).contains("pairing_required");
-                final String friendlyErr = LanClientPolicy.formatLanError(engine.lanError, engine.error, lanTargetIp);
+                final String errCode = engine.lanError != null ? engine.lanError : "";
+                final String errDetail = engine.error != null ? engine.error : "";
+                final boolean needPair = (errCode + " " + errDetail).toLowerCase(Locale.US).contains("pairing_required");
+                final String friendlyErr = LanClientPolicy.formatLanError(errCode, errDetail, lanTargetIp);
                 final String failedIp = lanTargetIp;
                 final int failedPort = lanTargetPort;
                 final String failedName = lanTargetHostName;
                 final String failedFp = lanTargetFingerprint;
-                final boolean shouldEvict = LanClientPolicy.shouldEvictOnLanError(engine.lanError, engine.error);
+                final boolean shouldEvict = LanClientPolicy.shouldEvictOnLanError(errCode, errDetail);
                 lanSessionActive = false;
                 lanConnecting = false;
                 lanIsUsbIp = false;
@@ -2985,7 +2987,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                         if (displayStallSince == 0L) {
                             displayStallSince = nowMs;
                         }
-                        final long stallLimit = sessionReconfiguring
+                        final boolean sessionReconnecting =
+                            "reconnecting".equals(engine.session) || "connecting".equals(engine.session);
+                        final long stallLimit = (sessionReconfiguring || sessionReconnecting)
                             ? 6000L : DISPLAY_DISCONNECTED_TIMEOUT_MS;
                         if (nowMs - displayStallSince >= stallLimit) {
                             resetDisplayStallWatchdog();
@@ -5038,6 +5042,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             public void onToggleAutoReconnect(boolean enabled) {
                 autoReconnect = enabled;
                 prefs.edit().putBoolean(KEY_AUTO_RECONNECT, enabled).apply();
+                if (nativeHandle != 0L) {
+                    NativeBridge.setAutoReconnect(nativeHandle, enabled);
+                }
+                if (!enabled && "reconnecting".equals(keyboardReconnectState)) {
+                    clearKeyboardReconnectState();
+                }
             }
 
             @Override
@@ -5841,6 +5851,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 this, lastWindowInsets, isPhone, safeAreaMode,
                 Math.round(currentRefreshHz()), targetPortrait);
         NativeBridge.setAudioPlaybackEnabled(nativeHandle, audioPlayback);
+        NativeBridge.setAutoReconnect(nativeHandle, autoReconnect);
         NativeBridge.setPreferredCodec(nativeHandle, preferredCodec);
         NativeBridge.setStreamQuality(nativeHandle, streamQualityPreset, maxBitrateMbps);
         NativeBridge.setClientHdrCapabilities(
@@ -6555,6 +6566,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
         }
         NativeBridge.setAudioPlaybackEnabled(nativeHandle, audioPlayback);
+        NativeBridge.setAutoReconnect(nativeHandle, autoReconnect);
         displayAutoReconnectPolicy.resetForNewLinkOrManualReconnect();
         resetDisplayStallWatchdog();
         lanStreamingTrustRefreshed = false;

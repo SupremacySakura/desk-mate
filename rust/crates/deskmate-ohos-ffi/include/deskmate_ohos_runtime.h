@@ -45,6 +45,7 @@ bool dm_ohos_rt_set_preferred_refresh_hz(const void *handle, uint32_t encoded_hz
 bool dm_ohos_rt_set_preferred_resolution(const void *handle, uint32_t width,
                                          uint32_t height);
 bool dm_ohos_rt_set_touch_enabled(const void *handle, bool enabled);
+void dm_ohos_rt_set_auto_reconnect(void *handle, bool enabled);
 bool dm_ohos_rt_set_audio_playback_enabled(const void *handle, bool enabled);
 bool dm_ohos_rt_set_display_gesture_gate(const void *handle, bool gated);
 bool dm_ohos_rt_set_display_multi_finger_config(const void *handle,

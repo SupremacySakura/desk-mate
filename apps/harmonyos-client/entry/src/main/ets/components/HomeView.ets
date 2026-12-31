@@ -273,6 +273,7 @@ export struct HomeView {
   @Prop @Watch('onCardInputsChanged') lanSessionActive: boolean = false;
   @Prop @Watch('onCardInputsChanged') lanIsUsbIp: boolean = false;
   @Prop @Watch('onCardInputsChanged') lanHostIp: string = '';
+  @Prop @Watch('onCardInputsChanged') lanHostPort: number = 19820;
   @Prop @Watch('onCardInputsChanged') lanFingerprint: string = '';
   @Prop @Watch('onCardInputsChanged') lanDiscoveredHosts: Array<DiscoveredLanHost> = [];
   @Prop @Watch('onCardInputsChanged') lanTrustedHosts: Array<TrustedLanHost> = [];
@@ -453,8 +454,9 @@ export struct HomeView {
       const rtt: number = isLan ? this.lanRttMs : this.linkRttMs;
       const rttLabel: string = rtt >= 0 ? ` · ${rtt.toFixed(1)}ms` : '';
       const fpsLabel: string = this.frameReady && this.fps > 0 ? ` · ${this.fps}Hz` : '';
+      const activeLanPort: number = this.lanHostPort > 0 ? this.lanHostPort : 19820;
       const addr: string = isLan
-        ? (this.lanHostIp.length > 0 ? `${this.lanHostIp}:19820` : lanTransportDisplayName(this.activeTransport))
+        ? (this.lanHostIp.length > 0 ? `${this.lanHostIp}:${activeLanPort}` : lanTransportDisplayName(this.activeTransport))
         : 'USB 直连通道';
       const statusStr: string = this.frameReady
         ? `已就绪${fpsLabel}${rttLabel}`
@@ -478,7 +480,7 @@ export struct HomeView {
         paired: true,
         isActiveSession: true,
         lanIp: isLan ? this.lanHostIp : '',
-        lanPort: 19820,
+        lanPort: isLan ? activeLanPort : 19820,
         lanFingerprint: isLan ? this.lanFingerprint : ''
       });
       if (isLan && this.lanHostIp.length > 0) {

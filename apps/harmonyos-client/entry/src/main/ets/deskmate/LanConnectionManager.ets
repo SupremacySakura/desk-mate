@@ -40,6 +40,7 @@ export interface LanStartOptions {
   fecMode?: number;
   preferUdpVideo?: boolean;
   allowPreemptUsb?: boolean;
+  autoReconnect?: boolean;
 }
 
 export interface LanQrScanResult {
@@ -152,27 +153,76 @@ export function isCgnatTailscaleIpv4(rawIp: string): boolean {
   return octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
 }
 
+export interface NormalizedLanError {
+  code: string;
+  detail: string;
+}
+
+export function normalizeLanErrorCode(lanError?: string, detail?: string): NormalizedLanError {
+  const rawCode: string = lanError !== undefined ? lanError.trim() : '';
+  const rawDetail: string = detail !== undefined ? detail.trim() : '';
+  const colonIdx: number = rawCode.indexOf(':');
+  if (colonIdx >= 0) {
+    const prefix: string = rawCode.slice(0, colonIdx).trim().toLowerCase();
+    const suffix: string = rawCode.slice(colonIdx + 1).trim();
+    return {
+      code: prefix,
+      detail: rawDetail.length > 0 ? rawDetail : suffix
+    };
+  }
+  return {
+    code: rawCode.toLowerCase(),
+    detail: rawDetail
+  };
+}
+
+export function shouldEvictLanIpForError(lanError?: string, detail?: string): boolean {
+  const norm: NormalizedLanError = normalizeLanErrorCode(lanError, detail);
+  const code: string = norm.code;
+  const det: string = norm.detail.toLowerCase();
+  return code === 'connect_failed' ||
+    code === 'handshake_timeout' ||
+    code === 'connect_timeout' ||
+    code === 'connect_refused' ||
+    det === 'connect_timeout' ||
+    det === 'connect_refused' ||
+    det === 'handshake_timeout';
+}
+
 export function lanErrorDisplayMessage(code: string, detail?: string, targetIp?: string): string {
-  if (code === 'pairing_required') {
+  const rawCode: string = code !== undefined ? code.trim() : '';
+  const rawDetail: string = detail !== undefined ? detail.trim() : '';
+  const colonIdx: number = rawCode.indexOf(':');
+  const normCode: string = (colonIdx >= 0 ? rawCode.slice(0, colonIdx) : rawCode).trim().toLowerCase();
+  const normDetail: string = rawDetail.length > 0
+    ? rawDetail
+    : (colonIdx >= 0 ? rawCode.slice(colonIdx + 1).trim() : '');
+  if (normCode === 'pairing_required') {
     return '该电脑尚未配对，请输入 6 位配对码或扫描二维码';
   }
-  if (code === 'non_private_address') {
+  if (normCode === 'non_private_address') {
     return '仅支持私有局域网与 Tailscale 地址（10.x / 172.16-31.x / 192.168.x / 100.64-127.x）';
   }
-  if (code === 'invalid_qr_uri') {
+  if (normCode === 'invalid_qr_uri') {
     return '二维码格式无效或包含非局域网地址';
   }
-  if (code === 'fingerprint_mismatch') {
+  if (normCode === 'fingerprint_mismatch') {
     return '主机安全指纹校验失败，已拦截潜在中间人连接';
   }
-  if (code === 'auth_failed') {
+  if (normCode === 'auth_failed') {
     return '配对码错误或已过期，请核对电脑端 6 位配对码';
   }
-  if (code === 'usb_active') {
+  if (normCode === 'usb_active') {
     return '当前已通过 USB 有线连接，有线通道优先';
   }
-  if (code === 'connect_failed') {
-    const d: string = detail !== undefined ? detail.trim().toLowerCase() : '';
+  if (normCode === 'connect_failed' ||
+      normCode === 'connect_unreachable' ||
+      normCode === 'connect_timeout' ||
+      normCode === 'connect_refused' ||
+      normCode === 'connect_permission_denied') {
+    const d: string = normDetail.length > 0
+      ? normDetail.toLowerCase()
+      : (normCode !== 'connect_failed' ? normCode : '');
     const isTailscale: boolean = targetIp !== undefined && isCgnatTailscaleIpv4(targetIp);
     if (d === 'connect_unreachable') {
       return isTailscale
@@ -194,13 +244,18 @@ export function lanErrorDisplayMessage(code: string, detail?: string, targetIp?:
       ? '无法连接该 Tailscale 节点，请确认 VPN / Tailscale 已生效且电脑端已开启局域网服务'
       : '无法连接该电脑，请确认与电脑处于同一局域网并开启局域网服务';
   }
-  if (code === 'handshake_failed') {
+  if (normCode === 'handshake_timeout') {
+    return '局域网安全握手超时，请确认网络畅通后重试';
+  }
+  if (normCode === 'handshake_failed') {
     return '局域网安全握手失败，请重试';
   }
-  if (code === 'disconnected') {
+  if (normCode === 'disconnected') {
     return '局域网连接已断开';
   }
-  return code.length > 0 ? `局域网连接异常（${code}）` : '';
+  return normCode.length > 0
+    ? (normDetail.length > 0 ? `局域网连接异常（${normCode}: ${normDetail}）` : `局域网连接异常（${normCode}）`)
+    : '';
 }
 
 export function lanFecModeDisplayName(mode: number): string {
@@ -513,7 +568,8 @@ export class LanConnectionManager {
         : 'HarmonyOS DeskMate',
       'fecMode': options.fecMode !== undefined ? options.fecMode : 0,
       'preferUdpVideo': options.preferUdpVideo !== undefined ? options.preferUdpVideo : true,
-      'allowPreemptUsb': options.allowPreemptUsb === true
+      'allowPreemptUsb': options.allowPreemptUsb === true,
+      'autoReconnect': options.autoReconnect !== undefined ? options.autoReconnect : true
     };
     try {
       return native.startLan(JSON.stringify(payload));

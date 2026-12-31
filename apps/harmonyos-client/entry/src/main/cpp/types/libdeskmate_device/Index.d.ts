@@ -31,6 +31,7 @@ export const setStreamQuality: (preset: number, maxBitrateMbps: number) => boole
 export const setColorProfile: (colorMode: number) => boolean;
 export const setDynamicRangeMode: (dynamicRangeMode: number) => boolean;
 export const setAudioPlaybackEnabled: (enabled: boolean) => void;
+export const setAutoReconnect: (enabled: boolean) => void;
 export const setMicAecEnabled: (enabled: boolean) => boolean;
 export const startMicCapture: (
   expectedSessionGen?: number,

@@ -57,6 +57,18 @@ fn fec_mode_from_u8(mode: u8) -> LanFecMode {
     }
 }
 
+fn format_lan_error(err: LanClientError, detail: &str) -> String {
+    if err == LanClientError::None {
+        return String::new();
+    }
+    let name = lan_client_error_name(err);
+    if detail.is_empty() || detail == name {
+        name.to_owned()
+    } else {
+        format!("{name}: {detail}")
+    }
+}
+
 fn map_client_stats(s: &LanClientStats, tcp_video_bytes_received: u64) -> LanLinkStats {
     LanLinkStats {
         is_usb_ip: s.is_usb_ip,
@@ -83,13 +95,7 @@ fn map_client_stats(s: &LanClientStats, tcp_video_bytes_received: u64) -> LanLin
         tcp_video_bytes_received,
         tcp_fallback_frames: s.tcp_fallback_frames,
         tcp_video_frames: s.tcp_video_frames,
-        error: if s.last_error == LanClientError::None {
-            String::new()
-        } else if !s.last_error_detail.is_empty() {
-            s.last_error_detail.clone()
-        } else {
-            lan_client_error_name(s.last_error).to_owned()
-        },
+        error: format_lan_error(s.last_error, &s.last_error_detail),
     }
 }
 
@@ -276,12 +282,7 @@ impl LanTransportConnector for TransportLanConnector {
         let err = lan_client.connect(store.inner_mut(), &req, Some(cancel));
         if err != LanClientError::None {
             let detail = lan_client.stats().last_error_detail;
-            let name = lan_client_error_name(err);
-            return Err(if detail.is_empty() || detail == name {
-                name.to_owned()
-            } else {
-                format!("{name}: {detail}")
-            });
+            return Err(format_lan_error(err, &detail));
         }
 
         let Some(enc_io) = lan_client.take_encrypted_io() else {

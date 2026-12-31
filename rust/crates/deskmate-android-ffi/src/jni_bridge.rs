@@ -1020,6 +1020,14 @@ jni_handle_fn! {
 }
 
 jni_handle_fn! {
+    Java_dev_deskmate_client_NativeBridge_setAutoReconnect(
+        enabled: jboolean,
+    ) -> () |runtime| {
+        runtime.set_auto_reconnect(enabled != JNI_FALSE);
+    }
+}
+
+jni_handle_fn! {
     Java_dev_deskmate_client_NativeBridge_setAudioPlaybackEnabled(
         enabled: jboolean,
     ) -> () |runtime| {

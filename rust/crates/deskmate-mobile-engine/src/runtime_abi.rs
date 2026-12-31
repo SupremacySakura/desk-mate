@@ -845,6 +845,7 @@ unsafe extern "C" fn start_lan<T: MobileRuntimeHandle>(
             prefer_udp_video: raw.prefer_udp_video,
             allow_preempt_usb: raw.allow_preempt_usb,
             target_is_usb_ip_hint: raw.target_is_usb_ip_hint,
+            auto_reconnect: true,
         };
         rt.start_lan(options)
     }))

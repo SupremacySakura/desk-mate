@@ -747,7 +747,10 @@ pub struct LanClientSession {
     pending_fallback_config_notify: bool,
     renegotiate_seen_tcp_frame: bool,
     udp_renegotiate_attempts: u8,
-    pending_self_fallback_acks: u8,
+    /// `(video_stream_id, key_epoch)` for which the client initiated a
+    /// recoverable TCP fallback after UDP bind timeout, so duplicate/delayed
+    /// `FALLBACK_TCP` echo ACKs are recognized idempotently.
+    self_fallback_origin: Option<(u32, u8)>,
     renegotiate_earliest_us: u64,
     last_tcp_video_seq: Option<u32>,
     legacy_udp_keyframe_for_request: Option<u32>,
@@ -823,7 +826,7 @@ impl LanClientSession {
             pending_fallback_config_notify: false,
             renegotiate_seen_tcp_frame: false,
             udp_renegotiate_attempts: 0,
-            pending_self_fallback_acks: 0,
+            self_fallback_origin: None,
             renegotiate_earliest_us: 0,
             last_tcp_video_seq: None,
             legacy_udp_keyframe_for_request: None,
@@ -1272,7 +1275,7 @@ impl LanClientSession {
         self.pending_fallback_config_notify = false;
         self.renegotiate_seen_tcp_frame = false;
         self.udp_renegotiate_attempts = 0;
-        self.pending_self_fallback_acks = 0;
+        self.self_fallback_origin = None;
         self.renegotiate_earliest_us = 0;
         self.last_tcp_video_seq = None;
         self.legacy_udp_keyframe_for_request = None;
@@ -1507,7 +1510,7 @@ impl LanClientSession {
         self.recoverable_udp_fallback = false;
         self.renegotiate_seen_tcp_frame = false;
         self.udp_renegotiate_attempts = 0;
-        self.pending_self_fallback_acks = 0;
+        self.self_fallback_origin = None;
         self.renegotiate_earliest_us = 0;
         let mut m = self.media.lock().unwrap_or_else(|e| e.into_inner());
         m.renegotiate_in_flight = false;
@@ -1712,14 +1715,15 @@ impl LanClientSession {
         let should_reset_stats = stream_changed || force_tcp != was_fallback_tcp;
 
         let reneg_successes = if force_tcp {
+            let expected_self_fallback_flags =
+                K_LAN_VIDEO_CONFIG_FLAG_ACK | K_LAN_VIDEO_CONFIG_FLAG_FALLBACK_TCP;
             let is_self_fallback_echo = !stream_changed
                 && !host_forced_tcp
                 && ack_has_fallback_flag
-                && self.pending_self_fallback_acks > 0;
-            if is_self_fallback_echo {
-                self.pending_self_fallback_acks -= 1;
-            } else {
-                self.pending_self_fallback_acks = 0;
+                && ack.flags == expected_self_fallback_flags
+                && self.self_fallback_origin == Some((ack.video_stream_id, ack.key_epoch));
+            if !is_self_fallback_echo {
+                self.self_fallback_origin = None;
                 self.recoverable_udp_fallback = false;
                 self.renegotiate_seen_tcp_frame = false;
                 self.renegotiate_earliest_us = 0;
@@ -1748,6 +1752,7 @@ impl LanClientSession {
             self.udp_active = true;
             self.pending_fallback_config_notify = false;
             self.legacy_udp_keyframe_for_request = None;
+            self.self_fallback_origin = None;
             self.recoverable_udp_fallback = false;
             self.renegotiate_seen_tcp_frame = false;
             self.renegotiate_earliest_us = 0;
@@ -2122,16 +2127,19 @@ impl LanClientSession {
                 self.config_in_flight = false;
                 self.pending_fallback_config_notify = true;
                 self.renegotiate_seen_tcp_frame = false;
+                let fallback_stream_id = self.video_stream_id.max(self.desired_config_stream_id);
                 self.recoverable_udp_fallback = self.udp.is_some()
+                    && fallback_stream_id != 0
                     && self.udp_renegotiate_attempts < K_LAN_UDP_RENEGOTIATE_MAX_ATTEMPTS;
                 if self.recoverable_udp_fallback {
                     let backoff_us =
                         K_LAN_UDP_RENEGOTIATE_BASE_DELAY_US << self.udp_renegotiate_attempts.min(3);
                     self.renegotiate_earliest_us = now_us.saturating_add(backoff_us);
+                    self.self_fallback_origin = Some((fallback_stream_id, self.key_epoch));
                 } else {
                     self.renegotiate_earliest_us = 0;
+                    self.self_fallback_origin = None;
                 }
-                self.pending_self_fallback_acks = self.pending_self_fallback_acks.saturating_add(1);
                 let reneg_successes = {
                     let mut m = self.media.lock().unwrap_or_else(|e| e.into_inner());
                     m.renegotiate_in_flight = false;

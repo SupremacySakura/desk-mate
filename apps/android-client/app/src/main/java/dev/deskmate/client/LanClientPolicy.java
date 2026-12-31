@@ -1134,17 +1134,45 @@ final class LanClientPolicy {
             && !"idle".equals(stage);
     }
 
+    private static boolean isEvictableLanErrorToken(String token) {
+        return "connect_failed".equals(token)
+            || "handshake_timeout".equals(token)
+            || "connect_refused".equals(token)
+            || "connect_timeout".equals(token);
+    }
+
+    private static boolean isNonEvictableLanErrorToken(String token) {
+        return "pin_required".equals(token)
+            || "pin_invalid".equals(token)
+            || "pairing_required".equals(token)
+            || "auth_failed".equals(token)
+            || "fingerprint_mismatch".equals(token)
+            || "host_busy".equals(token);
+    }
+
     static boolean shouldEvictOnLanError(String code, String detail) {
-        final String c = code != null ? code.trim().toLowerCase(Locale.US) : "";
-        final String d = detail != null ? detail.trim().toLowerCase(Locale.US) : "";
-        return "connect_failed".equals(c)
-            || "handshake_timeout".equals(c)
-            || "connect_refused".equals(c)
-            || "connect_timeout".equals(c)
-            || "connect_failed".equals(d)
-            || "handshake_timeout".equals(d)
-            || "connect_refused".equals(d)
-            || "connect_timeout".equals(d);
+        boolean matchedEvictable = false;
+        final String[] inputs = { code, detail };
+        for (int i = 0; i < inputs.length; i++) {
+            final String raw = inputs[i];
+            if (raw == null || raw.isEmpty()) {
+                continue;
+            }
+            final String[] parts = raw.toLowerCase(Locale.US).split(":");
+            for (int j = 0; j < parts.length; j++) {
+                final String token = parts[j].trim();
+                if (token.isEmpty()) {
+                    continue;
+                }
+                if (isNonEvictableLanErrorToken(token)) {
+                    return false;
+                }
+                if (isEvictableLanErrorToken(token)) {
+                    matchedEvictable = true;
+                }
+            }
+        }
+        return matchedEvictable;
     }
 
     private static final String[][] TRANSPORT_LABEL_TABLE = {

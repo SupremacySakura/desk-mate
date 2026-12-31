@@ -374,6 +374,7 @@ pub struct LanConnectOptions {
     pub prefer_udp_video: bool,
     pub allow_preempt_usb: bool,
     pub target_is_usb_ip_hint: bool,
+    pub auto_reconnect: bool,
 }
 
 impl Default for LanConnectOptions {
@@ -390,6 +391,7 @@ impl Default for LanConnectOptions {
             prefer_udp_video: true,
             allow_preempt_usb: false,
             target_is_usb_ip_hint: false,
+            auto_reconnect: true,
         }
     }
 }
@@ -1512,6 +1514,7 @@ struct RuntimeShared<V, A, M> {
     wake: WakeSignal,
     running: AtomicBool,
     lan_running: AtomicBool,
+    auto_reconnect_enabled: AtomicBool,
     stop_requested: AtomicBool,
     lan_stop_requested: AtomicBool,
     active_usb_gen: Arc<AtomicU64>,
@@ -1876,6 +1879,7 @@ where
                 wake: WakeSignal::new(),
                 running: AtomicBool::new(false),
                 lan_running: AtomicBool::new(false),
+                auto_reconnect_enabled: AtomicBool::new(true),
                 stop_requested: AtomicBool::new(false),
                 lan_stop_requested: AtomicBool::new(false),
                 active_usb_gen: Arc::new(AtomicU64::new(0)),
@@ -2712,6 +2716,12 @@ where
         let _ = self.shared.sync_touch_events(release);
         self.shared
             .enqueue_command(RuntimeCommand::SetTouchEnabled(enabled));
+    }
+
+    pub fn set_auto_reconnect(&self, enabled: bool) {
+        self.shared
+            .auto_reconnect_enabled
+            .store(enabled, Ordering::Release);
     }
 
     pub fn set_audio_playback_enabled(&self, enabled: bool) {
@@ -5434,6 +5444,35 @@ fn resolve_qr_port(qr_uri: &str) -> u16 {
     }
 }
 
+fn split_lan_error(raw: &str) -> (&str, &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ("", "");
+    }
+    if let Some((code, detail)) = trimmed.split_once(':') {
+        let code = code.trim();
+        let detail = detail.trim();
+        if !code.is_empty() {
+            if !detail.is_empty() {
+                return (code, detail);
+            }
+            return (code, code);
+        }
+    }
+    (trimmed, trimmed)
+}
+
+fn set_snapshot_lan_error(snap: &mut RuntimeSnapshotFields, raw: &str, also_set_error: bool) {
+    let (code, detail) = split_lan_error(raw);
+    if code.is_empty() {
+        return;
+    }
+    snap.lan_error = code.to_owned();
+    if also_set_error {
+        snap.error = detail.to_owned();
+    }
+}
+
 fn wait_lan_reconnect_backoff<V, A, M>(
     shared: &RuntimeShared<V, A, M>,
     worker_gen: u64,
@@ -5575,7 +5614,10 @@ fn lan_worker_main<V, A, M>(
                     || shared.lan_stop_requested.load(Ordering::Acquire)
                     || shared.stop_requested.load(Ordering::Acquire)
                     || !is_lan_current(&shared, worker_gen);
+                let auto_reconnect_allowed = cur_options.auto_reconnect
+                    && shared.auto_reconnect_enabled.load(Ordering::Acquire);
                 if auto_reconnect_attempts > 0
+                    && auto_reconnect_allowed
                     && !stop_req
                     && auto_reconnect_attempts < LAN_AUTO_RECONNECT_MAX_ATTEMPTS
                 {
@@ -5595,7 +5637,7 @@ fn lan_worker_main<V, A, M>(
                         let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                         snap.state = "reconnecting".to_owned();
                         clear_snapshot_mic_flags(&mut snap);
-                        snap.lan_error = err;
+                        set_snapshot_lan_error(&mut snap, &err, true);
                     }
                     let proceed = wait_lan_reconnect_backoff(
                         &shared,
@@ -5878,7 +5920,12 @@ fn lan_worker_main<V, A, M>(
                     && have_trusted_reconnect
                     && !stop_req
                     && is_retryable_lan_drop(term_failure);
-                if transient_lan_drop && auto_reconnect_attempts < LAN_AUTO_RECONNECT_MAX_ATTEMPTS {
+                let auto_reconnect_allowed = cur_options.auto_reconnect
+                    && shared.auto_reconnect_enabled.load(Ordering::Acquire);
+                if transient_lan_drop
+                    && auto_reconnect_allowed
+                    && auto_reconnect_attempts < LAN_AUTO_RECONNECT_MAX_ATTEMPTS
+                {
                     auto_reconnect_attempts += 1;
                     let now_ns = shared.clock.now_ns_val();
                     {
@@ -5897,7 +5944,7 @@ fn lan_worker_main<V, A, M>(
                                 snap.failure = session_failure_name(f).to_owned();
                             }
                             if !st.error.is_empty() {
-                                snap.lan_error = st.error;
+                                set_snapshot_lan_error(&mut snap, &st.error, true);
                             }
                         }
                     }
@@ -6120,7 +6167,8 @@ fn lan_worker_main<V, A, M>(
                 snap.lan_unrecoverable = stats.unrecoverable;
                 snap.lan_bitrate_kbps = stats.bitrate_kbps;
                 if !stats.error.is_empty() {
-                    snap.lan_error = stats.error;
+                    let set_err = snap.error.is_empty();
+                    set_snapshot_lan_error(&mut snap, &stats.error, set_err);
                 }
             }
             #[cfg(unix)]
@@ -6210,8 +6258,7 @@ fn lan_worker_main<V, A, M>(
                     snap.state = "disconnected".to_owned();
                 }
                 if let Some(err) = fatal_error {
-                    snap.lan_error = err.clone();
-                    snap.error = err;
+                    set_snapshot_lan_error(&mut snap, &err, true);
                 }
             }
             snap.worker_exits = shared.worker_exits.load(Ordering::Acquire);
@@ -10692,5 +10739,306 @@ mod tests {
             }
             let _ = release_tx.send(());
         }
+    }
+
+    #[test]
+    fn p1_04_auto_reconnect_control_and_manual_reconnect() {
+        struct ControlledDropSession {
+            trigger_drop: Arc<AtomicBool>,
+            streaming: bool,
+            stats: LanLinkStats,
+            work_modes: Arc<Mutex<Vec<WorkMode>>>,
+        }
+
+        impl LanTransportSession for ControlledDropSession {
+            fn pump(&mut self) -> bool {
+                if self.trigger_drop.load(Ordering::Acquire) {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(5));
+                true
+            }
+            fn interrupt(&self) {}
+            fn stats(&self) -> LanLinkStats {
+                self.stats.clone()
+            }
+            fn is_streaming(&self) -> bool {
+                self.streaming
+            }
+            fn tcp_port(&self) -> u16 {
+                19820
+            }
+            fn terminal_failure(&self) -> Option<SessionFailure> {
+                self.trigger_drop
+                    .load(Ordering::Acquire)
+                    .then_some(SessionFailure::HeartbeatTimeout)
+            }
+            fn set_work_mode(&mut self, mode: WorkMode) -> bool {
+                self.work_modes.lock().unwrap().push(mode);
+                true
+            }
+        }
+
+        struct ControlledDropConnector {
+            trigger_drop: Arc<AtomicBool>,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            error_msg: String,
+            work_modes: Arc<Mutex<Vec<WorkMode>>>,
+        }
+
+        impl LanTransportConnector for ControlledDropConnector {
+            fn connect(
+                &self,
+                _options: &LanConnectOptions,
+                _cancel: &AtomicBool,
+                _media: LanRuntimeMedia,
+            ) -> Result<Box<dyn LanTransportSession>, String> {
+                let idx = self.calls.fetch_add(1, Ordering::AcqRel);
+                if idx == 0 {
+                    Ok(Box::new(ControlledDropSession {
+                        trigger_drop: Arc::clone(&self.trigger_drop),
+                        streaming: true,
+                        stats: LanLinkStats {
+                            ip: "127.0.0.1".to_owned(),
+                            fingerprint: "AA:BB:CC:DD".to_owned(),
+                            error: self.error_msg.clone(),
+                            ..LanLinkStats::default()
+                        },
+                        work_modes: Arc::clone(&self.work_modes),
+                    }))
+                } else {
+                    Ok(Box::new(ControlledDropSession {
+                        trigger_drop: Arc::new(AtomicBool::new(false)),
+                        streaming: true,
+                        stats: LanLinkStats {
+                            ip: "127.0.0.1".to_owned(),
+                            fingerprint: "AA:BB:CC:DD".to_owned(),
+                            ..LanLinkStats::default()
+                        },
+                        work_modes: Arc::clone(&self.work_modes),
+                    }))
+                }
+            }
+        }
+
+        let wait_state = |rt: &MobileSessionRuntime<TestDecoder, TestAudio, CapturingMic>,
+                          expected: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while rt.shared.snapshot.lock().unwrap().state != expected {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for state={expected}, last={}",
+                    rt.shared.snapshot.lock().unwrap().state
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // Case 1: options.auto_reconnect == false disables automatic reconnect after drop.
+        {
+            let rt = MobileSessionRuntime::new(
+                TestDecoder::default(),
+                TestAudio,
+                CapturingMic::default(),
+            );
+            let drop_flag = Arc::new(AtomicBool::new(false));
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            rt.set_lan_connector(Some(Arc::new(ControlledDropConnector {
+                trigger_drop: Arc::clone(&drop_flag),
+                calls: Arc::clone(&calls),
+                error_msg: "connect_failed: connect_timeout".to_owned(),
+                work_modes: Arc::new(Mutex::new(Vec::new())),
+            })));
+            rt.start_lan(LanConnectOptions {
+                host_ip: "127.0.0.1".to_owned(),
+                tcp_port: 19820,
+                expected_fingerprint: "AA:BB:CC:DD".to_owned(),
+                auto_reconnect: false,
+                ..LanConnectOptions::default()
+            })
+            .unwrap();
+            wait_state(&rt, "streaming");
+            drop_flag.store(true, Ordering::Release);
+            wait_state(&rt, "disconnected");
+            assert_eq!(
+                calls.load(Ordering::Acquire),
+                1,
+                "auto_reconnect=false option must prevent retry"
+            );
+            let snap = rt.snapshot_json();
+            assert!(
+                snap.contains(r#""lanError":"connect_failed""#),
+                "expected structured lanError, got {snap}"
+            );
+            assert!(
+                snap.contains(r#""error":"connect_timeout""#),
+                "expected detailed error, got {snap}"
+            );
+        }
+
+        // Case 2: set_auto_reconnect(false) is NOT overwritten by start_lan(auto_reconnect: true).
+        {
+            let rt = MobileSessionRuntime::new(
+                TestDecoder::default(),
+                TestAudio,
+                CapturingMic::default(),
+            );
+            rt.set_auto_reconnect(false);
+            let drop_flag = Arc::new(AtomicBool::new(false));
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            rt.set_lan_connector(Some(Arc::new(ControlledDropConnector {
+                trigger_drop: Arc::clone(&drop_flag),
+                calls: Arc::clone(&calls),
+                error_msg: String::new(),
+                work_modes: Arc::new(Mutex::new(Vec::new())),
+            })));
+            rt.start_lan(LanConnectOptions {
+                host_ip: "127.0.0.1".to_owned(),
+                tcp_port: 19820,
+                expected_fingerprint: "AA:BB:CC:DD".to_owned(),
+                auto_reconnect: true,
+                ..LanConnectOptions::default()
+            })
+            .unwrap();
+            wait_state(&rt, "streaming");
+            drop_flag.store(true, Ordering::Release);
+            wait_state(&rt, "disconnected");
+            assert_eq!(
+                calls.load(Ordering::Acquire),
+                1,
+                "runtime set_auto_reconnect(false) must persist across start_lan"
+            );
+        }
+
+        // Case 3: default auto_reconnect=true still automatically reconnects.
+        {
+            let rt = MobileSessionRuntime::new(
+                TestDecoder::default(),
+                TestAudio,
+                CapturingMic::default(),
+            );
+            let drop_flag = Arc::new(AtomicBool::new(false));
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            rt.set_lan_connector(Some(Arc::new(ControlledDropConnector {
+                trigger_drop: Arc::clone(&drop_flag),
+                calls: Arc::clone(&calls),
+                error_msg: String::new(),
+                work_modes: Arc::new(Mutex::new(Vec::new())),
+            })));
+            rt.start_lan(LanConnectOptions {
+                host_ip: "127.0.0.1".to_owned(),
+                tcp_port: 19820,
+                expected_fingerprint: "AA:BB:CC:DD".to_owned(),
+                ..LanConnectOptions::default()
+            })
+            .unwrap();
+            wait_state(&rt, "streaming");
+            drop_flag.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while calls.load(Ordering::Acquire) < 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "auto_reconnect=true must retry after transient drop"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            wait_state(&rt, "streaming");
+            rt.stop_lan();
+        }
+
+        // Case 4: manual reconnect_session() works even when auto_reconnect is disabled.
+        {
+            let rt = MobileSessionRuntime::new(
+                TestDecoder::default(),
+                TestAudio,
+                CapturingMic::default(),
+            );
+            rt.set_auto_reconnect(false);
+            let drop_flag = Arc::new(AtomicBool::new(false));
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            rt.set_lan_connector(Some(Arc::new(ControlledDropConnector {
+                trigger_drop: Arc::clone(&drop_flag),
+                calls: Arc::clone(&calls),
+                error_msg: String::new(),
+                work_modes: Arc::new(Mutex::new(Vec::new())),
+            })));
+            rt.start_lan(LanConnectOptions {
+                host_ip: "127.0.0.1".to_owned(),
+                tcp_port: 19820,
+                expected_fingerprint: "AA:BB:CC:DD".to_owned(),
+                auto_reconnect: false,
+                ..LanConnectOptions::default()
+            })
+            .unwrap();
+            wait_state(&rt, "streaming");
+            assert!(rt.reconnect_session());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while calls.load(Ordering::Acquire) < 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "manual reconnect must not be blocked by auto_reconnect=false"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            wait_state(&rt, "streaming");
+            rt.stop_lan();
+        }
+    }
+
+    #[test]
+    fn p1_05_lan_error_splits_code_and_detail_in_json_snapshot() {
+        assert_eq!(split_lan_error(""), ("", ""));
+        assert_eq!(
+            split_lan_error("connect_failed: connect_timeout"),
+            ("connect_failed", "connect_timeout")
+        );
+        assert_eq!(
+            split_lan_error("handshake_timeout"),
+            ("handshake_timeout", "handshake_timeout")
+        );
+        assert_eq!(
+            split_lan_error("identity_store_error: permission denied: /x"),
+            ("identity_store_error", "permission denied: /x")
+        );
+        assert_eq!(
+            split_lan_error("pin_required: "),
+            ("pin_required", "pin_required")
+        );
+
+        struct FailingLanConnector;
+        impl LanTransportConnector for FailingLanConnector {
+            fn connect(
+                &self,
+                _options: &LanConnectOptions,
+                _cancel: &AtomicBool,
+                _media: LanRuntimeMedia,
+            ) -> Result<Box<dyn LanTransportSession>, String> {
+                Err("connect_failed: connect_timeout".to_owned())
+            }
+        }
+
+        let rt =
+            MobileSessionRuntime::new(TestDecoder::default(), TestAudio, CapturingMic::default());
+        rt.set_lan_connector(Some(Arc::new(FailingLanConnector)));
+        rt.start_lan(LanConnectOptions {
+            host_ip: "127.0.0.1".to_owned(),
+            tcp_port: 19820,
+            ..LanConnectOptions::default()
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while rt.shared.snapshot.lock().unwrap().state != "disconnected" {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let json = rt.snapshot_json();
+        assert!(
+            json.contains(r#""lanError":"connect_failed""#),
+            "expected pure code lanError, got {json}"
+        );
+        assert!(
+            json.contains(r#""error":"connect_timeout""#),
+            "expected detail error, got {json}"
+        );
     }
 }

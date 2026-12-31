@@ -239,6 +239,40 @@ public final class Step3bUiAndKeyboardTest {
         check(uiModels.contains("ThemeTokens.isDisplayReconnectGraceActive("),
             "UiModels delegates isDisplayReconnectGraceActive to ThemeTokens");
 
+        final String nativeBridge = readSource(base + "NativeBridge.java");
+        check(nativeBridge.contains("static native void setAutoReconnect(long handle, boolean enabled);"),
+            "NativeBridge declares setAutoReconnect");
+
+        final int createIdx = main.indexOf("nativeHandle = NativeBridge.create();");
+        final int initSyncIdx = main.indexOf("NativeBridge.setAutoReconnect(nativeHandle, autoReconnect);", createIdx);
+        check(createIdx >= 0 && initSyncIdx > createIdx,
+            "MainActivity syncs autoReconnect after NativeBridge.create()");
+
+        final int toggleIdx = main.indexOf("public void onToggleAutoReconnect(boolean enabled)");
+        final int toggleSyncIdx = main.indexOf("NativeBridge.setAutoReconnect(nativeHandle, enabled);", toggleIdx);
+        check(toggleIdx >= 0 && toggleSyncIdx > toggleIdx,
+            "onToggleAutoReconnect forwards setting to NativeBridge.setAutoReconnect");
+        final int toggleCancelIdx = main.indexOf("clearKeyboardReconnectState();", toggleIdx);
+        check(toggleCancelIdx > toggleIdx && toggleCancelIdx < toggleIdx + 450,
+            "onToggleAutoReconnect cancels pending keyboard reconnect timer when disabled");
+
+        final int startLanFnIdx = main.indexOf("private void startLanConnection(String hostIp, int port, String pin, String qrUri,\n                                    String expectedFingerprint, String hostName,\n                                    boolean isUsbIpHint, boolean userInitiated)");
+        final int startLanSyncIdx = main.indexOf("NativeBridge.setAutoReconnect(nativeHandle, autoReconnect);", startLanFnIdx);
+        final int startLanCallIdx = main.indexOf("NativeBridge.startLanWithOptions(", startLanFnIdx);
+        check(startLanFnIdx >= 0 && startLanSyncIdx > startLanFnIdx && startLanCallIdx > startLanSyncIdx,
+            "startLanConnection syncs autoReconnect before NativeBridge.startLanWithOptions");
+
+        final int startUsbFnIdx = main.indexOf("started = NativeBridge.start(nativeHandle, pendingDescriptor.getFd(),");
+        final int startUsbSyncIdx = main.lastIndexOf("NativeBridge.setAutoReconnect(nativeHandle, autoReconnect);", startUsbFnIdx);
+        check(startUsbFnIdx >= 0 && startUsbSyncIdx >= 0 && startUsbFnIdx - startUsbSyncIdx < 1200,
+            "startSession syncs autoReconnect before NativeBridge.start");
+
+        check(main.contains("(errCode + \" \" + errDetail).toLowerCase(Locale.US).contains(\"pairing_required\")"),
+            "LAN failure handler checks both lanError and error for pairing_required");
+        check(main.contains("\"reconnecting\".equals(engine.session) || \"connecting\".equals(engine.session)")
+                && main.contains("(sessionReconfiguring || sessionReconnecting)"),
+            "display stall guard grants extended window for reconnecting/connecting states");
+
         final int termIdx = main.indexOf("if (\"disconnected\".equals(engine.session)");
         check(termIdx >= 0, "terminal disconnect branch exists");
         final int termGraceIdx = main.indexOf("UiModels.isDisplayReconnectGraceActive(", termIdx);

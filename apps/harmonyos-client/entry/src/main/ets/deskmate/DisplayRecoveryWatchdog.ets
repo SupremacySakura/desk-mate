@@ -4,6 +4,25 @@ export const DISPLAY_RECENT_ACTIVITY_WINDOW_MS: number = 1500;
 export const DISPLAY_MAX_AUTO_RECONNECT_ATTEMPTS: number = 1;
 export const DISPLAY_HEALTHY_RESET_MIN_FRAMES: number = 30;
 export const DISPLAY_HEALTHY_RESET_MIN_DURATION_MS: number = 5000;
+export const DISPLAY_LAN_RECOVERY_BUDGET_MS: number = 20000;
+
+export function isSessionRecovering(sessionState: string, activeTransport: string): boolean {
+  const s: string = (sessionState || '').trim().toLowerCase();
+  const t: string = (activeTransport || '').trim().toLowerCase();
+  return s === 'reconnecting' ||
+    s === 'connecting' ||
+    s === 'handshaking' ||
+    t === 'lan_connecting';
+}
+
+export function isTerminalDisplaySession(sessionState: string): boolean {
+  const s: string = (sessionState || '').trim().toLowerCase();
+  return s === 'disconnected' ||
+    s === 'stopped' ||
+    s === 'failed' ||
+    s === 'error' ||
+    s === 'idle';
+}
 
 export interface DisplayRecoveryWatchdogSample {
   nowMs: number;

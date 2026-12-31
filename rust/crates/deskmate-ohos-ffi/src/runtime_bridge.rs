@@ -251,6 +251,7 @@ fn parse_ohos_lan_connect_options(
     };
     let prefer_udp_video = json_bool_field(json, "preferUdpVideo", true);
     let allow_preempt_usb = json_bool_field(json, "allowPreemptUsb", false);
+    let auto_reconnect = json_bool_field(json, "autoReconnect", true);
 
     let mut target_ip = host_ip;
     let mut target_port = tcp_port;
@@ -281,6 +282,7 @@ fn parse_ohos_lan_connect_options(
         prefer_udp_video,
         allow_preempt_usb,
         target_is_usb_ip_hint: target_is_usb_ip,
+        auto_reconnect,
     })
 }
 
@@ -587,6 +589,17 @@ pub unsafe extern "C" fn dm_ohos_rt_set_display_trackpad_tuning(
     }))
     .unwrap_or(0)
 }
+/// # Safety
+/// `handle` must be a live runtime handle.
+#[no_mangle]
+pub unsafe extern "C" fn dm_ohos_rt_set_auto_reconnect(handle: *mut c_void, enabled: bool) {
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        if let Some(rt) = runtime_mut(handle) {
+            rt.set_auto_reconnect(enabled);
+        }
+    }));
+}
+
 rt_mut_unit_bool_fn!(
     dm_ohos_rt_set_audio_playback_enabled(enabled: bool) => |rt| {
         rt.set_audio_playback_enabled(enabled);
@@ -1238,6 +1251,35 @@ mod tests {
             assert!(dm_ohos_rt_set_mic_aec_enabled(handle, true));
             dm_ohos_rt_set_clipboard_callback(handle, None, ptr::null_mut());
             let _cb_fn: Option<EngineClipboardCallbackFn> = Some(cb);
+            dm_ohos_runtime_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn parse_ohos_lan_connect_options_parses_auto_reconnect() {
+        let omitted = r#"{"hostIp":"192.168.1.50","trustStorePath":"/tmp/trust.json"}"#;
+        let opts = parse_ohos_lan_connect_options(omitted, false).expect("omitted autoReconnect");
+        assert!(opts.auto_reconnect);
+
+        let disabled =
+            r#"{"hostIp":"192.168.1.50","autoReconnect":false,"trustStorePath":"/tmp/trust.json"}"#;
+        let opts = parse_ohos_lan_connect_options(disabled, false).expect("false autoReconnect");
+        assert!(!opts.auto_reconnect);
+
+        let enabled =
+            r#"{"hostIp":"192.168.1.50","autoReconnect":true,"trustStorePath":"/tmp/trust.json"}"#;
+        let opts = parse_ohos_lan_connect_options(enabled, false).expect("true autoReconnect");
+        assert!(opts.auto_reconnect);
+    }
+
+    #[test]
+    fn runtime_set_auto_reconnect_accepts_live_and_null_handle() {
+        let handle = dm_ohos_runtime_create();
+        assert!(!handle.is_null());
+        unsafe {
+            dm_ohos_rt_set_auto_reconnect(ptr::null_mut(), false);
+            dm_ohos_rt_set_auto_reconnect(handle, false);
+            dm_ohos_rt_set_auto_reconnect(handle, true);
             dm_ohos_runtime_destroy(handle);
         }
     }

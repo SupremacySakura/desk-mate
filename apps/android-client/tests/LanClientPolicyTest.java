@@ -194,13 +194,31 @@ public final class LanClientPolicyTest {
         final List<LanClientPolicy.LanHostEntry> tExpired = cache.update(Collections.emptyList(), 22_001L);
         check(tExpired.isEmpty(), "host expires after 12s TTL");
 
-        // Error eviction classifier
+        // Error eviction classifier (structured, colon-joined legacy, and non-evictable cases)
         check(LanClientPolicy.shouldEvictOnLanError("connect_failed", ""), "evict on connect_failed");
         check(LanClientPolicy.shouldEvictOnLanError("handshake_timeout", ""), "evict on handshake_timeout");
         check(LanClientPolicy.shouldEvictOnLanError("connect_failed", "connect_refused"), "evict on connect_refused");
+        check(LanClientPolicy.shouldEvictOnLanError("connect_failed", "connect_timeout"), "evict on structured connect_timeout");
         check(LanClientPolicy.shouldEvictOnLanError("", "connect_timeout"), "evict on connect_timeout");
+        check(LanClientPolicy.shouldEvictOnLanError("connect_failed: connect_timeout", ""), "evict on colon-joined connect_timeout");
+        check(LanClientPolicy.shouldEvictOnLanError("connect_failed: connect_refused", ""), "evict on colon-joined connect_refused");
+        check(LanClientPolicy.shouldEvictOnLanError("", "connect_failed: connect_timeout"), "evict on colon-joined detail");
+        check(LanClientPolicy.shouldEvictOnLanError("handshake_timeout: timed out", ""), "evict on colon-joined handshake_timeout");
+        check(LanClientPolicy.shouldEvictOnLanError("  CONNECT_FAILED : CONNECT_REFUSED  ", ""), "evict case/whitespace normalized");
         check(!LanClientPolicy.shouldEvictOnLanError("pairing_required", ""), "do not evict on pairing_required");
         check(!LanClientPolicy.shouldEvictOnLanError("auth_failed", ""), "do not evict on auth_failed");
+        check(!LanClientPolicy.shouldEvictOnLanError("pin_required", ""), "do not evict on pin_required");
+        check(!LanClientPolicy.shouldEvictOnLanError("pin_invalid", ""), "do not evict on pin_invalid");
+        check(!LanClientPolicy.shouldEvictOnLanError("fingerprint_mismatch", ""), "do not evict on fingerprint_mismatch");
+        check(!LanClientPolicy.shouldEvictOnLanError("host_busy", ""), "do not evict on host_busy");
+        check(!LanClientPolicy.shouldEvictOnLanError("connect_failed", "pin_required"), "do not evict when detail is pin_required");
+        check(!LanClientPolicy.shouldEvictOnLanError("connect_failed: pin_invalid", ""), "do not evict on colon-joined pin_invalid");
+        check(!LanClientPolicy.shouldEvictOnLanError("connect_failed", "fingerprint_mismatch"), "do not evict when detail is fingerprint_mismatch");
+        check(!LanClientPolicy.shouldEvictOnLanError("connect_failed: host_busy", ""), "do not evict on colon-joined host_busy");
+        check(!LanClientPolicy.shouldEvictOnLanError("connect_failed", "pairing_required"), "do not evict when detail is pairing_required");
+        check(!LanClientPolicy.shouldEvictOnLanError(null, null), "do not evict on null");
+        check(!LanClientPolicy.shouldEvictOnLanError("", ""), "do not evict on empty");
+        check(!LanClientPolicy.shouldEvictOnLanError("unknown_error", "something"), "do not evict on unknown error");
     }
 
     private static void testUsbAoaArbitration() {
@@ -272,6 +290,8 @@ public final class LanClientPolicyTest {
         check(LanClientPolicy.formatLanError("connect_failed", "connect_timeout", "100.88.1.2").contains("19820"), "ts timeout hint");
         check(LanClientPolicy.formatLanError("connect_failed", "connect_refused", "192.168.1.2").contains("拒绝连接"), "refused hint");
         check(LanClientPolicy.formatLanError("connect_failed", "connect_permission_denied", "192.168.1.2").contains("受限"), "perm denied hint");
+        check(LanClientPolicy.formatLanError("connect_failed: connect_timeout", "", "192.168.1.2").contains("连接超时"), "legacy colon-joined timeout hint");
+        check(LanClientPolicy.formatLanError("connect_failed: connect_refused", "", "192.168.1.2").contains("拒绝连接"), "legacy colon-joined refused hint");
     }
 
     private static void testFecModes() {
