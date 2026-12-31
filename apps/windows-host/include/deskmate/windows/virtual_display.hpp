@@ -42,6 +42,32 @@ struct VirtualDisplayStatus {
 [[nodiscard]] std::string virtual_display_create_failure_text(
     bool driver_installed);
 
+enum class VirtualDisplayFailureCategory {
+  None = 0,
+  DriverMissing,
+  TopologyConflict,
+  ResolutionConflict,
+  CaptureFailure,
+  DriverOperationFailed,
+};
+
+struct VirtualDisplayFailureInfo {
+  VirtualDisplayFailureCategory category{VirtualDisplayFailureCategory::None};
+  std::string code;
+  std::string detail;
+  std::string user_message;
+};
+
+[[nodiscard]] const char* virtual_display_failure_category_name(
+    VirtualDisplayFailureCategory category) noexcept;
+[[nodiscard]] VirtualDisplayFailureCategory
+classify_virtual_display_failure(bool driver_installed,
+                                 std::string_view stage,
+                                 std::string_view reason) noexcept;
+[[nodiscard]] std::string format_virtual_display_user_error(
+    VirtualDisplayFailureCategory category,
+    std::string_view fallback_detail = {});
+
 // Exponential backoff for consecutive virtual display creation failures,
 // preventing a broken attach from re-issuing VDD_IOCTL_ADD on every
 // retry/reconnect. Deterministic configuration failures pause only the matching
@@ -59,6 +85,7 @@ struct VirtualDisplayCreateBackoff {
     std::string stage;
     std::uint32_t error_code{0};
     bool paused{false};
+    VirtualDisplayFailureInfo last_failure;
   };
 
   int consecutive_failures{0};
@@ -67,6 +94,9 @@ struct VirtualDisplayCreateBackoff {
   bool topology_paused{false};
   std::string paused_topology_fingerprint;
   std::unordered_map<std::string, ScopedFailureEntry> scoped_failures;
+  VirtualDisplayFailureInfo last_global_failure;
+  bool manual_retry_all_once{false};
+  std::unordered_set<std::string> manual_retry_device_scopes;
 
   [[nodiscard]] bool allows(std::int64_t now_ms) const noexcept;
   [[nodiscard]] bool allows(std::int64_t now_ms,
@@ -94,6 +124,15 @@ struct VirtualDisplayCreateBackoff {
       const std::string& topology_fingerprint,
       const std::string& request_scope, const std::string& stage,
       std::uint32_t error_code);
+  void grant_manual_retry_once(std::string_view device_scope = {});
+  [[nodiscard]] bool consume_manual_retry_once(std::string_view request_scope);
+  void set_last_failure(const std::string& topology_fingerprint,
+                        const std::string& request_scope,
+                        const VirtualDisplayFailureInfo& info);
+  void set_last_global_failure(const VirtualDisplayFailureInfo& info);
+  [[nodiscard]] VirtualDisplayFailureInfo last_failure_for(
+      const std::string& topology_fingerprint,
+      const std::string& request_scope) const;
 };
 
 // Builds a request scope combining stable device identity (independent of
@@ -367,6 +406,9 @@ class VirtualDisplayManager {
   // Clears the consecutive-creation-failure backoff after an explicit user
   // retry. Normal reconnect/retry loops stay throttled until it expires.
   void reset_create_backoff();
+  void grant_manual_retry_once(std::string_view device_scope = {});
+  [[nodiscard]] VirtualDisplayFailureInfo last_create_failure(
+      std::string_view device_scope = {}) const;
 
   [[nodiscard]] std::uintptr_t monitor_for_link(std::uint64_t link_id) const;
   [[nodiscard]] std::optional<DisplayPathAddress> target_for_link(
@@ -431,6 +473,11 @@ class VirtualDisplayManager {
         std::string& log_out, bool activate_inactive,
         std::optional<DisplayPathAddress> target_filter)>
         ensure_reuse_topology;
+    std::function<bool(const PhysicalModeRecoveryPlan& plan,
+                       std::string& detail_out)>
+        apply_physical_recovery;
+    std::function<void(int ms)> settle_sleep_ms;
+    std::optional<TopologySettleRecoveryPolicy> settle_policy;
   };
 
   struct ManagedDisplay {
@@ -472,6 +519,9 @@ class VirtualDisplayManager {
   VirtualDisplayCreateBackoff create_backoff_;
   std::optional<DriverHooks> owned_driver_hooks_;
   const DriverHooks* driver_hooks_{nullptr};
+  VirtualDisplayFailureInfo last_failure_;
+  std::unordered_map<std::string, VirtualDisplayFailureInfo>
+      last_failures_by_scope_;
 
   void ensure_keepalive_started_locked();
   void stop_keepalive();
@@ -543,6 +593,10 @@ struct AutoVirtualDisplayPrepareResult {
   MonitorInfo resolved_monitor;
   std::uint64_t vdd_topology_ns{0};
   std::uint64_t vdd_create_ns{0};
+  VirtualDisplayFailureCategory failure_category{
+      VirtualDisplayFailureCategory::None};
+  std::string failure_code;
+  std::string user_error_message;
 };
 
 [[nodiscard]] std::optional<MonitorInfo> prepare_manual_capture_monitor(

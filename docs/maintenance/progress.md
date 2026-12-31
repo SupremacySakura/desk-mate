@@ -53,3 +53,14 @@
 - 待测。真实无线网络仅断 UDP 的回切、多设备实际码率、8-bit/Main10/HDR 完整循环、120 Hz 屏幕实际呈现节奏、实体键鼠在拥塞中的释放及 8 小时长稳。Android 未连接真机。
 
 [^stability-hap]: `dist/harmonyos/DeskMate-v2.5.4-dev-stability-harmonyos-signed.hap`，SHA-256 `c718e2c01c6fdbde4964d1bcf7e99bee9258e94b8565958b3bf38ac1e6e6bff1`。
+
+### 2026-12-31 · Windows 虚拟扩展屏连接失败 P1 兼容性修复（Phase 1–4）
+
+按修复计划由主 Agent 协调并由 `Gemini Helium (High)` 子 Agent 分批落地，严格限定在 Windows Host（不改 Android、HarmonyOS、macOS 及共享协议）：
+
+- **Phase 1 诊断增强**：`DisplaySourceModeSnapshot` 补齐刷新率与旋转方向；新增 `format_display_config_snapshot` 与 `format_physical_mode_change_detail`，在 `pre_add`、`post_add`、`post_topology_apply`、`pre_mode_apply`、`post_mode_apply`、`final_verify`、`post_recovery`、`post_rollback` 全阶段记录物理/虚拟屏分辨率、刷新率、坐标、旋转方向、Source ID 与模式索引。
+- **Phase 2 物理屏隔离与严格优先事务**：`plan_ccd_virtual_display_mode` 显式拒绝与物理屏或其他活跃显示器共享 `CcdSourceIdentity` 或 `source_mode_index` 的模式写入；新增 `run_display_config_transaction_strict_first`，优先执行不带 `SDC_ALLOW_CHANGES` 的严格模式，并在所有拓扑/模式切换步骤延后 `SDC_SAVE_TO_DATABASE` 至最终物理屏核验通过后再持久化；暴露后无条件先做独立扩展校验再设置分辨率。
+- **Phase 3 稳定等待与安全恢复**：`verify_extended_topology_result` 拆分三轮校验，确保仅当全部物理屏主屏归属、坐标、集合与复制组均未变化且仅分辨率变化时才标记 `only_physical_mode_changed`；新增 `plan_physical_mode_safe_recovery` 与 `run_topology_settle_and_recovery`（100ms 轮询、最多等待 800ms、最多 1 次按 ADD 前快照安全还原物理屏分辨率/刷新率/方向，检测到热插拔、主屏/坐标变化或模式槽与虚拟屏共享时禁止覆盖），恢复复验失败仍严格回滚。
+- **Phase 4 失败恢复与错误反馈**：新增 `VirtualDisplayFailureCategory` 区分 `driver_missing`、`topology_conflict`、`resolution_conflict`、`capture_failure` 与 `driver_operation_failed`，分辨率冲突提示明确文案；冷却期完整保留上一次具体失败分类与原因；`reconnect_device`、`connect_pending_device`、`set_link_work_mode(ExtendedDisplay)` 与 `set_auto_virtual_display(true)` 放行单次手动重试令牌（`grant_manual_retry_once`），自动重连维持退避；首帧超时诊断快照与错误摘要通过 `format_first_frame_timeout_diagnostic` / `format_first_frame_timeout_error_summary` 透传原始虚拟屏失败原因。
+- **验证**：本地 `deskmate-windows-contract-tests`（含新增 `test_v261_windows_virtual_display_compat_fixes` 全部 11 组回归场景及 Phase 1/2 断言）PASS；仓库 `make test` PASS；远程 Windows（`192.168.101.76`）MSVC + GPUI + Inno Setup 全量编译零新增告警及 `verify-gpui.ps1`（`SMOKE_TEST_OK`）PASS（产物 `dist/windows/桌伴副屏.exe`、`DeskMate-v2.6.0-windows-x64.zip`、`DeskMate-v2.6.0-windows-x64-setup.exe`）；远程 Windows 原生 MSVC 19.44 `deskmate-windows-contract-tests`（42/42 目标零告警，CTest 1/1 PASS）。同步更新 `apps/windows-host/README.md`。
+- **待真机验证**：物理硬件显示器组合（P0 `1920×1200@120Hz` + 平板 `2560×1600@60Hz`；P1 `1920×1200@60Hz`、`1920×1080@60Hz`、`2560×1440@144Hz` 及双物理屏组合）与连续 20 次连断压测。

@@ -20,6 +20,26 @@ std::string to_lower_ascii(std::string s) {
   return s;
 }
 
+std::string_view trim_ascii_view(std::string_view s) noexcept {
+  while (!s.empty() &&
+         std::isspace(static_cast<unsigned char>(s.front())) != 0) {
+    s.remove_prefix(1);
+  }
+  while (!s.empty() &&
+         std::isspace(static_cast<unsigned char>(s.back())) != 0) {
+    s.remove_suffix(1);
+  }
+  return s;
+}
+
+bool contains_ci(std::string_view haystack, std::string_view needle) {
+  if (needle.empty()) {
+    return true;
+  }
+  return to_lower_ascii(std::string(haystack))
+             .find(to_lower_ascii(std::string(needle))) != std::string::npos;
+}
+
 constexpr int kWindowsDpiScaleValues[] = {
     100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500};
 constexpr int kWindowsDpiScaleCount =
@@ -41,6 +61,82 @@ std::string virtual_display_create_failure_text(bool driver_installed) {
   return "虚拟屏驱动已安装，但显示路径激活或新显示器暴露失败（未获得新的"
          "扩展 HMONITOR）。创建失败的虚拟屏实例将按回滚结果处理，请点击「重试」，"
          "或切换到手动选择已有物理显示器。";
+}
+
+const char* virtual_display_failure_category_name(
+    VirtualDisplayFailureCategory category) noexcept {
+  switch (category) {
+    case VirtualDisplayFailureCategory::None:
+      return "none";
+    case VirtualDisplayFailureCategory::DriverMissing:
+      return "driver_missing";
+    case VirtualDisplayFailureCategory::TopologyConflict:
+      return "topology_conflict";
+    case VirtualDisplayFailureCategory::ResolutionConflict:
+      return "resolution_conflict";
+    case VirtualDisplayFailureCategory::CaptureFailure:
+      return "capture_failure";
+    case VirtualDisplayFailureCategory::DriverOperationFailed:
+      return "driver_operation_failed";
+  }
+  return "driver_operation_failed";
+}
+
+VirtualDisplayFailureCategory classify_virtual_display_failure(
+    bool driver_installed, std::string_view stage,
+    std::string_view reason) noexcept {
+  try {
+    if (!driver_installed || contains_ci(reason, "driver_missing")) {
+      return VirtualDisplayFailureCategory::DriverMissing;
+    }
+    if (contains_ci(reason, "physical_mode_changed") ||
+        contains_ci(reason, "recovery_apply_failed") ||
+        contains_ci(reason, "shared_source_mode_index") ||
+        contains_ci(reason, "resolution_conflict")) {
+      return VirtualDisplayFailureCategory::ResolutionConflict;
+    }
+    if (contains_ci(stage, "capture") || contains_ci(reason, "capture")) {
+      return VirtualDisplayFailureCategory::CaptureFailure;
+    }
+    const std::string stage_low = to_lower_ascii(std::string(stage));
+    if (contains_ci(reason, "shared_source") ||
+        contains_ci(reason, "target_still_cloned") ||
+        contains_ci(reason, "physical_primary_changed") ||
+        contains_ci(reason, "physical_position_changed") ||
+        contains_ci(reason, "physical_clone_group") ||
+        contains_ci(reason, "protected_physical_missing") ||
+        contains_ci(reason, "unexpected_physical_activated") ||
+        contains_ci(reason, "concurrent_physical_topology_change") ||
+        contains_ci(reason, "ambiguous") || stage_low == "validate" ||
+        stage_low == "apply" || stage_low == "topology" ||
+        stage_low == "reuse_topology_verify" ||
+        stage_low == "post_mode_topology" || stage_low == "resolve_target") {
+      return VirtualDisplayFailureCategory::TopologyConflict;
+    }
+  } catch (...) {
+    return VirtualDisplayFailureCategory::DriverOperationFailed;
+  }
+  return VirtualDisplayFailureCategory::DriverOperationFailed;
+}
+
+std::string format_virtual_display_user_error(
+    VirtualDisplayFailureCategory category, std::string_view fallback_detail) {
+  switch (category) {
+    case VirtualDisplayFailureCategory::ResolutionConflict:
+      return "创建扩展屏时检测到电脑主屏分辨率发生变化，已停止扩展以保护原有显示设置。请重试，或切换至镜像主屏。";
+    case VirtualDisplayFailureCategory::DriverMissing:
+      return virtual_display_create_failure_text(false);
+    case VirtualDisplayFailureCategory::TopologyConflict:
+      return "创建扩展屏时检测到显示器拓扑冲突，已停止扩展以保护原有显示设置。请重试，或切换至镜像主屏。";
+    case VirtualDisplayFailureCategory::CaptureFailure:
+      return "虚拟扩展屏已创建，但画面采集或编码启动失败。请重试，或切换至镜像主屏。";
+    case VirtualDisplayFailureCategory::None:
+    case VirtualDisplayFailureCategory::DriverOperationFailed:
+    default:
+      return !fallback_detail.empty()
+                 ? std::string(fallback_detail)
+                 : virtual_display_create_failure_text(true);
+  }
 }
 
 std::int64_t virtual_display_create_backoff_ms(
@@ -124,14 +220,7 @@ bool VirtualDisplayCreateBackoff::allows(
 std::string make_virtual_display_request_scope(std::string_view device_scope,
                                                int width, int height,
                                                int refresh_hz) {
-  while (!device_scope.empty() &&
-         std::isspace(static_cast<unsigned char>(device_scope.front())) != 0) {
-    device_scope.remove_prefix(1);
-  }
-  while (!device_scope.empty() &&
-         std::isspace(static_cast<unsigned char>(device_scope.back())) != 0) {
-    device_scope.remove_suffix(1);
-  }
+  device_scope = trim_ascii_view(device_scope);
   const std::string dev =
       device_scope.empty() ? std::string("default") : std::string(device_scope);
   return dev + "|" + std::to_string(width) + "x" + std::to_string(height) +
@@ -178,12 +267,16 @@ void VirtualDisplayCreateBackoff::record_success() noexcept {
   topology_paused = false;
   paused_topology_fingerprint.clear();
   scoped_failures.clear();
+  last_global_failure = {};
+  manual_retry_all_once = false;
+  manual_retry_device_scopes.clear();
 }
 
 void VirtualDisplayCreateBackoff::record_success_scoped(
     const std::string& topology_fingerprint,
     const std::string& request_scope) {
   scoped_failures.erase(topology_fingerprint + "|" + request_scope);
+  last_global_failure = {};
   // A successful creation proves global driver/snapshot paths work, while
   // preserving any unrelated device/spec pauses in `scoped_failures`.
   consecutive_failures = 0;
@@ -250,6 +343,59 @@ void VirtualDisplayCreateBackoff::record_deterministic_failure_scoped(
       now_ms + virtual_display_create_backoff_ms(entry.consecutive_failures);
   entry.paused = (entry.consecutive_failures >= kDeterministicPauseThreshold);
   last_driver_installed = driver_installed;
+}
+
+void VirtualDisplayCreateBackoff::grant_manual_retry_once(
+    std::string_view device_scope) {
+  const std::string_view trimmed = trim_ascii_view(device_scope);
+  if (trimmed.empty()) {
+    manual_retry_all_once = true;
+  } else {
+    manual_retry_device_scopes.insert(std::string(trimmed));
+  }
+}
+
+bool VirtualDisplayCreateBackoff::consume_manual_retry_once(
+    std::string_view request_scope) {
+  if (manual_retry_all_once) {
+    manual_retry_all_once = false;
+    return true;
+  }
+  const std::size_t sep = request_scope.find('|');
+  const std::string_view dev =
+      trim_ascii_view(sep == std::string_view::npos
+                          ? request_scope
+                          : request_scope.substr(0, sep));
+  const auto it = manual_retry_device_scopes.find(std::string(dev));
+  if (it != manual_retry_device_scopes.end()) {
+    manual_retry_device_scopes.erase(it);
+    return true;
+  }
+  return false;
+}
+
+void VirtualDisplayCreateBackoff::set_last_failure(
+    const std::string& topology_fingerprint, const std::string& request_scope,
+    const VirtualDisplayFailureInfo& info) {
+  const std::string key = topology_fingerprint + "|" + request_scope;
+  scoped_failures[key].last_failure = info;
+}
+
+void VirtualDisplayCreateBackoff::set_last_global_failure(
+    const VirtualDisplayFailureInfo& info) {
+  last_global_failure = info;
+}
+
+VirtualDisplayFailureInfo VirtualDisplayCreateBackoff::last_failure_for(
+    const std::string& topology_fingerprint,
+    const std::string& request_scope) const {
+  const std::string key = topology_fingerprint + "|" + request_scope;
+  const auto it = scoped_failures.find(key);
+  if (it != scoped_failures.end() &&
+      it->second.last_failure.category != VirtualDisplayFailureCategory::None) {
+    return it->second.last_failure;
+  }
+  return last_global_failure;
 }
 
 VirtualDisplayRollbackDecision decide_virtual_display_rollback(

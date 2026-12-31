@@ -107,6 +107,7 @@ void HostController::ensure_capture_for_channel(
       ch->dpi_scale_applied = false;
       ch->snapback_restored_for_display = false;
       ch->display_binding_ready = false;
+      ch->last_vdd_failure = {};
     }
     {
       std::lock_guard ilock(ch->injector_mutex);
@@ -656,6 +657,7 @@ void HostController::ensure_capture_for_channel(
       std::lock_guard lock(mutex_);
       ch->dpi_scale_applied = false;
       ch->snapback_restored_for_display = false;
+      ch->last_vdd_failure = {};
     }
     release_virtual_display_for_channel(
         ch, "切换至镜像主屏模式，已移除独立虚拟扩展屏");
@@ -892,6 +894,27 @@ void HostController::ensure_capture_for_channel(
       startup_stage_timings.monitor_setup_ns +=
           steady_now_ns() - mon_setup_begin_ns;
 
+      VirtualDisplayFailureInfo prep_failure;
+      if (!prep.ready) {
+        const bool driver_installed =
+            prep.failure_category != VirtualDisplayFailureCategory::None
+                ? false
+                : vdd_status_cached(false).driver_installed;
+        prep_failure.category =
+            prep.failure_category != VirtualDisplayFailureCategory::None
+                ? prep.failure_category
+                : classify_virtual_display_failure(
+                      driver_installed, prep.failure_stage, prep.error_detail);
+        prep_failure.code = !prep.failure_code.empty() ? prep.failure_code
+                                                       : prep.failure_stage;
+        prep_failure.detail = prep.error_detail;
+        prep_failure.user_message =
+            !prep.user_error_message.empty()
+                ? prep.user_error_message
+                : format_virtual_display_user_error(prep_failure.category,
+                                                    prep.error_detail);
+      }
+
       bool has_physical = false;
       std::string snapback_dev;
       std::uintptr_t snapback_mon = 0;
@@ -902,6 +925,7 @@ void HostController::ensure_capture_for_channel(
         ch->owns_virtual_display = ch_state.owns_virtual_display;
         ch->dpi_scale_applied = ch_state.dpi_scale_applied;
         if (prep.ready) {
+          ch->last_vdd_failure = {};
           ch->capture_work_mode = work_mode;
           ch->capture_quality_revision = quality_rev;
           ch->capture_color_profile_revision = color_rev;
@@ -942,7 +966,11 @@ void HostController::ensure_capture_for_channel(
             ch->monitor_adapter_high = 0;
             ch->monitor_target_id = 0;
           }
-          ch->capture_error = "无法创建独立虚拟扩展屏：" + prep.error_detail;
+          ch->last_vdd_failure = prep_failure;
+          ch->capture_error =
+              !prep_failure.user_message.empty()
+                  ? prep_failure.user_message
+                  : ("无法创建独立虚拟扩展屏：" + prep.error_detail);
           ch->retry_after =
               std::chrono::steady_clock::now() + std::chrono::seconds(5);
           ch->retry_after_ns.store(
@@ -954,9 +982,15 @@ void HostController::ensure_capture_for_channel(
       }
       ch->session->set_mirror_available(has_physical);
       if (!prep.ready) {
-        append_log("[link " + std::to_string(ch->link_id) +
-                   "] 自动虚拟扩展屏准备未通过 (stage=" + prep.failure_stage +
-                   ")，已中止采集与触控绑定: " + prep.error_detail);
+        append_log(
+            "[link " + std::to_string(ch->link_id) +
+            "] 自动虚拟扩展屏准备未通过 (stage=" + prep.failure_stage +
+            " category=" +
+            virtual_display_failure_category_name(prep_failure.category) +
+            " code=" +
+            (prep_failure.code.empty() ? std::string("unknown")
+                                       : prep_failure.code) +
+            ")，已中止采集与触控绑定: " + prep.error_detail);
         return;
       }
       if (!snapback_dev.empty() && snapback_mon != 0) {
@@ -1281,6 +1315,13 @@ void HostController::ensure_capture_for_channel(
       } else if (hevc_start_fallback) {
         ch->runtime_hevc_fallback_attempted = true;
       } else {
+        ch->last_vdd_failure = {
+            VirtualDisplayFailureCategory::CaptureFailure,
+            "capture_start_failed",
+            error,
+            format_virtual_display_user_error(
+                VirtualDisplayFailureCategory::CaptureFailure, error),
+        };
         ch->retry_after =
             std::chrono::steady_clock::now() + std::chrono::seconds(5);
         ch->retry_after_ns.store(
@@ -1485,6 +1526,7 @@ void HostController::ensure_capture_for_channel(
     }
     ch->capture_error =
         not_avail_now ? std::string(kDxgiNotAvailableHint) : std::string{};
+    ch->last_vdd_failure = {};
     ch->retry_after = {};
     ch->retry_after_ns.store(0, std::memory_order_release);
     store_.record_seen_device(ch->device_id, ch->device_name,

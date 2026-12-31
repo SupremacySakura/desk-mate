@@ -174,6 +174,21 @@ struct UsbConflictPollDecision {
   return {false, false, false, false, false};
 }
 
+struct FirstFrameTimeoutDiagnosticInput {
+  std::string fail_reason;
+  std::string active_paths_summary;
+  std::string capture_snapshot;
+  std::string gpu_hint;
+  VirtualDisplayFailureInfo vdd_failure;
+};
+
+[[nodiscard]] std::string format_first_frame_timeout_diagnostic(
+    const FirstFrameTimeoutDiagnosticInput& input);
+
+[[nodiscard]] std::string format_first_frame_timeout_error_summary(
+    const std::string& base_error,
+    const VirtualDisplayFailureInfo& vdd_failure);
+
 class HostController {
  public:
   explicit HostController(HostOptions options = {},
@@ -410,6 +425,7 @@ class HostController {
     ResolutionReconfigureGuard resolution_reconfigure_guard;
     double capture_refresh_hz{0.0};
     std::string capture_error;
+    VirtualDisplayFailureInfo last_vdd_failure;
     std::string last_error;
     std::chrono::steady_clock::time_point retry_after{};
     std::atomic<std::int64_t> retry_after_ns{0};

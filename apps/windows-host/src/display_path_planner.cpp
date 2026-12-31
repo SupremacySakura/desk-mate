@@ -22,6 +22,50 @@ std::string source_adapter_text(const DisplayPathState& path) {
          std::to_string(path.source_adapter_high);
 }
 
+const char* path_kind_text(DisplayPathKind kind) noexcept {
+  switch (kind) {
+    case DisplayPathKind::Physical:
+      return "physical";
+    case DisplayPathKind::Virtual:
+      return "virtual";
+    case DisplayPathKind::Unknown:
+    default:
+      return "unknown";
+  }
+}
+
+int rotation_degrees(CcdRotation rotation) noexcept {
+  switch (rotation) {
+    case CcdRotation::Rotate90:
+      return 90;
+    case CcdRotation::Rotate180:
+      return 180;
+    case CcdRotation::Rotate270:
+      return 270;
+    case CcdRotation::Identity:
+    default:
+      return 0;
+  }
+}
+
+std::uint32_t rounded_refresh_hz(std::uint32_t num,
+                                 std::uint32_t den) noexcept {
+  const std::uint64_t n = static_cast<std::uint64_t>(num);
+  const std::uint64_t d = static_cast<std::uint64_t>(den);
+  return static_cast<std::uint32_t>((n * 2ULL + d) / (2ULL * d));
+}
+
+void append_resolution_and_refresh(std::string& out,
+                                   const DisplaySourceModeSnapshot& mode) {
+  out += std::to_string(mode.width) + "x" + std::to_string(mode.height);
+  if (mode.refresh_num > 0 && mode.refresh_den > 0) {
+    out += "@" +
+           std::to_string(
+               rounded_refresh_hz(mode.refresh_num, mode.refresh_den)) +
+           "Hz";
+  }
+}
+
 using SourceIdSet = std::unordered_set<std::uint32_t>;
 
 std::uint32_t allocate_source_id(SourceIdSet& used) {
@@ -329,7 +373,9 @@ DisplayTopologyVerification verify_extended_topology_result(
 
   // 3. Verify physical primary designation, desktop coordinates, and actual
   //    source mode dimensions when resolved mode snapshots are available.
-  //    Mode table indices are never compared across queries.
+  //    Mode table indices are never compared across queries. Check primary and
+  //    position across all physical displays before flagging mode-only changes
+  //    so `only_physical_mode_changed` guarantees layout integrity.
   for (const auto& binding : before.active_physical_bindings) {
     const std::string bkey = target_key_for(binding.address);
     const auto& bm = binding.source_mode;
@@ -341,18 +387,383 @@ DisplayTopologyVerification verify_extended_topology_result(
       result.reason = "physical_primary_changed:" + bkey;
       return result;
     }
+  }
+  for (const auto& binding : before.active_physical_bindings) {
+    const std::string bkey = target_key_for(binding.address);
+    const auto& bm = binding.source_mode;
+    const auto& am = after_active_phys.at(bkey)->source_mode;
+    if (!bm.valid || !am.valid) {
+      continue;
+    }
     if (bm.pos_x != am.pos_x || bm.pos_y != am.pos_y) {
       result.reason = "physical_position_changed:" + bkey;
       return result;
     }
-    if (bm.width != am.width || bm.height != am.height) {
-      result.reason = "physical_mode_changed:" + bkey;
-      return result;
+  }
+  for (const auto& binding : before.active_physical_bindings) {
+    const std::string bkey = target_key_for(binding.address);
+    const auto& bm = binding.source_mode;
+    const auto& am = after_active_phys.at(bkey)->source_mode;
+    if (!bm.valid || !am.valid) {
+      continue;
     }
+    if (bm.width != am.width || bm.height != am.height) {
+      result.changed_physical_targets.push_back(binding.address);
+    }
+  }
+  if (!result.changed_physical_targets.empty()) {
+    result.only_physical_mode_changed = true;
+    result.reason = "physical_mode_changed:" +
+                    target_key_for(result.changed_physical_targets.front());
+    return result;
   }
 
   result.ok = true;
   result.reason = "ok";
+  return result;
+}
+
+std::string format_display_config_snapshot(
+    std::string_view stage, const std::vector<DisplayPathState>& paths) {
+  std::size_t active_count = 0;
+  for (const auto& path : paths) {
+    if (path.active) {
+      ++active_count;
+    }
+  }
+  std::string out = "[display] stage=";
+  out.append(stage);
+  out += " active=" + std::to_string(active_count);
+  for (const auto& path : paths) {
+    if (!path.active) {
+      continue;
+    }
+    out += " | ";
+    out += path_kind_text(path.kind);
+    out += " " + std::to_string(path.address.adapter_low) + ":" +
+           std::to_string(path.address.adapter_high) + "/" +
+           std::to_string(path.address.target_id);
+    out += " src=" + std::to_string(path.source_adapter_low) + ":" +
+           std::to_string(path.source_adapter_high) + "/s" +
+           std::to_string(path.source_id);
+    out += " sm=" + std::to_string(path.source_mode_index) +
+           " tm=" + std::to_string(path.target_mode_index);
+    if (path.source_mode.valid) {
+      out += " ";
+      append_resolution_and_refresh(out, path.source_mode);
+      out += " pos=(" + std::to_string(path.source_mode.pos_x) + "," +
+             std::to_string(path.source_mode.pos_y) + ")";
+      out += " rot=" +
+             std::to_string(rotation_degrees(path.source_mode.rotation));
+      out += path.source_mode.is_primary ? " primary=1" : " primary=0";
+    }
+  }
+  return out;
+}
+
+std::string format_physical_mode_change_detail(
+    const DisplayPathSnapshot& before,
+    const std::vector<DisplayPathState>& after) {
+  if (!before.valid) {
+    return {};
+  }
+  std::unordered_map<std::string, const DisplayPathState*> after_active_phys;
+  std::unordered_map<std::string, std::size_t> after_phys_counts;
+  for (const auto& path : after) {
+    if (!path.active || path.kind != DisplayPathKind::Physical) {
+      continue;
+    }
+    const std::string key = target_key_for(path.address);
+    ++after_phys_counts[key];
+    after_active_phys[key] = &path;
+  }
+
+  std::string out;
+  for (const auto& binding : before.active_physical_bindings) {
+    if (!binding.source_mode.valid) {
+      continue;
+    }
+    const std::string key = target_key_for(binding.address);
+    if (after_phys_counts[key] != 1U) {
+      continue;
+    }
+    const auto* after_path = after_active_phys.at(key);
+    if (!after_path->source_mode.valid) {
+      continue;
+    }
+    const auto& bm = binding.source_mode;
+    const auto& am = after_path->source_mode;
+    if (bm.width == am.width && bm.height == am.height) {
+      continue;
+    }
+    if (!out.empty()) {
+      out.push_back('\n');
+    }
+    out += "[display] physical_mode_changed target=" + key + " before=";
+    append_resolution_and_refresh(out, bm);
+    out += " pos=(" + std::to_string(bm.pos_x) + "," +
+           std::to_string(bm.pos_y) + ") after=";
+    append_resolution_and_refresh(out, am);
+    out += " pos=(" + std::to_string(am.pos_x) + "," +
+           std::to_string(am.pos_y) + ")";
+  }
+  return out;
+}
+
+PhysicalModeRecoveryPlan plan_physical_mode_safe_recovery(
+    const DisplayPathSnapshot& before,
+    const std::vector<DisplayPathState>& current,
+    const DisplayPathAddress& virtual_target) {
+  PhysicalModeRecoveryPlan plan;
+  if (!before.valid) {
+    plan.reason = "snapshot_invalid";
+    return plan;
+  }
+  if (virtual_target.target_id == 0) {
+    plan.reason = "target_invalid";
+    return plan;
+  }
+  if (has_concurrent_physical_topology_change(before, current)) {
+    plan.reason = "concurrent_physical_topology_change";
+    return plan;
+  }
+  const auto verify =
+      verify_extended_topology_result(before, current, virtual_target);
+  if (verify.ok) {
+    plan.reason = "already_ok";
+    return plan;
+  }
+  if (!verify.only_physical_mode_changed) {
+    plan.reason = verify.reason;
+    return plan;
+  }
+
+  std::unordered_map<std::string, const DisplayPathSourceBinding*>
+      before_bindings;
+  before_bindings.reserve(before.active_physical_bindings.size());
+  for (const auto& binding : before.active_physical_bindings) {
+    before_bindings[target_key_for(binding.address)] = &binding;
+  }
+
+  std::unordered_set<std::uint32_t> virtual_source_mode_indices;
+  std::unordered_set<std::string> virtual_source_keys;
+  for (const auto& path : current) {
+    if (!path.active || path.kind != DisplayPathKind::Virtual) {
+      continue;
+    }
+    if (path.source_mode_index != kDisplayPathModeIndexInvalid) {
+      virtual_source_mode_indices.insert(path.source_mode_index);
+    }
+    virtual_source_keys.insert(source_adapter_text(path) + "|" +
+                               std::to_string(path.source_id));
+  }
+
+  std::unordered_map<std::uint32_t, std::size_t> planned_by_source_mode;
+  for (const auto& addr : verify.changed_physical_targets) {
+    const std::string key = target_key_for(addr);
+    auto bit = before_bindings.find(key);
+    if (bit == before_bindings.end() || !bit->second->source_mode.valid ||
+        bit->second->source_mode.width == 0 ||
+        bit->second->source_mode.height == 0) {
+      plan.items.clear();
+      plan.reason = "missing_before_physical_mode";
+      return plan;
+    }
+    const auto& bm = bit->second->source_mode;
+
+    const DisplayPathState* matched = nullptr;
+    std::size_t match_count = 0;
+    for (const auto& path : current) {
+      if (!path.active || path.kind != DisplayPathKind::Physical) {
+        continue;
+      }
+      if (path.address == addr) {
+        matched = &path;
+        ++match_count;
+      }
+    }
+    if (match_count != 1U || matched == nullptr) {
+      plan.items.clear();
+      plan.reason = match_count == 0 ? "physical_target_not_active"
+                                     : "physical_target_duplicated";
+      return plan;
+    }
+    if (matched->source_mode_index == kDisplayPathModeIndexInvalid) {
+      plan.items.clear();
+      plan.reason = "missing_physical_source_mode_index";
+      return plan;
+    }
+
+    const std::string phys_src_key =
+        source_adapter_text(*matched) + "|" +
+        std::to_string(matched->source_id);
+    if (virtual_source_mode_indices.count(matched->source_mode_index) != 0 ||
+        virtual_source_keys.count(phys_src_key) != 0) {
+      plan.items.clear();
+      plan.reason = "physical_mode_shared_with_virtual";
+      return plan;
+    }
+
+    auto sit = planned_by_source_mode.find(matched->source_mode_index);
+    if (sit != planned_by_source_mode.end()) {
+      const auto& existing = plan.items[sit->second];
+      if (existing.restore_width != bm.width ||
+          existing.restore_height != bm.height ||
+          existing.restore_pos_x != bm.pos_x ||
+          existing.restore_pos_y != bm.pos_y) {
+        plan.items.clear();
+        plan.reason = "inconsistent_cloned_physical_mode";
+        return plan;
+      }
+    } else {
+      planned_by_source_mode.emplace(matched->source_mode_index,
+                                     plan.items.size());
+    }
+
+    PhysicalModeRecoveryItem item;
+    item.target = addr;
+    item.source_mode_index = matched->source_mode_index;
+    item.target_mode_index = matched->target_mode_index;
+    item.restore_width = bm.width;
+    item.restore_height = bm.height;
+    item.restore_pos_x = bm.pos_x;
+    item.restore_pos_y = bm.pos_y;
+    item.restore_refresh_num = bm.refresh_num;
+    item.restore_refresh_den = bm.refresh_den;
+    item.restore_rotation = bm.rotation;
+    plan.items.push_back(item);
+  }
+
+  plan.eligible = true;
+  plan.reason = "safe_recovery_planned";
+  return plan;
+}
+
+TopologySettleRecoveryResult run_topology_settle_and_recovery(
+    const DisplayPathSnapshot& before,
+    const std::vector<DisplayPathState>& initial_states,
+    const DisplayPathAddress& virtual_target,
+    const TopologySettleRecoveryOps& ops,
+    const TopologySettleRecoveryPolicy& policy) {
+  TopologySettleRecoveryResult result;
+  auto last_verify =
+      verify_extended_topology_result(before, initial_states, virtual_target);
+  if (last_verify.ok) {
+    result.ok = true;
+    result.status = TopologySettleRecoveryStatus::VerifiedImmediate;
+    result.reason = "ok";
+    result.final_states = initial_states;
+    return result;
+  }
+  if (has_concurrent_physical_topology_change(before, initial_states)) {
+    result.status = TopologySettleRecoveryStatus::ConcurrentTopologyChange;
+    result.reason = "concurrent_physical_topology_change";
+    result.final_states = initial_states;
+    return result;
+  }
+  if (!last_verify.only_physical_mode_changed) {
+    result.status = TopologySettleRecoveryStatus::RejectedNonModeChange;
+    result.reason = last_verify.reason;
+    result.final_states = initial_states;
+    return result;
+  }
+
+  std::vector<DisplayPathState> cur = initial_states;
+  while (result.waited_ms < policy.max_settle_wait_ms && ops.query_paths) {
+    const int step_ms = std::min(std::max(1, policy.poll_interval_ms),
+                                 policy.max_settle_wait_ms - result.waited_ms);
+    if (ops.sleep_ms) {
+      ops.sleep_ms(step_ms);
+    }
+    result.waited_ms += step_ms;
+    ++result.polls;
+    cur = ops.query_paths();
+    if (cur.empty()) {
+      result.status = TopologySettleRecoveryStatus::VerifyQueryFailed;
+      result.reason = "verify_query_empty";
+      return result;
+    }
+    if (has_concurrent_physical_topology_change(before, cur)) {
+      result.status = TopologySettleRecoveryStatus::ConcurrentTopologyChange;
+      result.reason = "concurrent_physical_topology_change";
+      result.final_states = std::move(cur);
+      return result;
+    }
+    last_verify = verify_extended_topology_result(before, cur, virtual_target);
+    if (last_verify.ok) {
+      result.ok = true;
+      result.status = TopologySettleRecoveryStatus::RecoveredBySettle;
+      result.reason = "recovered_by_settle";
+      result.final_states = std::move(cur);
+      return result;
+    }
+    if (!last_verify.only_physical_mode_changed) {
+      result.status = TopologySettleRecoveryStatus::RejectedNonModeChange;
+      result.reason = last_verify.reason;
+      result.final_states = std::move(cur);
+      return result;
+    }
+  }
+
+  if (policy.max_recovery_attempts <= 0 || !ops.apply_physical_recovery) {
+    result.status = TopologySettleRecoveryStatus::RecoveryNotEligible;
+    result.reason = last_verify.reason;
+    result.detail = format_physical_mode_change_detail(before, cur);
+    result.final_states = std::move(cur);
+    return result;
+  }
+
+  const auto recovery_plan =
+      plan_physical_mode_safe_recovery(before, cur, virtual_target);
+  if (!recovery_plan.eligible) {
+    result.status = TopologySettleRecoveryStatus::RecoveryNotEligible;
+    result.reason = recovery_plan.reason;
+    result.final_states = std::move(cur);
+    return result;
+  }
+
+  std::string apply_detail;
+  ++result.recovery_attempts;
+  const bool apply_ok =
+      ops.apply_physical_recovery(recovery_plan, apply_detail);
+  if (!apply_ok) {
+    result.status = TopologySettleRecoveryStatus::RecoveryApplyFailed;
+    result.reason = "recovery_apply_failed";
+    result.detail = apply_detail;
+    result.final_states = std::move(cur);
+    return result;
+  }
+
+  std::vector<DisplayPathState> post =
+      ops.query_paths ? ops.query_paths() : cur;
+  if (post.empty()) {
+    result.status = TopologySettleRecoveryStatus::VerifyQueryFailed;
+    result.reason = "post_recovery_query_empty";
+    return result;
+  }
+  if (has_concurrent_physical_topology_change(before, post)) {
+    result.status = TopologySettleRecoveryStatus::ConcurrentTopologyChange;
+    result.reason = "concurrent_physical_topology_change";
+    result.final_states = std::move(post);
+    return result;
+  }
+  const auto post_verify =
+      verify_extended_topology_result(before, post, virtual_target);
+  if (post_verify.ok) {
+    result.ok = true;
+    result.status = TopologySettleRecoveryStatus::RecoveredBySafeRestore;
+    result.reason = "recovered_by_safe_restore";
+    result.detail = apply_detail;
+    result.final_states = std::move(post);
+    return result;
+  }
+
+  const std::string mode_detail =
+      format_physical_mode_change_detail(before, post);
+  result.status = TopologySettleRecoveryStatus::RecoveryVerifyFailed;
+  result.reason = post_verify.reason;
+  result.detail = apply_detail + (mode_detail.empty() ? "" : " " + mode_detail);
+  result.final_states = std::move(post);
   return result;
 }
 
@@ -805,6 +1216,70 @@ DisplayConfigTransactionResult run_display_config_transaction(
   return result;
 }
 
+DisplayConfigTransactionResult run_display_config_transaction_strict_first(
+    const DisplayConfigApi& api, bool persist, bool allow_changes_fallback) {
+  DisplayConfigTransactionResult result;
+  if (!api.set_display_config) {
+    result.stage = "validate";
+    result.win32_error = 87U;  // ERROR_INVALID_PARAMETER
+    return result;
+  }
+
+  // Step 1: Strict transaction without SDC_ALLOW_CHANGES.
+  result.validate_flags = kSdcStrictValidateFlags;
+  const std::int32_t strict_validate_rc =
+      api.set_display_config(result.validate_flags);
+  if (strict_validate_rc == 0) {
+    result.apply_flags =
+        persist ? kSdcStrictApplyPersistFlags : kSdcStrictApplyFlags;
+    const std::int32_t strict_apply_rc =
+        api.set_display_config(result.apply_flags);
+    if (strict_apply_rc == 0) {
+      result.ok = true;
+      result.used_allow_changes = false;
+      result.persisted = persist;
+      return result;
+    }
+    result.strict_apply_error = static_cast<std::uint32_t>(strict_apply_rc);
+  } else {
+    result.strict_validate_error =
+        static_cast<std::uint32_t>(strict_validate_rc);
+  }
+
+  if (!allow_changes_fallback) {
+    if (result.strict_validate_error != 0) {
+      result.stage = "validate";
+      result.win32_error = result.strict_validate_error;
+    } else {
+      result.stage = "apply";
+      result.win32_error = result.strict_apply_error;
+    }
+    return result;
+  }
+
+  // Step 2: Compat fallback allowing driver mode/layout adjustments.
+  result.used_allow_changes = true;
+  result.validate_flags = kSdcValidateFlags;
+  const std::int32_t compat_validate_rc =
+      api.set_display_config(result.validate_flags);
+  if (compat_validate_rc != 0) {
+    result.stage = "validate";
+    result.win32_error = static_cast<std::uint32_t>(compat_validate_rc);
+    return result;
+  }
+  result.apply_flags = persist ? kSdcApplyPersistFlags : kSdcApplyCompatFlags;
+  const std::int32_t compat_apply_rc =
+      api.set_display_config(result.apply_flags);
+  if (compat_apply_rc != 0) {
+    result.stage = "apply";
+    result.win32_error = static_cast<std::uint32_t>(compat_apply_rc);
+    return result;
+  }
+  result.ok = true;
+  result.persisted = persist;
+  return result;
+}
+
 CcdLayoutPlan plan_ccd_monitor_layout(
     const std::vector<CcdLayoutPathEntry>& active_paths,
     const std::vector<CcdLayoutRequest>& requests) {
@@ -982,6 +1457,37 @@ CcdModeChangePlan plan_ccd_virtual_display_mode(
       matched->source_mode_index == kDisplayPathModeIndexInvalid) {
     plan.reason = "missing_source_mode";
     return plan;
+  }
+
+  // Reject modifying a virtual path that shares its source mode index or
+  // source identity with any other active path so physical/other displays are
+  // never altered as a side effect.
+  for (std::size_t i = 0; i < active_paths.size(); ++i) {
+    if (i == matched_idx) {
+      continue;
+    }
+    const auto& other = active_paths[i];
+    if (!other.active) {
+      continue;
+    }
+    if (other.source_mode_index != kDisplayPathModeIndexInvalid &&
+        other.source_mode_index == matched->source_mode_index) {
+      plan.ok = false;
+      plan.rejected_shared_mode_index = true;
+      plan.reason = (other.kind == DisplayPathKind::Physical)
+                        ? "shared_source_mode_index_with_physical"
+                        : "shared_source_mode_index";
+      return plan;
+    }
+    if (matched->has_source_identity && other.has_source_identity &&
+        other.source == matched->source) {
+      plan.ok = false;
+      plan.rejected_shared_source = true;
+      plan.reason = (other.kind == DisplayPathKind::Physical)
+                        ? "shared_source_with_physical"
+                        : "shared_source_with_other_display";
+      return plan;
+    }
   }
 
   const std::uint32_t long_side =

@@ -14,6 +14,61 @@
 
 namespace deskmate::windows {
 
+std::string format_first_frame_timeout_diagnostic(
+    const FirstFrameTimeoutDiagnosticInput& input) {
+  std::string out = "activePaths=" + input.active_paths_summary;
+  if (!input.capture_snapshot.empty()) {
+    out += " " + input.capture_snapshot;
+  }
+  if (input.vdd_failure.category != VirtualDisplayFailureCategory::None) {
+    out += " vddFailureCategory=" +
+           std::string(
+               virtual_display_failure_category_name(input.vdd_failure.category));
+    out += " vddFailureCode=" + (input.vdd_failure.code.empty()
+                                     ? std::string("unknown")
+                                     : input.vdd_failure.code);
+    if (!input.vdd_failure.detail.empty()) {
+      out += " vddFailureDetail=\"" + input.vdd_failure.detail + "\"";
+    }
+    if (!input.vdd_failure.user_message.empty()) {
+      out += " vddUserHint=\"" + input.vdd_failure.user_message + "\"";
+    }
+  }
+  if (!input.gpu_hint.empty()) {
+    if (input.gpu_hint.front() != ' ') {
+      out += " ";
+    }
+    out += input.gpu_hint;
+  }
+  return out;
+}
+
+std::string format_first_frame_timeout_error_summary(
+    const std::string& base_error,
+    const VirtualDisplayFailureInfo& vdd_failure) {
+  if (vdd_failure.category == VirtualDisplayFailureCategory::None) {
+    return base_error;
+  }
+  const std::string tag =
+      "[vdd=" +
+      std::string(virtual_display_failure_category_name(vdd_failure.category)) +
+      ":" + (vdd_failure.code.empty() ? std::string("unknown")
+                                      : vdd_failure.code) +
+      "]";
+  if (base_error.find(tag) != std::string::npos) {
+    return base_error;
+  }
+  const std::string& msg = !vdd_failure.user_message.empty()
+                               ? vdd_failure.user_message
+                               : vdd_failure.detail;
+  std::string out = base_error;
+  if (!msg.empty() && out.find(msg) == std::string::npos) {
+    out += "；" + msg;
+  }
+  out += " " + tag;
+  return out;
+}
+
 void HostController::reap_finished_channels() {
   std::vector<std::shared_ptr<LinkChannel>> to_reap;
   {
@@ -1080,6 +1135,24 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
             *fail_code != deskmate::protocol::SessionFailure::PeerReconnect;
         append_log("[link " + std::to_string(ch->link_id) + "] 会话结束（" +
                    fail_reason + "），原链路重启握手");
+        if (fail_reason == "initial_idr_timeout") {
+          VirtualDisplayFailureInfo restart_vdd_failure;
+          {
+            std::lock_guard lock(mutex_);
+            restart_vdd_failure = ch->last_vdd_failure;
+          }
+          if (restart_vdd_failure.category !=
+              VirtualDisplayFailureCategory::None) {
+            append_log(
+                "[link " + std::to_string(ch->link_id) +
+                "] 首帧超时诊断: vddFailureCategory=" +
+                std::string(virtual_display_failure_category_name(
+                    restart_vdd_failure.category)) +
+                " vddFailureCode=" +
+                (restart_vdd_failure.code.empty() ? std::string("unknown")
+                                                  : restart_vdd_failure.code));
+          }
+        }
         ch->capture_sync.suspend_and_wait();
         stop_capture_for_channel(ch);
         {
@@ -1206,6 +1279,32 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       if (!terr.empty()) {
         full_err += " (" + terr + ")";
       }
+      const bool is_first_frame_timeout =
+          (fail_reason == "initial_idr_timeout" ||
+           fail_reason == kStrictVirtualNoPresent);
+      VirtualDisplayFailureInfo end_vdd_failure;
+      std::string end_dev_scope;
+      {
+        std::lock_guard lock(mutex_);
+        end_vdd_failure = ch->last_vdd_failure;
+        if (!ch->device_id.empty()) {
+          end_dev_scope = ch->device_id;
+        } else if (!ch->identity.serial.empty()) {
+          end_dev_scope = ch->identity.serial;
+        } else if (!ch->arbiter_key.empty()) {
+          end_dev_scope = ch->arbiter_key;
+        } else {
+          end_dev_scope = ch->key;
+        }
+      }
+      if (is_first_frame_timeout &&
+          end_vdd_failure.category == VirtualDisplayFailureCategory::None) {
+        end_vdd_failure = vdd_.last_create_failure(end_dev_scope);
+      }
+      if (is_first_frame_timeout) {
+        full_err =
+            format_first_frame_timeout_error_summary(full_err, end_vdd_failure);
+      }
       if (!is_system_sleep) {
         std::lock_guard lock(mutex_);
         ch->last_disconnect.valid = true;
@@ -1266,18 +1365,20 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       for (const auto& dlog : end_diag_logs) {
         append_log("[link " + std::to_string(ch->link_id) + "] " + dlog);
       }
-      if (fail_reason == "initial_idr_timeout" ||
-          fail_reason == kStrictVirtualNoPresent) {
+      if (is_first_frame_timeout) {
         const std::string gpu_hint =
             (end_dupl_lost >= 5U && end_non_primary_adapter)
-                ? (std::string(" hint=\"") + kOptimusHybridGpuHint + "\"")
+                ? (std::string("hint=\"") + kOptimusHybridGpuHint + "\"")
                 : std::string{};
+        FirstFrameTimeoutDiagnosticInput diag_in{};
+        diag_in.fail_reason = fail_reason;
+        diag_in.active_paths_summary = summarize_current_active_display_paths();
+        diag_in.capture_snapshot = end_cap_snap;
+        diag_in.gpu_hint = gpu_hint;
+        diag_in.vdd_failure = end_vdd_failure;
         append_log("[link " + std::to_string(ch->link_id) +
-                   "] 首帧超时快照: activePaths=" +
-                   summarize_current_active_display_paths() +
-                   (end_cap_snap.empty() ? std::string{}
-                                         : (" " + end_cap_snap)) +
-                   gpu_hint);
+                   "] 首帧超时快照: " +
+                   format_first_frame_timeout_diagnostic(diag_in));
       }
       append_log(
           "[link " + std::to_string(ch->link_id) +

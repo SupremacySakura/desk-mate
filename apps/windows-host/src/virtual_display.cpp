@@ -42,6 +42,23 @@ std::int64_t steady_now_ms_for_elevation() {
           .count());
 }
 
+std::string_view trim_ascii_local(std::string_view s) noexcept {
+  while (!s.empty() &&
+         std::isspace(static_cast<unsigned char>(s.front())) != 0) {
+    s.remove_prefix(1);
+  }
+  while (!s.empty() &&
+         std::isspace(static_cast<unsigned char>(s.back())) != 0) {
+    s.remove_suffix(1);
+  }
+  return s;
+}
+
+std::string normalize_device_scope_local(std::string_view device_scope) {
+  const std::string_view trimmed = trim_ascii_local(device_scope);
+  return trimmed.empty() ? std::string("default") : std::string(trimmed);
+}
+
 #ifdef _WIN32
 // Parsec Virtual Display Adapter device interface GUID:
 // {00b41627-04c4-429e-a26e-0265cf50c8fa}
@@ -477,6 +494,13 @@ DisplayPathState to_path_state(
     state.source_mode.pos_x = sm.position.x;
     state.source_mode.pos_y = sm.position.y;
     state.source_mode.is_primary = (sm.position.x == 0 && sm.position.y == 0);
+    state.source_mode.refresh_num = path.targetInfo.refreshRate.Numerator;
+    state.source_mode.refresh_den =
+        path.targetInfo.refreshRate.Denominator > 0
+            ? path.targetInfo.refreshRate.Denominator
+            : 1U;
+    state.source_mode.rotation =
+        static_cast<CcdRotation>(path.targetInfo.rotation);
   }
   return state;
 }
@@ -520,6 +544,249 @@ bool query_all_display_config(std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
     }
   }
   return false;
+}
+
+bool query_active_display_config(std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
+                                 std::vector<DISPLAYCONFIG_MODE_INFO>& modes,
+                                 LONG& query_rc_out) {
+  query_rc_out = ERROR_SUCCESS;
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    UINT32 path_count = 0;
+    UINT32 mode_count = 0;
+    query_rc_out = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS,
+                                               &path_count, &mode_count);
+    if (query_rc_out != ERROR_SUCCESS) {
+      return false;
+    }
+    if (path_count == 0) {
+      paths.clear();
+      modes.clear();
+      return true;
+    }
+    paths.assign(path_count, DISPLAYCONFIG_PATH_INFO{});
+    modes.assign(mode_count, DISPLAYCONFIG_MODE_INFO{});
+    query_rc_out = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count,
+                                      paths.data(), &mode_count, modes.data(),
+                                      nullptr);
+    if (query_rc_out == ERROR_SUCCESS) {
+      paths.resize(path_count);
+      modes.resize(mode_count);
+      return true;
+    }
+    if (query_rc_out != ERROR_INSUFFICIENT_BUFFER) {
+      return false;
+    }
+  }
+  return false;
+}
+
+bool persist_current_active_display_config(std::string& log_out) {
+  std::vector<DISPLAYCONFIG_PATH_INFO> cur_paths;
+  std::vector<DISPLAYCONFIG_MODE_INFO> cur_modes;
+  LONG rc = ERROR_SUCCESS;
+  if (!query_active_display_config(cur_paths, cur_modes, rc) ||
+      cur_paths.empty()) {
+    log_out += "；持久化查询警告 (Win32=" + std::to_string(rc) + ")";
+    return false;
+  }
+  DisplayConfigApi save_api;
+  save_api.set_display_config = [&](std::uint32_t flags) -> std::int32_t {
+    return static_cast<std::int32_t>(SetDisplayConfig(
+        static_cast<UINT32>(cur_paths.size()), cur_paths.data(),
+        static_cast<UINT32>(cur_modes.size()),
+        cur_modes.empty() ? nullptr : cur_modes.data(), flags));
+  };
+  const auto save_tx = run_display_config_transaction_strict_first(
+      save_api, /*persist=*/true, /*allow_changes_fallback=*/true);
+  if (save_tx.ok) {
+    log_out += save_tx.used_allow_changes ? "；saved=1 allow_changes=1"
+                                          : "；saved=1 strict=1";
+    return true;
+  }
+  log_out += "；持久化警告 (stage=" + save_tx.stage +
+             " Win32=" + std::to_string(save_tx.win32_error) + ")";
+  return false;
+}
+
+struct PreAddPhysicalModeRecord {
+  DisplayPathAddress target;
+  bool has_source_mode{false};
+  DISPLAYCONFIG_SOURCE_MODE source_mode{};
+  bool has_target_mode{false};
+  DISPLAYCONFIG_TARGET_MODE target_mode{};
+  DISPLAYCONFIG_RATIONAL refresh_rate{};
+  DISPLAYCONFIG_ROTATION rotation{DISPLAYCONFIG_ROTATION_IDENTITY};
+};
+
+std::vector<PreAddPhysicalModeRecord> capture_pre_add_physical_modes(
+    const std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
+    const std::vector<DISPLAYCONFIG_MODE_INFO>& modes) {
+  std::vector<PreAddPhysicalModeRecord> records;
+  for (const auto& path : paths) {
+    if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0 ||
+        display_target_is_virtual(path)) {
+      continue;
+    }
+    PreAddPhysicalModeRecord rec;
+    rec.target = DisplayPathAddress{path.targetInfo.adapterId.LowPart,
+                                    path.targetInfo.adapterId.HighPart,
+                                    path.targetInfo.id};
+    rec.refresh_rate = path.targetInfo.refreshRate;
+    rec.rotation = path.targetInfo.rotation;
+    if (path.sourceInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
+        path.sourceInfo.modeInfoIdx < modes.size() &&
+        modes[path.sourceInfo.modeInfoIdx].infoType ==
+            DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+      rec.has_source_mode = true;
+      rec.source_mode = modes[path.sourceInfo.modeInfoIdx].sourceMode;
+    }
+    if (path.targetInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
+        path.targetInfo.modeInfoIdx < modes.size() &&
+        modes[path.targetInfo.modeInfoIdx].infoType ==
+            DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
+      rec.has_target_mode = true;
+      rec.target_mode = modes[path.targetInfo.modeInfoIdx].targetMode;
+    }
+    records.push_back(rec);
+  }
+  return records;
+}
+
+bool apply_physical_mode_safe_recovery_win32(
+    const PhysicalModeRecoveryPlan& plan,
+    const std::vector<PreAddPhysicalModeRecord>& pre_add_modes,
+    std::string& detail_out) {
+  detail_out.clear();
+  if (!plan.eligible || plan.items.empty()) {
+    detail_out = "plan_not_eligible";
+    return false;
+  }
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+  LONG query_rc = ERROR_SUCCESS;
+  if (!query_active_display_config(paths, modes, query_rc) || paths.empty()) {
+    detail_out = "query_failed win32=" + std::to_string(query_rc);
+    return false;
+  }
+
+  std::unordered_set<UINT32> virtual_source_mode_indices;
+  std::unordered_set<UINT32> virtual_target_mode_indices;
+  std::unordered_set<std::string> virtual_source_keys;
+  for (const auto& path : paths) {
+    if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0 ||
+        !display_target_is_virtual(path)) {
+      continue;
+    }
+    if (path.sourceInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID) {
+      virtual_source_mode_indices.insert(path.sourceInfo.modeInfoIdx);
+    }
+    if (path.targetInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID) {
+      virtual_target_mode_indices.insert(path.targetInfo.modeInfoIdx);
+    }
+    virtual_source_keys.insert(
+        std::to_string(path.sourceInfo.adapterId.LowPart) + ":" +
+        std::to_string(path.sourceInfo.adapterId.HighPart) + "|" +
+        std::to_string(path.sourceInfo.id));
+  }
+
+  std::unordered_set<UINT32> restored_source_modes;
+  std::unordered_set<UINT32> restored_target_modes;
+  for (const auto& item : plan.items) {
+    std::size_t match_count = 0;
+    DISPLAYCONFIG_PATH_INFO* matched_path = nullptr;
+    for (auto& path : paths) {
+      if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0 ||
+          display_target_is_virtual(path)) {
+        continue;
+      }
+      const DisplayPathAddress addr{path.targetInfo.adapterId.LowPart,
+                                    path.targetInfo.adapterId.HighPart,
+                                    path.targetInfo.id};
+      if (addr == item.target) {
+        matched_path = &path;
+        ++match_count;
+      }
+    }
+    if (match_count != 1U || matched_path == nullptr) {
+      detail_out = "physical_target_mismatch";
+      return false;
+    }
+    const UINT32 src_idx = matched_path->sourceInfo.modeInfoIdx;
+    if (src_idx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID ||
+        src_idx >= modes.size() ||
+        modes[src_idx].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+      detail_out = "invalid_physical_source_mode_index";
+      return false;
+    }
+    const std::string phys_src_key =
+        std::to_string(matched_path->sourceInfo.adapterId.LowPart) + ":" +
+        std::to_string(matched_path->sourceInfo.adapterId.HighPart) + "|" +
+        std::to_string(matched_path->sourceInfo.id);
+    if (virtual_source_mode_indices.count(src_idx) != 0 ||
+        virtual_source_keys.count(phys_src_key) != 0) {
+      detail_out = "physical_mode_shared_with_virtual";
+      return false;
+    }
+
+    const PreAddPhysicalModeRecord* pre_rec = nullptr;
+    for (const auto& rec : pre_add_modes) {
+      if (rec.target == item.target) {
+        pre_rec = &rec;
+        break;
+      }
+    }
+
+    if (restored_source_modes.insert(src_idx).second) {
+      if (pre_rec != nullptr && pre_rec->has_source_mode) {
+        modes[src_idx].sourceMode = pre_rec->source_mode;
+      } else {
+        modes[src_idx].sourceMode.width = item.restore_width;
+        modes[src_idx].sourceMode.height = item.restore_height;
+        modes[src_idx].sourceMode.position.x = item.restore_pos_x;
+        modes[src_idx].sourceMode.position.y = item.restore_pos_y;
+      }
+    }
+    matched_path->targetInfo.rotation =
+        static_cast<DISPLAYCONFIG_ROTATION>(item.restore_rotation);
+    if (item.restore_refresh_num > 0 && item.restore_refresh_den > 0) {
+      matched_path->targetInfo.refreshRate.Numerator =
+          item.restore_refresh_num;
+      matched_path->targetInfo.refreshRate.Denominator =
+          item.restore_refresh_den;
+    } else if (pre_rec != nullptr && pre_rec->refresh_rate.Numerator > 0 &&
+               pre_rec->refresh_rate.Denominator > 0) {
+      matched_path->targetInfo.refreshRate = pre_rec->refresh_rate;
+    }
+
+    const UINT32 tgt_idx = matched_path->targetInfo.modeInfoIdx;
+    if (pre_rec != nullptr && pre_rec->has_target_mode &&
+        tgt_idx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
+        tgt_idx < modes.size() &&
+        modes[tgt_idx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET &&
+        virtual_target_mode_indices.count(tgt_idx) == 0) {
+      if (restored_target_modes.insert(tgt_idx).second) {
+        modes[tgt_idx].targetMode = pre_rec->target_mode;
+      }
+    } else {
+      matched_path->targetInfo.modeInfoIdx =
+          DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+    }
+  }
+
+  DisplayConfigApi api;
+  api.set_display_config = [&](std::uint32_t flags) -> std::int32_t {
+    return static_cast<std::int32_t>(SetDisplayConfig(
+        static_cast<UINT32>(paths.size()), paths.data(),
+        static_cast<UINT32>(modes.size()),
+        modes.empty() ? nullptr : modes.data(), flags));
+  };
+  const auto tx = run_display_config_transaction_strict_first(
+      api, /*persist=*/false, /*allow_changes_fallback=*/true);
+  detail_out = tx.ok ? (tx.used_allow_changes ? "ok allow_changes=1"
+                                              : "ok strict=1")
+                     : ("stage=" + tx.stage +
+                        " win32=" + std::to_string(tx.win32_error));
+  return tx.ok;
 }
 
 std::vector<DisplayPathState> to_path_states(
@@ -569,7 +836,8 @@ TopologyEnsureOutcome ensure_extended_topology_impl(
     std::string& log_out, bool activate_inactive_targets,
     DisplayPathSnapshot* before_snapshot,
     std::optional<DisplayPathAddress>& resolved_target_inout,
-    std::uint32_t& win32_error_out, std::string& stage_out) {
+    std::uint32_t& win32_error_out, std::string& stage_out,
+    bool persist_after_verify = true) {
   log_out.clear();
   win32_error_out = 0;
   stage_out.clear();
@@ -717,10 +985,9 @@ TopologyEnsureOutcome ensure_extended_topology_impl(
   static_assert(kSdcTopologyExternal == SDC_TOPOLOGY_EXTERNAL);
   static_assert(kSdcTopologySupplied == SDC_TOPOLOGY_SUPPLIED);
 
-  // P1: Validate without saving; apply persists the explicit extended layout
-  // (keeping any pre-existing physical-physical clone group untouched) so
-  // Windows remembers "Extend" for this monitor combination instead of rolling
-  // back to Duplicate on subsequent mode/layout calls.
+  // P1/P2: Never pass SDC_SAVE_TO_DATABASE before verification. Prefer strict
+  // validate+apply without SDC_ALLOW_CHANGES first; fall back to compat only
+  // when strict fails, and persist strictly after verification succeeds.
   DisplayConfigApi api;
   api.set_display_config = [&](std::uint32_t flags) -> std::int32_t {
     return static_cast<std::int32_t>(SetDisplayConfig(
@@ -728,7 +995,8 @@ TopologyEnsureOutcome ensure_extended_topology_impl(
         static_cast<UINT32>(modes.size()),
         modes.empty() ? nullptr : modes.data(), flags));
   };
-  const auto tx = run_display_config_transaction(api, true);
+  const auto tx = run_display_config_transaction_strict_first(
+      api, /*persist=*/false, /*allow_changes_fallback=*/true);
   if (!tx.ok) {
     stage_out = tx.stage;
     win32_error_out = tx.win32_error;
@@ -736,7 +1004,9 @@ TopologyEnsureOutcome ensure_extended_topology_impl(
                "；SetDisplayConfig " +
                (tx.stage == "validate" ? "校验" : "应用") +
                "失败 (stage=" + tx.stage + " Win32=" +
-               std::to_string(tx.win32_error) + ")，已保持现有显示器拓扑不变";
+               std::to_string(tx.win32_error) +
+               (tx.used_allow_changes ? " allow_changes=1" : " strict=1") +
+               ")，已保持现有显示器拓扑不变";
     return tx.stage == "validate" ? TopologyEnsureOutcome::ValidateFailed
                                   : TopologyEnsureOutcome::ApplyFailed;
   }
@@ -748,16 +1018,20 @@ TopologyEnsureOutcome ensure_extended_topology_impl(
       after_paths.empty()) {
     stage_out = "verify_query";
     win32_error_out = static_cast<std::uint32_t>(after_rc);
-    log_out +=
-        "；validate=0 apply=0 saved=1；应用后重查询失败 "
-        "(stage=verify_query Win32=" +
-        std::to_string(after_rc) + ")";
+    log_out += "；validate=0 apply=0" +
+               std::string(tx.used_allow_changes ? " allow_changes=1"
+                                                 : " strict=1") +
+               " saved=0；应用后重查询失败 "
+               "(stage=verify_query Win32=" +
+               std::to_string(after_rc) + ")";
     return TopologyEnsureOutcome::VerifyFailed;
   }
+  const auto after_states = to_path_states(after_paths, after_modes);
   const std::string post_apply_summary = summarize_active_paths(after_paths);
+  log_out +=
+      "；" + format_display_config_snapshot("post_topology_apply", after_states);
   bool migrated_target = false;
   if (verify_required && resolved_target_inout.has_value()) {
-    const auto after_states = to_path_states(after_paths, after_modes);
     auto verify = verify_extended_topology_result(
         verify_baseline, after_states, *resolved_target_inout);
     if (!verify.ok && verify.reason == "target_not_active") {
@@ -782,46 +1056,29 @@ TopologyEnsureOutcome ensure_extended_topology_impl(
     }
     if (!verify.ok) {
       stage_out = "verify";
-      log_out += "；validate=0 apply=0 saved=1；应用后=" + post_apply_summary +
+      const std::string mode_diff =
+          format_physical_mode_change_detail(verify_baseline, after_states);
+      log_out += "；validate=0 apply=0" +
+                 std::string(tx.used_allow_changes ? " allow_changes=1"
+                                                   : " strict=1") +
+                 " saved=0；应用后=" + post_apply_summary +
                  "；拓扑核验失败 (" + verify.reason + ")";
+      if (!mode_diff.empty()) {
+        log_out += "；" + mode_diff;
+      }
       return TopologyEnsureOutcome::VerifyFailed;
     }
   }
-  if (migrated_target) {
-    // When Windows migrates a clone proxy onto an IddCx native target during
-    // apply, re-save the post-migration active configuration so subsequent
-    // attaches land directly on the independent extended path.
-    UINT32 ap_count = 0;
-    UINT32 am_count = 0;
-    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &ap_count,
-                                    &am_count) == ERROR_SUCCESS &&
-        ap_count > 0) {
-      std::vector<DISPLAYCONFIG_PATH_INFO> cur_paths(ap_count);
-      std::vector<DISPLAYCONFIG_MODE_INFO> cur_modes(am_count);
-      if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &ap_count, cur_paths.data(),
-                             &am_count, cur_modes.data(),
-                             nullptr) == ERROR_SUCCESS &&
-          ap_count > 0) {
-        cur_paths.resize(ap_count);
-        cur_modes.resize(am_count);
-        DisplayConfigApi save_api;
-        save_api.set_display_config = [&](std::uint32_t flags) -> std::int32_t {
-          return static_cast<std::int32_t>(SetDisplayConfig(
-              static_cast<UINT32>(cur_paths.size()), cur_paths.data(),
-              static_cast<UINT32>(cur_modes.size()),
-              cur_modes.empty() ? nullptr : cur_modes.data(), flags));
-        };
-        const auto save_tx = run_display_config_transaction(save_api, true);
-        log_out += save_tx.ok
-                       ? "；迁移后已持久化保存 (migration_saved=1)"
-                       : ("；迁移后持久化警告 (stage=" + save_tx.stage +
-                          " Win32=" + std::to_string(save_tx.win32_error) +
-                          ")");
-      }
+  log_out += "；validate=0 apply=0" +
+             std::string(tx.used_allow_changes ? " allow_changes=1"
+                                               : " strict=1") +
+             " verify=ok；应用后=" + post_apply_summary;
+  if (persist_after_verify) {
+    (void)persist_current_active_display_config(log_out);
+    if (migrated_target) {
+      log_out += "；迁移后已持久化保存 (migration_saved=1)";
     }
   }
-  log_out += "；validate=0 apply=0 saved=1 verify=ok；应用后=" +
-             post_apply_summary;
   if (split_from_clone) {
     log_out +=
         "；已将 Windows 多显示器模式由复制改为扩展（仅影响接入平板时的显示器组合）";
@@ -914,13 +1171,14 @@ void annotate_monitors_with_display_config_impl(
 
 // Returns the refresh rate actually applied, or 0 when nothing changed.
 // P3: Commits virtual display resolution, refresh rate, and orientation via
-// CCD SetDisplayConfig (VALIDATE without SAVE, then APPLY with
-// SDC_SAVE_TO_DATABASE) and never falls back to ChangeDisplaySettingsExW on
-// automatic virtual display paths.
+// CCD SetDisplayConfig (strict-first, never saving before verification) and
+// never falls back to ChangeDisplaySettingsExW on automatic virtual display
+// paths.
 int apply_best_mode_for_monitor(
     std::uintptr_t monitor_handle, int target_w, int target_h, int target_hz,
     std::string& log_out,
-    const DisplayPathAddress* expected_target = nullptr) {
+    const DisplayPathAddress* expected_target = nullptr,
+    bool persist_after_verify = true) {
   if (monitor_handle == 0) {
     return 0;
   }
@@ -1009,35 +1267,18 @@ int apply_best_mode_for_monitor(
   std::vector<DISPLAYCONFIG_PATH_INFO> paths;
   std::vector<DISPLAYCONFIG_MODE_INFO> modes;
   LONG query_rc = ERROR_SUCCESS;
-  for (int attempt = 0; attempt < 4; ++attempt) {
-    UINT32 path_count = 0;
-    UINT32 mode_count = 0;
-    query_rc = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count,
-                                           &mode_count);
-    if (query_rc != ERROR_SUCCESS || path_count == 0) {
-      break;
-    }
-    paths.assign(path_count, DISPLAYCONFIG_PATH_INFO{});
-    modes.assign(mode_count, DISPLAYCONFIG_MODE_INFO{});
-    query_rc = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count,
-                                  paths.data(), &mode_count, modes.data(),
-                                  nullptr);
-    if (query_rc == ERROR_SUCCESS) {
-      paths.resize(path_count);
-      modes.resize(mode_count);
-      break;
-    }
-    if (query_rc != ERROR_INSUFFICIENT_BUFFER) {
-      break;
-    }
-  }
-  if (query_rc != ERROR_SUCCESS || paths.empty()) {
+  if (!query_active_display_config(paths, modes, query_rc) || paths.empty()) {
     log_out += " mode=" + std::to_string(chosen.width) + "x" +
                std::to_string(chosen.height) + "@" +
                std::to_string(chosen.refresh_hz) +
                " [CCD 查询失败 Win32=" + std::to_string(query_rc) + "]";
     return 0;
   }
+
+  const auto pre_mode_states = to_path_states(paths, modes);
+  const auto pre_mode_snapshot = build_display_path_snapshot(pre_mode_states);
+  log_out += " " + format_display_config_snapshot("pre_mode_apply",
+                                                  pre_mode_states);
 
   DisplayPathAddress target_addr{};
   if (expected_target != nullptr && expected_target->target_id != 0) {
@@ -1085,6 +1326,10 @@ int apply_best_mode_for_monitor(
                              ? p.targetInfo.refreshRate.Denominator
                              : 1U;
     mp.cur_rotation = static_cast<CcdRotation>(p.targetInfo.rotation);
+    mp.source = CcdSourceIdentity{p.sourceInfo.adapterId.LowPart,
+                                  p.sourceInfo.adapterId.HighPart,
+                                  p.sourceInfo.id};
+    mp.has_source_identity = true;
     if (p.sourceInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
         p.sourceInfo.modeInfoIdx < modes.size() &&
         modes[p.sourceInfo.modeInfoIdx].infoType ==
@@ -1127,20 +1372,51 @@ int apply_best_mode_for_monitor(
         static_cast<UINT32>(modes.size()),
         modes.empty() ? nullptr : modes.data(), flags));
   };
-  const auto tx = run_display_config_transaction(api, true);
+  const auto tx = run_display_config_transaction_strict_first(
+      api, /*persist=*/false, /*allow_changes_fallback=*/true);
   log_out += " mode=" + std::to_string(mode_plan.width) + "x" +
              std::to_string(mode_plan.height) + "@" +
              std::to_string(mode_plan.refresh_hz) +
              (mode_plan.rotation == CcdRotation::Rotate90
                   ? " [CCD ROTATE90]"
                   : " [CCD IDENTITY]") +
-             (tx.ok ? " (ccd=0 saved=1)"
+             (tx.ok ? (tx.used_allow_changes ? " (ccd=0 allow_changes=1)"
+                                             : " (ccd=0 strict=1)")
                     : (" (stage=" + tx.stage + " Win32=" +
                        std::to_string(tx.win32_error) + ")"));
   if (!tx.ok) {
     log_out += " [模式切换失败]";
     return 0;
   }
+
+  std::vector<DISPLAYCONFIG_PATH_INFO> post_paths;
+  std::vector<DISPLAYCONFIG_MODE_INFO> post_modes;
+  LONG post_rc = ERROR_SUCCESS;
+  if (query_active_display_config(post_paths, post_modes, post_rc) &&
+      !post_paths.empty()) {
+    const auto post_mode_states = to_path_states(post_paths, post_modes);
+    log_out += " " + format_display_config_snapshot("post_mode_apply",
+                                                    post_mode_states);
+    const std::string mode_diff =
+        format_physical_mode_change_detail(pre_mode_snapshot, post_mode_states);
+    if (!mode_diff.empty()) {
+      log_out += " " + mode_diff;
+    }
+    if (persist_after_verify) {
+      const auto post_verify = verify_extended_topology_result(
+          pre_mode_snapshot, post_mode_states, target_addr);
+      if (post_verify.ok) {
+        (void)persist_current_active_display_config(log_out);
+      } else {
+        log_out += "；跳过持久化保存 (verify_failed=" + post_verify.reason +
+                   ")";
+      }
+    }
+  } else if (persist_after_verify) {
+    log_out += "；跳过持久化保存 (post_mode_query_err=" +
+               std::to_string(post_rc) + ")";
+  }
+
   if (static_cast<int>(mode_plan.refresh_hz) < target_hz) {
     log_out += " [驱动不支持 " + std::to_string(target_hz) + "Hz，实际 " +
                std::to_string(mode_plan.refresh_hz) + "Hz]";
@@ -1581,9 +1857,36 @@ std::uintptr_t VirtualDisplayManager::create_display(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
   };
+  const std::string dev_scope = normalize_device_scope_local(device_scope);
   const std::string request_scope =
       make_virtual_display_request_scope(device_scope, width, height,
                                          refresh_hz);
+
+  auto make_failure_info = [](bool driver_installed, std::string_view stage,
+                              std::string_view reason,
+                              std::string_view fallback_detail) {
+    VirtualDisplayFailureInfo info;
+    info.category =
+        classify_virtual_display_failure(driver_installed, stage, reason);
+    info.code = !reason.empty()
+                    ? std::string(reason)
+                    : std::string(virtual_display_failure_category_name(
+                          info.category));
+    info.detail = std::string(fallback_detail);
+    info.user_message =
+        format_virtual_display_user_error(info.category, fallback_detail);
+    return info;
+  };
+  auto record_global_failure = [&](bool driver_installed,
+                                   std::string_view stage,
+                                   std::string_view reason,
+                                   const std::string& detail) {
+    const auto info = make_failure_info(driver_installed, stage, reason, detail);
+    create_backoff_.record_failure(now_ms(), driver_installed);
+    create_backoff_.set_last_global_failure(info);
+    last_failure_ = info;
+    last_failures_by_scope_[dev_scope] = info;
+  };
 
   DisplayPathSnapshot before_snapshot;
   std::string before_topology_fp;
@@ -1591,6 +1894,9 @@ std::uintptr_t VirtualDisplayManager::create_display(
   std::unordered_set<std::string> before_names;
   std::uint32_t snapshot_err = 0;
   bool snapshot_required = false;
+#ifdef _WIN32
+  std::vector<PreAddPhysicalModeRecord> pre_add_physical_modes;
+#endif
 
   if (driver_hooks_ != nullptr) {
     if (driver_hooks_->capture_snapshot) {
@@ -1629,7 +1935,10 @@ std::uintptr_t VirtualDisplayManager::create_display(
         const auto before_states = to_path_states(before_paths, before_modes);
         before_snapshot = build_display_path_snapshot(before_states);
         before_topology_fp = build_physical_topology_fingerprint(before_states);
-        before_paths_summary = summarize_active_paths(before_paths);
+        before_paths_summary =
+            format_display_config_snapshot("pre_add", before_states);
+        pre_add_physical_modes =
+            capture_pre_add_physical_modes(before_paths, before_modes);
         break;
       }
       snapshot_err = static_cast<std::uint32_t>(before_rc);
@@ -1639,9 +1948,10 @@ std::uintptr_t VirtualDisplayManager::create_display(
 #endif
 
   if (snapshot_required && !before_snapshot.valid) {
-    create_backoff_.record_failure(now_ms(), true);
     log_out = "ADD 前显示拓扑快照查询失败 (stage=pre_add_snapshot Win32=" +
               std::to_string(snapshot_err) + ")，已放弃自动添加虚拟屏以保护原布局";
+    record_global_failure(true, "pre_add_snapshot", "pre_add_snapshot_failed",
+                          log_out);
     return 0;
   }
   if (before_snapshot.valid && before_topology_fp.empty()) {
@@ -1663,15 +1973,31 @@ std::uintptr_t VirtualDisplayManager::create_display(
     before_topology_fp = std::move(fp);
   }
 
-  if (!create_backoff_.allows_scoped(now_ms(), before_topology_fp,
+  const bool manual_override =
+      create_backoff_.consume_manual_retry_once(request_scope);
+  if (!manual_override &&
+      !create_backoff_.allows_scoped(now_ms(), before_topology_fp,
                                      request_scope)) {
-    log_out =
-        virtual_display_create_failure_text(create_backoff_.last_driver_installed);
+    auto prev_fail =
+        create_backoff_.last_failure_for(before_topology_fp, request_scope);
+    if (prev_fail.category == VirtualDisplayFailureCategory::None) {
+      prev_fail = make_failure_info(
+          create_backoff_.last_driver_installed, "backoff",
+          create_backoff_.last_driver_installed ? "driver_operation_failed"
+                                                : "driver_missing",
+          virtual_display_create_failure_text(
+              create_backoff_.last_driver_installed));
+    }
+    last_failure_ = prev_fail;
+    last_failures_by_scope_[dev_scope] = prev_fail;
     const std::string skey = before_topology_fp + "|" + request_scope;
     const auto sit = create_backoff_.scoped_failures.find(skey);
     const bool paused =
         (sit != create_backoff_.scoped_failures.end() && sit->second.paused) ||
         create_backoff_.topology_paused;
+    log_out = prev_fail.user_message + " [category=" +
+              virtual_display_failure_category_name(prev_fail.category) +
+              " code=" + prev_fail.code + "]";
     log_out += paused
                    ? "（相同显示拓扑与请求规格已连续配置失败，已暂停自动添加虚拟屏；请点击「重试」或变更显示器布局后再试）"
                    : "（退避冷却中，暂不重复创建虚拟屏实例）";
@@ -1684,8 +2010,8 @@ std::uintptr_t VirtualDisplayManager::create_display(
   int target_count = 0;
   if (parsec_index.has_value()) {
     if (*parsec_index < 0) {
-      create_backoff_.record_failure(now_ms(), true);
       log_out = "Parsec VDD VDD_IOCTL_ADD 失败";
+      record_global_failure(true, "parsec_add", "parsec_add_failed", log_out);
       return 0;
     }
     md.backend = VirtualDisplayBackend::ParsecVdd;
@@ -1713,16 +2039,16 @@ std::uintptr_t VirtualDisplayManager::create_display(
                                    : false;
 #endif
     if (!mtt_available) {
-      create_backoff_.record_failure(now_ms(), false);
       log_out = "未检测到 Parsec VDD 或 MttVDD 虚拟屏驱动";
+      record_global_failure(false, "driver_probe", "driver_missing", log_out);
       return 0;
     }
     target_count = mtt_managed_count_ + 1;
     std::string response;
     std::uint32_t error = 0;
     if (!set_mtt_display_count(target_count, response, error)) {
-      create_backoff_.record_failure(now_ms(), true);
       log_out = "MttVDD 管道指令发送失败";
+      record_global_failure(true, "mtt_pipe", "mtt_pipe_failed", log_out);
       return 0;
     }
     mtt_managed_count_ = target_count;
@@ -1737,6 +2063,7 @@ std::uintptr_t VirtualDisplayManager::create_display(
   std::optional<DisplayPathAddress> resolved_target;
   TopologyEnsureOutcome last_topo_outcome = TopologyEnsureOutcome::NoChange;
   std::string fail_stage;
+  std::string fail_reason;
   std::uint32_t fail_win32_error = 0;
   bool deterministic_config_failed = false;
 
@@ -1774,7 +2101,16 @@ std::uintptr_t VirtualDisplayManager::create_display(
     if (!topology_error.empty()) {
       log_out += "；" + topology_error;
     }
-    log_out += "；" + virtual_display_create_failure_text(true);
+    const std::string classify_reason =
+        !fail_reason.empty()
+            ? fail_reason
+            : (!topology_error.empty() ? topology_error : reason_detail);
+    const auto finfo = make_failure_info(
+        true, fail_stage, classify_reason,
+        virtual_display_create_failure_text(true));
+    log_out += "；" + finfo.user_message + " [category=" +
+               virtual_display_failure_category_name(finfo.category) +
+               " code=" + finfo.code + "]";
     if (it != managed_.end() && it->second.backend == md.backend &&
         it->second.parsec_index == md.parsec_index) {
       std::string cleanup_log;
@@ -1789,7 +2125,9 @@ std::uintptr_t VirtualDisplayManager::create_display(
       std::vector<DISPLAYCONFIG_MODE_INFO> rb_modes;
       LONG rb_rc = ERROR_SUCCESS;
       if (query_all_display_config(rb_paths, rb_modes, rb_rc)) {
-        log_out += "；回滚后=" + summarize_active_paths(rb_paths);
+        const auto rb_states = to_path_states(rb_paths, rb_modes);
+        log_out +=
+            "；" + format_display_config_snapshot("post_rollback", rb_states);
       }
     }
 #endif
@@ -1801,6 +2139,9 @@ std::uintptr_t VirtualDisplayManager::create_display(
       create_backoff_.record_transient_failure_scoped(
           now_ms(), true, before_topology_fp, request_scope);
     }
+    create_backoff_.set_last_failure(before_topology_fp, request_scope, finfo);
+    last_failure_ = finfo;
+    last_failures_by_scope_[dev_scope] = finfo;
     return 0;
   };
 
@@ -1823,6 +2164,7 @@ std::uintptr_t VirtualDisplayManager::create_display(
               topology_error = "检测到多个新增虚拟屏目标，归属不明确";
               last_topo_outcome = TopologyEnsureOutcome::AmbiguousTarget;
               fail_stage = "resolve_target";
+              fail_reason = "ambiguous_new_virtual_targets";
               break;
             }
             if (res.target.has_value()) {
@@ -1872,6 +2214,7 @@ std::uintptr_t VirtualDisplayManager::create_display(
                     : (last_topo_outcome == TopologyEnsureOutcome::ApplyFailed
                            ? "apply"
                            : "topology");
+            fail_reason = !topo.empty() ? topo : fail_stage;
             deterministic_config_failed = is_deterministic_display_config_error(
                 last_topo_outcome, fail_win32_error);
             break;
@@ -1921,6 +2264,7 @@ std::uintptr_t VirtualDisplayManager::create_display(
                   : (post_outcome == TopologyEnsureOutcome::ApplyFailed
                          ? "apply"
                          : "topology");
+          fail_reason = !topo_post.empty() ? topo_post : fail_stage;
           deterministic_config_failed = is_deterministic_display_config_error(
               post_outcome, fail_win32_error);
           return rollback_and_fail("显示路径校正失败");
@@ -1955,19 +2299,72 @@ std::uintptr_t VirtualDisplayManager::create_display(
         const auto final_states = driver_hooks_->query_paths();
         if (final_states.empty()) {
           fail_stage = "verify_query";
+          fail_reason = "verify_query_empty";
           return rollback_and_fail("最终显示拓扑校验查询返回空路径");
         }
-        const auto final_verify = verify_extended_topology_result(
-            before_snapshot, final_states, *resolved_target);
-        if (!final_verify.ok) {
-          fail_stage = "verify";
-          topology_error =
-              topology_error.empty()
-                  ? ("最终拓扑校验失败: " + final_verify.reason)
-                  : (topology_error + "；最终拓扑校验失败: " +
-                     final_verify.reason);
+        TopologySettleRecoveryOps settle_ops;
+        settle_ops.query_paths = driver_hooks_->query_paths;
+        settle_ops.sleep_ms = driver_hooks_->settle_sleep_ms;
+        settle_ops.apply_physical_recovery =
+            driver_hooks_->apply_physical_recovery;
+        const auto settle_policy =
+            driver_hooks_->settle_policy.value_or(
+                TopologySettleRecoveryPolicy{});
+        const auto settle_res = run_topology_settle_and_recovery(
+            before_snapshot, final_states, *resolved_target, settle_ops,
+            settle_policy);
+        if (!settle_res.ok) {
+          fail_stage =
+              (settle_res.status ==
+               TopologySettleRecoveryStatus::VerifyQueryFailed)
+                  ? "verify_query"
+                  : "verify";
+          fail_reason = settle_res.reason;
+          const std::string mode_detail = format_physical_mode_change_detail(
+              before_snapshot, settle_res.final_states);
+          std::string err_msg = "最终拓扑校验失败: " + settle_res.reason;
+          if (settle_res.status ==
+                  TopologySettleRecoveryStatus::ConcurrentTopologyChange &&
+              !settle_res.final_states.empty()) {
+            const auto underlying = verify_extended_topology_result(
+                before_snapshot, settle_res.final_states, *resolved_target);
+            if (!underlying.reason.empty() &&
+                underlying.reason != settle_res.reason) {
+              err_msg += " (" + underlying.reason + ")";
+            }
+          }
+          if (!settle_res.detail.empty()) {
+            err_msg += " (" + settle_res.detail + ")";
+          }
+          if (!mode_detail.empty()) {
+            err_msg += "；" + mode_detail;
+          }
+          topology_error = topology_error.empty()
+                               ? err_msg
+                               : (topology_error + "；" + err_msg);
           return rollback_and_fail("最终显示拓扑核验未通过");
         }
+        if (settle_res.status ==
+            TopologySettleRecoveryStatus::RecoveredBySafeRestore) {
+          log_out += "；" + format_display_config_snapshot(
+                                "post_recovery", settle_res.final_states);
+          if (!settle_res.detail.empty()) {
+            log_out += " (" + settle_res.detail + ")";
+          }
+          if (driver_hooks_->enumerate_monitors) {
+            const auto recovered_monitors = driver_hooks_->enumerate_monitors();
+            const auto rematched = find_newly_created_virtual_monitor(
+                recovered_monitors, {}, resolved_target);
+            if (!rematched.has_value() || rematched->handle == 0) {
+              fail_stage = "verify_monitor";
+              fail_reason = "post_recovery_monitor_missing";
+              return rollback_and_fail("恢复后无法按目标身份确认虚拟屏句柄");
+            }
+            created_info = *rematched;
+          }
+        }
+        log_out += "；" + format_display_config_snapshot(
+                              "final_verify", settle_res.final_states);
       }
       if (driver_hooks_->verify_topology) {
         std::string verify_reason;
@@ -1978,6 +2375,7 @@ std::uintptr_t VirtualDisplayManager::create_display(
                                : (topology_error + "；拓扑核验失败: " +
                                   verify_reason);
           fail_stage = "verify";
+          fail_reason = verify_reason;
           return rollback_and_fail("最终显示拓扑核验未通过");
         }
       }
@@ -2000,6 +2398,7 @@ std::uintptr_t VirtualDisplayManager::create_display(
                   : (last_topo_outcome == TopologyEnsureOutcome::ApplyFailed
                          ? "apply"
                          : "topology");
+          fail_reason = !topo.empty() ? topo : fail_stage;
           deterministic_config_failed = is_deterministic_display_config_error(
               last_topo_outcome, fail_win32_error);
           created_info.handle = 0;
@@ -2015,6 +2414,7 @@ std::uintptr_t VirtualDisplayManager::create_display(
                                   verify_reason);
           last_topo_outcome = TopologyEnsureOutcome::VerifyFailed;
           fail_stage = "verify";
+          fail_reason = verify_reason;
           created_info.handle = 0;
         }
       }
@@ -2037,10 +2437,11 @@ std::uintptr_t VirtualDisplayManager::create_display(
               resolve_new_virtual_target(before_snapshot, add_states);
           if (res.ambiguous) {
             topology_error =
-                "ADD后=" + summarize_active_paths(add_paths) +
+                format_display_config_snapshot("post_add", add_states) +
                 "；检测到多个新增虚拟屏目标，归属不明确";
             last_topo_outcome = TopologyEnsureOutcome::AmbiguousTarget;
             fail_stage = "resolve_target";
+            fail_reason = "ambiguous_new_virtual_targets";
             break;
           }
           if (res.target.has_value()) {
@@ -2050,7 +2451,8 @@ std::uintptr_t VirtualDisplayManager::create_display(
             resolved_target = res.target;
             if (!logged_after_add) {
               logged_after_add = true;
-              topology_error = "ADD后=" + summarize_active_paths(add_paths);
+              topology_error =
+                  format_display_config_snapshot("post_add", add_states);
             }
           }
         }
@@ -2074,13 +2476,15 @@ std::uintptr_t VirtualDisplayManager::create_display(
         std::uint32_t err = 0;
         std::string stage;
         last_topo_outcome = ensure_extended_topology_impl(
-            topo, true, &before_snapshot, resolved_target, err, stage);
+            topo, true, &before_snapshot, resolved_target, err, stage,
+            /*persist_after_verify=*/false);
         if (!topo.empty()) {
           topology_error =
               topology_error.empty() ? topo : (topology_error + "；" + topo);
         }
         if (is_fatal_outcome(last_topo_outcome)) {
           fail_stage = stage;
+          fail_reason = !topo.empty() ? topo : stage;
           fail_win32_error = err;
           deterministic_config_failed = is_deterministic_display_config_error(
               last_topo_outcome, fail_win32_error);
@@ -2129,14 +2533,16 @@ std::uintptr_t VirtualDisplayManager::create_display(
       return rollback_and_fail("未能确认新增虚拟屏目标归属");
     }
     auto new_handle = created_info.handle;
-    if (enumerate_monitors().size() > 1) {
+    // Always verify/split extended topology before applying mode so even a
+    // single-monitor clone state is detached prior to mode mutation.
+    {
       const auto target_before_post = resolved_target;
       std::string topo_post;
       std::uint32_t post_err = 0;
       std::string post_stage;
       const auto post_outcome = ensure_extended_topology_impl(
           topo_post, false, &before_snapshot, resolved_target, post_err,
-          post_stage);
+          post_stage, /*persist_after_verify=*/false);
       if (!topo_post.empty()) {
         topology_error =
             topology_error.empty() ? topo_post : (topology_error + "；" + topo_post);
@@ -2144,6 +2550,7 @@ std::uintptr_t VirtualDisplayManager::create_display(
       }
       if (is_fatal_outcome(post_outcome)) {
         fail_stage = post_stage;
+        fail_reason = !topo_post.empty() ? topo_post : post_stage;
         fail_win32_error = post_err;
         deterministic_config_failed = is_deterministic_display_config_error(
             post_outcome, fail_win32_error);
@@ -2170,7 +2577,8 @@ std::uintptr_t VirtualDisplayManager::create_display(
     }
     const int applied_hz = apply_best_mode_for_monitor(
         new_handle, width, height, refresh_hz, log_out,
-        resolved_target.has_value() ? &(*resolved_target) : nullptr);
+        resolved_target.has_value() ? &(*resolved_target) : nullptr,
+        /*persist_after_verify=*/false);
     if (applied_hz == 0) {
       log_out += " [警告：虚拟屏未能应用 " + std::to_string(refresh_hz) +
                  "Hz 模式]";
@@ -2194,28 +2602,94 @@ std::uintptr_t VirtualDisplayManager::create_display(
 
     // Final verification: re-query DisplayConfig unconditionally and confirm
     // the target is active, virtual, independent, and pre-ADD physical screens
-    // (active set, clone groups, primary/position/mode) remain intact.
+    // (active set, clone groups, primary/position/mode) remain intact. When
+    // only physical resolution changed, allow bounded settle waiting and at
+    // most one safe physical mode restore before rolling back.
     std::vector<DISPLAYCONFIG_PATH_INFO> final_paths;
     std::vector<DISPLAYCONFIG_MODE_INFO> final_modes;
     LONG final_rc = ERROR_SUCCESS;
     if (!query_all_display_config(final_paths, final_modes, final_rc) ||
         final_paths.empty()) {
       fail_stage = "verify_query";
+      fail_reason = "verify_query_empty";
       fail_win32_error = static_cast<std::uint32_t>(final_rc);
       return rollback_and_fail("最终显示拓扑校验查询失败");
     }
-    const auto final_verify = verify_extended_topology_result(
+    TopologySettleRecoveryOps settle_ops;
+    settle_ops.query_paths = []() -> std::vector<DisplayPathState> {
+      std::vector<DISPLAYCONFIG_PATH_INFO> p;
+      std::vector<DISPLAYCONFIG_MODE_INFO> m;
+      LONG rc = ERROR_SUCCESS;
+      if (!query_all_display_config(p, m, rc) || p.empty()) {
+        return {};
+      }
+      return to_path_states(p, m);
+    };
+    settle_ops.sleep_ms = [](int ms) {
+      if (ms > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+      }
+    };
+    settle_ops.apply_physical_recovery =
+        [&pre_add_physical_modes](const PhysicalModeRecoveryPlan& plan,
+                                  std::string& detail_out) -> bool {
+      return apply_physical_mode_safe_recovery_win32(
+          plan, pre_add_physical_modes, detail_out);
+    };
+    const TopologySettleRecoveryPolicy settle_policy{100, 800, 1};
+    const auto settle_res = run_topology_settle_and_recovery(
         before_snapshot, to_path_states(final_paths, final_modes),
-        *resolved_target);
-    if (!final_verify.ok) {
-      fail_stage = "verify";
+        *resolved_target, settle_ops, settle_policy);
+    if (!settle_res.ok) {
+      fail_stage =
+          (settle_res.status == TopologySettleRecoveryStatus::VerifyQueryFailed)
+              ? "verify_query"
+              : "verify";
+      fail_reason = settle_res.reason;
+      const std::string mode_detail = format_physical_mode_change_detail(
+          before_snapshot, settle_res.final_states);
+      std::string err_msg = "最终拓扑校验失败: " + settle_res.reason;
+      if (settle_res.status ==
+              TopologySettleRecoveryStatus::ConcurrentTopologyChange &&
+          !settle_res.final_states.empty()) {
+        const auto underlying = verify_extended_topology_result(
+            before_snapshot, settle_res.final_states, *resolved_target);
+        if (!underlying.reason.empty() &&
+            underlying.reason != settle_res.reason) {
+          err_msg += " (" + underlying.reason + ")";
+        }
+      }
+      if (!settle_res.detail.empty()) {
+        err_msg += " (" + settle_res.detail + ")";
+      }
+      if (!mode_detail.empty()) {
+        err_msg += "；" + mode_detail;
+      }
       topology_error =
-          topology_error.empty()
-              ? ("最终拓扑校验失败: " + final_verify.reason)
-              : (topology_error + "；最终拓扑校验失败: " + final_verify.reason);
+          topology_error.empty() ? err_msg : (topology_error + "；" + err_msg);
       return rollback_and_fail("最终显示拓扑核验未通过");
     }
-    log_out += "；verify=ok；最终=" + summarize_active_paths(final_paths);
+    if (settle_res.status ==
+        TopologySettleRecoveryStatus::RecoveredBySafeRestore) {
+      log_out += "；" + format_display_config_snapshot(
+                            "post_recovery", settle_res.final_states);
+      if (!settle_res.detail.empty()) {
+        log_out += " (" + settle_res.detail + ")";
+      }
+      const auto recovered_monitors = enumerate_monitors();
+      const auto rematched = find_newly_created_virtual_monitor(
+          recovered_monitors, {}, resolved_target);
+      if (!rematched.has_value() || rematched->handle == 0) {
+        fail_stage = "verify_monitor";
+        fail_reason = "post_recovery_monitor_missing";
+        return rollback_and_fail("恢复后无法按已解析目标确认独立虚拟屏句柄");
+      }
+      new_handle = rematched->handle;
+      created_info = *rematched;
+    }
+    log_out += "；verify=ok；" + format_display_config_snapshot(
+                                     "final_verify", settle_res.final_states);
+    (void)persist_current_active_display_config(log_out);
     created_info.handle = new_handle;
   }
 #endif
@@ -2236,13 +2710,54 @@ std::uintptr_t VirtualDisplayManager::create_display(
   it->second.target_id = created_info.target_id;
   it->second.device_name = created_info.name;
   create_backoff_.record_success_scoped(before_topology_fp, request_scope);
+  if (const auto sit = last_failures_by_scope_.find(dev_scope);
+      sit != last_failures_by_scope_.end()) {
+    if (last_failure_.category == sit->second.category &&
+        last_failure_.code == sit->second.code &&
+        last_failure_.detail == sit->second.detail) {
+      last_failure_ = {};
+    }
+    last_failures_by_scope_.erase(sit);
+  }
+  if (last_failures_by_scope_.empty()) {
+    last_failure_ = {};
+  }
   return created_info.handle;
 }
 
 void VirtualDisplayManager::reset_create_backoff() {
   std::lock_guard lock(mutex_);
   create_backoff_.record_success();
+  last_failure_ = {};
+  last_failures_by_scope_.clear();
   parsec_elevation_retry_guard().reset();
+}
+
+void VirtualDisplayManager::grant_manual_retry_once(
+    std::string_view device_scope) {
+  std::lock_guard lock(mutex_);
+  create_backoff_.grant_manual_retry_once(device_scope);
+}
+
+VirtualDisplayFailureInfo VirtualDisplayManager::last_create_failure(
+    std::string_view device_scope) const {
+  std::lock_guard lock(mutex_);
+  const std::string_view trimmed = trim_ascii_local(device_scope);
+  if (!trimmed.empty()) {
+    if (const auto it = last_failures_by_scope_.find(std::string(trimmed));
+        it != last_failures_by_scope_.end()) {
+      return it->second;
+    }
+    if (create_backoff_.last_global_failure.category !=
+        VirtualDisplayFailureCategory::None) {
+      return create_backoff_.last_global_failure;
+    }
+    return {};
+  }
+  if (last_failure_.category != VirtualDisplayFailureCategory::None) {
+    return last_failure_;
+  }
+  return create_backoff_.last_global_failure;
 }
 
 bool VirtualDisplayManager::apply_display_mode(
@@ -3001,9 +3516,12 @@ AutoVirtualDisplayPrepareResult prepare_auto_virtual_display_for_capture(
     ch_state.owns_virtual_display = true;  // retain teardown cleanup duty
     ch_state.monitor_handle = 0;
     out.failure_stage = "cleanup_pending";
+    out.failure_category = VirtualDisplayFailureCategory::TopologyConflict;
+    out.failure_code = "cleanup_pending";
     out.error_detail =
         "该连接存在待清理的异常虚拟屏实例，已阻止借用其他屏幕或重复创建；"
         "请先完成旧实例清理后重试";
+    out.user_error_message = out.error_detail;
     return out;
   }
 
@@ -3033,11 +3551,34 @@ AutoVirtualDisplayPrepareResult prepare_auto_virtual_display_for_capture(
       ch_state.owns_virtual_display = vdd.has_managed_display(ch_state.link_id);
       ch_state.monitor_handle = 0;
       out.failure_stage = "create_failed";
-      out.error_detail =
-          !vdd_log.empty()
-              ? vdd_log
-              : "未能创建或暴露新的虚拟显示器，请点击「重试」，或切换到"
-                "手动选择已有物理显示器。";
+      const auto finfo = vdd.last_create_failure(ch_state.stable_device_scope);
+      if (finfo.category != VirtualDisplayFailureCategory::None) {
+        out.failure_category = finfo.category;
+        out.failure_code = finfo.code;
+        out.user_error_message = finfo.user_message;
+      } else {
+        out.failure_category =
+            classify_virtual_display_failure(true, "create_failed", vdd_log);
+        out.failure_code =
+            virtual_display_failure_category_name(out.failure_category);
+        out.user_error_message =
+            format_virtual_display_user_error(out.failure_category, vdd_log);
+      }
+      if (!vdd_log.empty()) {
+        if (!out.user_error_message.empty() &&
+            vdd_log.find(out.user_error_message) == std::string::npos) {
+          out.error_detail = out.user_error_message + "；" + vdd_log;
+        } else {
+          out.error_detail = vdd_log;
+        }
+      } else if (!out.user_error_message.empty()) {
+        out.error_detail = out.user_error_message;
+      } else {
+        out.error_detail =
+            "未能创建或暴露新的虚拟显示器，请点击「重试」，或切换到"
+            "手动选择已有物理显示器。";
+        out.user_error_message = out.error_detail;
+      }
       return out;
     }
     out.newly_created = true;
@@ -3050,6 +3591,11 @@ AutoVirtualDisplayPrepareResult prepare_auto_virtual_display_for_capture(
     ch_state.monitor_handle = 0;
     out.failure_stage = "target_identity_missing";
     out.error_detail = "虚拟屏目标地址缺失，拒绝按名称或旧句柄回退绑定";
+    out.failure_category = classify_virtual_display_failure(
+        true, "resolve_target", "target_identity_missing");
+    out.failure_code = "target_identity_missing";
+    out.user_error_message =
+        format_virtual_display_user_error(out.failure_category, out.error_detail);
     return out;
   }
   out.verified_target = *verified_target;
@@ -3089,6 +3635,11 @@ AutoVirtualDisplayPrepareResult prepare_auto_virtual_display_for_capture(
                        (active_summary.empty()
                             ? std::string{}
                             : ("（当前活动路径=" + active_summary + "）"));
+    out.failure_category =
+        classify_virtual_display_failure(true, stage, out.error_detail);
+    out.failure_code = stage;
+    out.user_error_message =
+        format_virtual_display_user_error(out.failure_category, out.error_detail);
     return std::nullopt;
   };
 
@@ -3118,6 +3669,10 @@ AutoVirtualDisplayPrepareResult prepare_auto_virtual_display_for_capture(
       out.failure_stage = stage;
       out.error_detail = "迁移后的虚拟屏目标 " + format_target(*updated) +
                          " 已有其他连接归属或无法更新";
+      out.failure_category = VirtualDisplayFailureCategory::TopologyConflict;
+      out.failure_code = stage;
+      out.user_error_message = format_virtual_display_user_error(
+          out.failure_category, out.error_detail);
       return false;
     }
     verified_target = *updated;
@@ -3141,6 +3696,11 @@ AutoVirtualDisplayPrepareResult prepare_auto_virtual_display_for_capture(
       out.failure_stage = "reuse_topology_verify";
       out.error_detail = !topo_log.empty() ? topo_log
                                           : "复用虚拟屏未通过独立扩展拓扑核验";
+      out.failure_category = classify_virtual_display_failure(
+          true, "reuse_topology_verify", topo_log);
+      out.failure_code = "reuse_topology_verify";
+      out.user_error_message = format_virtual_display_user_error(
+          out.failure_category, out.error_detail);
       return out;
     }
     if (!adopt_migrated_target(updated_target, "reuse_topology_verify")) {
@@ -3191,6 +3751,11 @@ AutoVirtualDisplayPrepareResult prepare_auto_virtual_display_for_capture(
           "模式切换后虚拟屏目标 " + format_target(*verified_target) +
           " 未能确认保持独立扩展" +
           (!post_topo_log.empty() ? ("：" + post_topo_log) : "");
+      out.failure_category = classify_virtual_display_failure(
+          true, "post_mode_topology", post_topo_log);
+      out.failure_code = "post_mode_topology";
+      out.user_error_message = format_virtual_display_user_error(
+          out.failure_category, out.error_detail);
       return out;
     }
     if (!adopt_migrated_target(post_updated_target, "post_mode_topology")) {

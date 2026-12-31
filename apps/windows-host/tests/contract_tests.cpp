@@ -19285,6 +19285,1059 @@ void test_p1_06_cpu_readback_pending_frame_not_lost() {
   CHECK(!state.has_valid_vp_input);
 }
 
+void test_v261_windows_virtual_display_compat_fixes() {
+  using namespace deskmate::windows;
+
+  const std::string kExpectedResolutionConflictMsg =
+      "创建扩展屏时检测到电脑主屏分辨率发生变化，已停止扩展以保护原有显示设置。请重试，或切换至镜像主屏。";
+
+  auto make_path = [](std::uint32_t adapter_low, std::uint32_t target_id,
+                      std::uint32_t source_id, bool active,
+                      DisplayPathKind kind, std::uint32_t sm_idx,
+                      std::uint32_t tm_idx, std::uint32_t width,
+                      std::uint32_t height, std::int32_t pos_x,
+                      std::int32_t pos_y, std::uint32_t refresh_num,
+                      std::uint32_t refresh_den, bool is_primary,
+                      CcdRotation rot = CcdRotation::Identity,
+                      bool available = true) {
+    DisplayPathState s;
+    s.address = {adapter_low, 0, target_id};
+    s.source_adapter_low = adapter_low;
+    s.source_adapter_high = 0;
+    s.source_id = source_id;
+    s.active = active;
+    s.target_available = available;
+    s.kind = kind;
+    s.source_mode_index = sm_idx;
+    s.target_mode_index = tm_idx;
+    s.source_mode.valid = true;
+    s.source_mode.width = width;
+    s.source_mode.height = height;
+    s.source_mode.pos_x = pos_x;
+    s.source_mode.pos_y = pos_y;
+    s.source_mode.is_primary = is_primary;
+    s.source_mode.refresh_num = refresh_num;
+    s.source_mode.refresh_den = refresh_den;
+    s.source_mode.rotation = rot;
+    return s;
+  };
+
+  auto make_vmon = [](std::uintptr_t handle, const char* name,
+                      std::uint32_t adapter_low, std::uint32_t target_id,
+                      int width = 2560, int height = 1600, int hz = 60) {
+    MonitorInfo m;
+    m.handle = handle;
+    m.name = name;
+    m.is_virtual = true;
+    m.primary = false;
+    m.adapter_low = adapter_low;
+    m.adapter_high = 0;
+    m.target_id = target_id;
+    m.width = width;
+    m.height = height;
+    m.refresh_hz = hz;
+    return m;
+  };
+
+  const DisplayPathState phys_1920 =
+      make_path(1, 10, 0, true, DisplayPathKind::Physical, 0, 1, 1920, 1200, 0,
+                0, 120, 1, true, CcdRotation::Identity);
+  const DisplayPathState phys_2560 =
+      make_path(1, 10, 0, true, DisplayPathKind::Physical, 0, 1, 2560, 1600, 0,
+                0, 60, 1, true, CcdRotation::Identity);
+  const DisplayPathState virt_2560 =
+      make_path(2, 101, 1, true, DisplayPathKind::Virtual, 2, 3, 2560, 1600,
+                1920, 0, 60, 1, false, CcdRotation::Rotate90);
+  const DisplayPathAddress virt_target{2, 0, 101};
+
+  // --- 1. Phase 1 diagnostic snapshots & Phase 2 strict-first SetDisplayConfig
+  {
+    const std::string pre_snap =
+        format_display_config_snapshot("pre_add", {phys_1920});
+    CHECK(pre_snap.find("stage=pre_add") != std::string::npos);
+    CHECK(pre_snap.find("1920x1200@120Hz") != std::string::npos);
+    CHECK(pre_snap.find("pos=(0,0)") != std::string::npos);
+    CHECK(pre_snap.find("rot=0") != std::string::npos);
+    CHECK(pre_snap.find("src=1:0/s0") != std::string::npos);
+    CHECK(pre_snap.find("sm=0 tm=1") != std::string::npos);
+
+    const std::string post_snap =
+        format_display_config_snapshot("post_mode_apply",
+                                       {phys_1920, virt_2560});
+    CHECK(post_snap.find("stage=post_mode_apply") != std::string::npos);
+    CHECK(post_snap.find("1920x1200@120Hz") != std::string::npos);
+    CHECK(post_snap.find("2560x1600@60Hz") != std::string::npos);
+    CHECK(post_snap.find("pos=(1920,0)") != std::string::npos);
+    CHECK(post_snap.find("rot=90") != std::string::npos);
+    CHECK(post_snap.find("src=2:0/s1") != std::string::npos);
+    CHECK(post_snap.find("sm=2 tm=3") != std::string::npos);
+
+    const auto before_snap = build_display_path_snapshot({phys_1920});
+    const std::string diff =
+        format_physical_mode_change_detail(before_snap, {phys_2560, virt_2560});
+    CHECK(diff.find("before=1920x1200@120Hz") != std::string::npos);
+    CHECK(diff.find("after=2560x1600@60Hz") != std::string::npos);
+
+    // Strict succeeds, persist=false.
+    {
+      std::vector<std::uint32_t> calls;
+      DisplayConfigApi api;
+      api.set_display_config = [&](std::uint32_t flags) -> std::int32_t {
+        calls.push_back(flags);
+        return 0;
+      };
+      const auto res =
+          run_display_config_transaction_strict_first(api, false, true);
+      CHECK(res.ok);
+      CHECK(!res.used_allow_changes);
+      CHECK(!res.persisted);
+      CHECK(res.strict_validate_error == 0U);
+      CHECK(res.strict_apply_error == 0U);
+      CHECK(calls.size() == 2U);
+      for (std::uint32_t f : calls) {
+        CHECK((f & kSdcAllowChanges) == 0U);
+        CHECK((f & kSdcSaveToDatabase) == 0U);
+        CHECK((f & kSdcTopologyMask) == 0U);
+      }
+      CHECK(res.validate_flags == kSdcStrictValidateFlags);
+      CHECK(res.apply_flags == kSdcStrictApplyFlags);
+    }
+
+    // Strict fails (validate=87) -> compat fallback respects persist=false.
+    {
+      std::vector<std::uint32_t> calls;
+      DisplayConfigApi api;
+      api.set_display_config = [&](std::uint32_t flags) -> std::int32_t {
+        calls.push_back(flags);
+        if ((flags & kSdcAllowChanges) == 0U) {
+          return 87;
+        }
+        return 0;
+      };
+      const auto res =
+          run_display_config_transaction_strict_first(api, false, true);
+      CHECK(res.ok);
+      CHECK(res.used_allow_changes);
+      CHECK(!res.persisted);
+      CHECK(res.strict_validate_error == 87U);
+      CHECK(calls.size() == 3U);
+      CHECK((calls[1] & kSdcAllowChanges) != 0U);
+      CHECK((calls[2] & kSdcAllowChanges) != 0U);
+      CHECK((calls[1] & kSdcSaveToDatabase) == 0U);
+      CHECK((calls[2] & kSdcSaveToDatabase) == 0U);
+      CHECK((calls[1] & kSdcTopologyMask) == 0U);
+      CHECK((calls[2] & kSdcTopologyMask) == 0U);
+    }
+
+    // Strict succeeds, persist=true -> save flag ONLY on apply.
+    {
+      std::vector<std::uint32_t> calls;
+      DisplayConfigApi api;
+      api.set_display_config = [&](std::uint32_t flags) -> std::int32_t {
+        calls.push_back(flags);
+        return 0;
+      };
+      const auto res =
+          run_display_config_transaction_strict_first(api, true, true);
+      CHECK(res.ok);
+      CHECK(!res.used_allow_changes);
+      CHECK(res.persisted);
+      CHECK(calls.size() == 2U);
+      CHECK((calls[0] & kSdcSaveToDatabase) == 0U);
+      CHECK((calls[1] & kSdcSaveToDatabase) != 0U);
+      CHECK((calls[0] & kSdcAllowChanges) == 0U);
+      CHECK((calls[1] & kSdcAllowChanges) == 0U);
+      CHECK((calls[0] & kSdcTopologyMask) == 0U);
+      CHECK((calls[1] & kSdcTopologyMask) == 0U);
+    }
+
+    // allow_changes_fallback=false -> stops at strict failure.
+    {
+      std::vector<std::uint32_t> calls;
+      DisplayConfigApi api;
+      api.set_display_config = [&](std::uint32_t flags) -> std::int32_t {
+        calls.push_back(flags);
+        return 87;
+      };
+      const auto res =
+          run_display_config_transaction_strict_first(api, false, false);
+      CHECK(!res.ok);
+      CHECK(res.stage == "validate");
+      CHECK(res.win32_error == 87U);
+      CHECK(res.strict_validate_error == 87U);
+      CHECK(!res.used_allow_changes);
+      CHECK(calls.size() == 1U);
+    }
+  }
+
+  // --- 2. Scenario 1: 物理屏分辨率短暂变化后恢复
+  {
+    const auto before_snap = build_display_path_snapshot({phys_1920});
+    int poll_idx = 0;
+    int recovery_calls = 0;
+    TopologySettleRecoveryOps ops;
+    ops.query_paths = [&]() -> std::vector<DisplayPathState> {
+      ++poll_idx;
+      if (poll_idx < 2) {
+        return {phys_2560, virt_2560};
+      }
+      return {phys_1920, virt_2560};
+    };
+    ops.sleep_ms = [](int) {};
+    ops.apply_physical_recovery = [&](const PhysicalModeRecoveryPlan&,
+                                      std::string&) {
+      ++recovery_calls;
+      return true;
+    };
+    const auto direct = run_topology_settle_and_recovery(
+        before_snap, {phys_2560, virt_2560}, virt_target, ops);
+    CHECK(direct.ok);
+    CHECK(direct.status == TopologySettleRecoveryStatus::RecoveredBySettle);
+    CHECK(direct.polls == 2);
+    CHECK(direct.recovery_attempts == 0);
+    CHECK(recovery_calls == 0);
+
+    // End-to-end create_display via DriverHooks.
+    int removes = 0;
+    int mode_applied = 0;
+    int final_queries = 0;
+    int e2e_recovery = 0;
+    VirtualDisplayManager mgr;
+    VirtualDisplayManagerTestAccess::DriverHooks hooks;
+    hooks.add_parsec = [] { return std::optional<int>{1}; };
+    hooks.remove_parsec = [&](std::uint16_t, std::uint32_t&) {
+      ++removes;
+      return true;
+    };
+    hooks.update_parsec = [](std::uint32_t&) { return true; };
+    hooks.settle_sleep_ms = [](int) {};
+    hooks.capture_snapshot = [&] { return before_snap; };
+    hooks.query_paths = [&]() -> std::vector<DisplayPathState> {
+      if (mode_applied == 0) {
+        return {phys_1920, virt_2560};
+      }
+      ++final_queries;
+      if (final_queries <= 2) {
+        return {phys_2560, virt_2560};
+      }
+      return {phys_1920, virt_2560};
+    };
+    hooks.enumerate_monitors = [&]() {
+      return std::vector<MonitorInfo>{
+          make_vmon(0x1101, R"(\\.\DISPLAY5)", 2, 101)};
+    };
+    hooks.apply_mode = [&](std::uintptr_t, int, int, int, std::string&) {
+      ++mode_applied;
+      return 60;
+    };
+    hooks.apply_physical_recovery = [&](const PhysicalModeRecoveryPlan&,
+                                        std::string&) {
+      ++e2e_recovery;
+      return true;
+    };
+    VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+    std::string log;
+    const std::uintptr_t h =
+        mgr.create_display(1, 2560, 1600, 60, log, "tab-s1");
+    CHECK(h == 0x1101U);
+    CHECK(removes == 0);
+    CHECK(e2e_recovery == 0);
+    CHECK(final_queries == 3);
+    CHECK(mgr.has_created_display(1));
+  }
+
+  // --- 3. Scenario 2: 物理屏分辨率持续变化且可安全恢复
+  {
+    const auto before_snap = build_display_path_snapshot({phys_1920});
+    bool recovered = false;
+    int recovery_calls = 0;
+    PhysicalModeRecoveryPlan captured_plan;
+    TopologySettleRecoveryOps ops;
+    ops.query_paths = [&]() -> std::vector<DisplayPathState> {
+      return recovered ? std::vector<DisplayPathState>{phys_1920, virt_2560}
+                       : std::vector<DisplayPathState>{phys_2560, virt_2560};
+    };
+    ops.sleep_ms = [](int) {};
+    ops.apply_physical_recovery = [&](const PhysicalModeRecoveryPlan& plan,
+                                      std::string& detail_out) {
+      ++recovery_calls;
+      captured_plan = plan;
+      recovered = true;
+      detail_out = "restored_1920x1200@120Hz";
+      return true;
+    };
+    const auto direct = run_topology_settle_and_recovery(
+        before_snap, {phys_2560, virt_2560}, virt_target, ops);
+    CHECK(direct.ok);
+    CHECK(direct.status ==
+          TopologySettleRecoveryStatus::RecoveredBySafeRestore);
+    CHECK(direct.waited_ms == 800);
+    CHECK(direct.recovery_attempts == 1);
+    CHECK(recovery_calls == 1);
+    CHECK(captured_plan.eligible);
+    CHECK(captured_plan.items.size() == 1U);
+    CHECK(captured_plan.items[0].restore_width == 1920U);
+    CHECK(captured_plan.items[0].restore_height == 1200U);
+    CHECK(captured_plan.items[0].restore_refresh_num == 120U);
+    CHECK(captured_plan.items[0].restore_refresh_den == 1U);
+
+    // End-to-end create_display via DriverHooks with fresh handle rebind.
+    int removes = 0;
+    int mode_applied = 0;
+    int e2e_recovery = 0;
+    bool e2e_recovered = false;
+    PhysicalModeRecoveryPlan e2e_plan;
+    VirtualDisplayManager mgr;
+    VirtualDisplayManagerTestAccess::DriverHooks hooks;
+    hooks.add_parsec = [] { return std::optional<int>{2}; };
+    hooks.remove_parsec = [&](std::uint16_t, std::uint32_t&) {
+      ++removes;
+      return true;
+    };
+    hooks.update_parsec = [](std::uint32_t&) { return true; };
+    hooks.settle_sleep_ms = [](int) {};
+    hooks.capture_snapshot = [&] { return before_snap; };
+    hooks.query_paths = [&]() -> std::vector<DisplayPathState> {
+      if (mode_applied == 0 || e2e_recovered) {
+        return {phys_1920, virt_2560};
+      }
+      return {phys_2560, virt_2560};
+    };
+    hooks.enumerate_monitors = [&]() {
+      const std::uintptr_t handle = e2e_recovered ? 0x2202U : 0x2201U;
+      return std::vector<MonitorInfo>{
+          make_vmon(handle, R"(\\.\DISPLAY6)", 2, 101)};
+    };
+    hooks.apply_mode = [&](std::uintptr_t, int, int, int, std::string&) {
+      ++mode_applied;
+      return 60;
+    };
+    hooks.apply_physical_recovery = [&](const PhysicalModeRecoveryPlan& plan,
+                                        std::string& detail_out) {
+      ++e2e_recovery;
+      e2e_plan = plan;
+      e2e_recovered = true;
+      detail_out = "restored";
+      return true;
+    };
+    VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+    std::string log;
+    const std::uintptr_t h =
+        mgr.create_display(2, 2560, 1600, 60, log, "tab-s2");
+    CHECK(h == 0x2202U);
+    CHECK(removes == 0);
+    CHECK(e2e_recovery == 1);
+    CHECK(e2e_plan.items.size() == 1U);
+    CHECK(e2e_plan.items[0].restore_width == 1920U);
+    CHECK(e2e_plan.items[0].restore_height == 1200U);
+    CHECK(e2e_plan.items[0].restore_refresh_num == 120U);
+    CHECK(e2e_plan.items[0].restore_refresh_den == 1U);
+    CHECK(mgr.monitor_for_link(2) == 0x2202U);
+    CHECK(log.find("post_recovery") != std::string::npos);
+  }
+
+  // --- 4. Scenario 3: 物理屏恢复失败
+  {
+    const auto before_snap = build_display_path_snapshot({phys_1920});
+
+    // Subcase A: apply_physical_recovery returns false -> RecoveryApplyFailed.
+    {
+      int removes = 0;
+      int updates = 0;
+      int recovery_calls = 0;
+      int mode_applied = 0;
+      TopologySettleRecoveryOps ops;
+      ops.query_paths = [&]() -> std::vector<DisplayPathState> {
+        return {phys_2560, virt_2560};
+      };
+      ops.sleep_ms = [](int) {};
+      ops.apply_physical_recovery = [&](const PhysicalModeRecoveryPlan&,
+                                        std::string& detail_out) {
+        ++recovery_calls;
+        detail_out = "ccd_apply_err=5";
+        return false;
+      };
+      const auto direct = run_topology_settle_and_recovery(
+          before_snap, {phys_2560, virt_2560}, virt_target, ops);
+      CHECK(!direct.ok);
+      CHECK(direct.status == TopologySettleRecoveryStatus::RecoveryApplyFailed);
+      CHECK(direct.recovery_attempts == 1);
+      CHECK(recovery_calls == 1);
+
+      recovery_calls = 0;
+      VirtualDisplayManager mgr;
+      VirtualDisplayManagerTestAccess::DriverHooks hooks;
+      hooks.add_parsec = [] { return std::optional<int>{3}; };
+      hooks.remove_parsec = [&](std::uint16_t, std::uint32_t&) {
+        ++removes;
+        return true;
+      };
+      hooks.update_parsec = [&](std::uint32_t&) {
+        ++updates;
+        return true;
+      };
+      hooks.settle_sleep_ms = [](int) {};
+      hooks.capture_snapshot = [&] { return before_snap; };
+      hooks.query_paths = [&]() -> std::vector<DisplayPathState> {
+        return mode_applied == 0
+                   ? std::vector<DisplayPathState>{phys_1920, virt_2560}
+                   : std::vector<DisplayPathState>{phys_2560, virt_2560};
+      };
+      hooks.enumerate_monitors = [&]() {
+        return std::vector<MonitorInfo>{
+            make_vmon(0x3301, R"(\\.\DISPLAY7)", 2, 101)};
+      };
+      hooks.apply_mode = [&](std::uintptr_t, int, int, int, std::string&) {
+        ++mode_applied;
+        return 60;
+      };
+      hooks.apply_physical_recovery = [&](const PhysicalModeRecoveryPlan&,
+                                          std::string& detail_out) {
+        ++recovery_calls;
+        detail_out = "ccd_apply_err=5";
+        return false;
+      };
+      VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+      std::string log;
+      CHECK(mgr.create_display(3, 2560, 1600, 60, log, "tab-s3a") == 0);
+      CHECK(recovery_calls == 1);
+      CHECK(removes == 1);
+      CHECK(updates >= 2);
+      CHECK(!mgr.has_managed_display(3));
+      const auto finfo = mgr.last_create_failure("tab-s3a");
+      CHECK(finfo.category == VirtualDisplayFailureCategory::ResolutionConflict);
+      CHECK(finfo.user_message == kExpectedResolutionConflictMsg);
+    }
+
+    // Subcase B: apply returns true, post-recovery query still 2560x1600.
+    {
+      int removes = 0;
+      int updates = 0;
+      int recovery_calls = 0;
+      int mode_applied = 0;
+      TopologySettleRecoveryOps ops;
+      ops.query_paths = [&]() -> std::vector<DisplayPathState> {
+        return {phys_2560, virt_2560};
+      };
+      ops.sleep_ms = [](int) {};
+      ops.apply_physical_recovery = [&](const PhysicalModeRecoveryPlan&,
+                                        std::string& detail_out) {
+        ++recovery_calls;
+        detail_out = "applied_but_reverted";
+        return true;
+      };
+      const auto direct = run_topology_settle_and_recovery(
+          before_snap, {phys_2560, virt_2560}, virt_target, ops);
+      CHECK(!direct.ok);
+      CHECK(direct.status ==
+            TopologySettleRecoveryStatus::RecoveryVerifyFailed);
+      CHECK(direct.recovery_attempts == 1);
+      CHECK(recovery_calls == 1);
+
+      recovery_calls = 0;
+      VirtualDisplayManager mgr;
+      VirtualDisplayManagerTestAccess::DriverHooks hooks;
+      hooks.add_parsec = [] { return std::optional<int>{4}; };
+      hooks.remove_parsec = [&](std::uint16_t, std::uint32_t&) {
+        ++removes;
+        return true;
+      };
+      hooks.update_parsec = [&](std::uint32_t&) {
+        ++updates;
+        return true;
+      };
+      hooks.settle_sleep_ms = [](int) {};
+      hooks.capture_snapshot = [&] { return before_snap; };
+      hooks.query_paths = [&]() -> std::vector<DisplayPathState> {
+        return mode_applied == 0
+                   ? std::vector<DisplayPathState>{phys_1920, virt_2560}
+                   : std::vector<DisplayPathState>{phys_2560, virt_2560};
+      };
+      hooks.enumerate_monitors = [&]() {
+        return std::vector<MonitorInfo>{
+            make_vmon(0x3302, R"(\\.\DISPLAY7)", 2, 101)};
+      };
+      hooks.apply_mode = [&](std::uintptr_t, int, int, int, std::string&) {
+        ++mode_applied;
+        return 60;
+      };
+      hooks.apply_physical_recovery = [&](const PhysicalModeRecoveryPlan&,
+                                          std::string&) {
+        ++recovery_calls;
+        return true;
+      };
+      VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+      std::string log;
+      CHECK(mgr.create_display(4, 2560, 1600, 60, log, "tab-s3b") == 0);
+      CHECK(recovery_calls == 1);
+      CHECK(removes == 1);
+      CHECK(updates >= 2);
+      CHECK(!mgr.has_managed_display(4));
+      const auto finfo = mgr.last_create_failure("tab-s3b");
+      CHECK(finfo.category == VirtualDisplayFailureCategory::ResolutionConflict);
+      CHECK(finfo.code.find("physical_mode_changed") != std::string::npos);
+      CHECK(finfo.user_message == kExpectedResolutionConflictMsg);
+    }
+  }
+
+  // --- 5. Scenario 4: 虚拟屏与物理屏共享显示源
+  {
+    CcdModePathInfo p;
+    p.target = {1, 0, 10};
+    p.active = true;
+    p.kind = DisplayPathKind::Physical;
+    p.source_mode_index = 0;
+    p.has_source_mode = true;
+    p.has_source_identity = true;
+    p.source = {1, 0, 0};
+
+    CcdModePathInfo v;
+    v.target = {2, 0, 101};
+    v.active = true;
+    v.kind = DisplayPathKind::Virtual;
+    v.source_mode_index = 2;  // distinct mode index!
+    v.has_source_mode = true;
+    v.has_source_identity = true;
+    v.source = {1, 0, 0};  // shared CcdSourceIdentity with physical!
+
+    const auto plan =
+        plan_ccd_virtual_display_mode({p, v}, v.target, 2560, 1600, 60, false);
+    CHECK(!plan.ok);
+    CHECK(plan.rejected_shared_source);
+    CHECK(plan.reason == "shared_source_with_physical");
+  }
+
+  // --- 6. Scenario 5: 虚拟屏与物理屏共享模式索引
+  {
+    CcdModePathInfo p;
+    p.target = {1, 0, 10};
+    p.active = true;
+    p.kind = DisplayPathKind::Physical;
+    p.source_mode_index = 7;
+    p.has_source_mode = true;
+    p.has_source_identity = true;
+    p.source = {1, 0, 0};
+
+    CcdModePathInfo v;
+    v.target = {2, 0, 101};
+    v.active = true;
+    v.kind = DisplayPathKind::Virtual;
+    v.source_mode_index = 7;  // shared source_mode_index!
+    v.has_source_mode = true;
+    v.has_source_identity = true;
+    v.source = {2, 0, 1};  // distinct CcdSourceIdentity!
+
+    const auto mode_plan =
+        plan_ccd_virtual_display_mode({p, v}, v.target, 2560, 1600, 60, false);
+    CHECK(!mode_plan.ok);
+    CHECK(mode_plan.rejected_shared_mode_index);
+    CHECK(mode_plan.reason == "shared_source_mode_index_with_physical");
+
+    const auto before_snap = build_display_path_snapshot({phys_1920});
+    DisplayPathState phys_shared_idx = phys_2560;
+    phys_shared_idx.source_mode_index = 7;
+    DisplayPathState virt_shared_idx = virt_2560;
+    virt_shared_idx.source_mode_index = 7;
+    const auto rec_plan = plan_physical_mode_safe_recovery(
+        before_snap, {phys_shared_idx, virt_shared_idx}, virt_target);
+    CHECK(!rec_plan.eligible);
+  }
+
+  // --- 7. Scenario 6: 创建过程中物理屏被拔出
+  {
+    const auto before_snap = build_display_path_snapshot({phys_1920});
+    CHECK(has_concurrent_physical_topology_change(before_snap, {virt_2560}));
+    const auto rec_plan =
+        plan_physical_mode_safe_recovery(before_snap, {virt_2560}, virt_target);
+    CHECK(!rec_plan.eligible);
+
+    int recovery_calls = 0;
+    int poll_idx = 0;
+    TopologySettleRecoveryOps ops;
+    ops.query_paths = [&]() -> std::vector<DisplayPathState> {
+      ++poll_idx;
+      return {virt_2560};  // physical unplugged during settle wait!
+    };
+    ops.sleep_ms = [](int) {};
+    ops.apply_physical_recovery = [&](const PhysicalModeRecoveryPlan&,
+                                      std::string&) {
+      ++recovery_calls;
+      return true;
+    };
+    const auto settle = run_topology_settle_and_recovery(
+        before_snap, {phys_2560, virt_2560}, virt_target, ops);
+    CHECK(!settle.ok);
+    CHECK(settle.status ==
+          TopologySettleRecoveryStatus::ConcurrentTopologyChange);
+    CHECK(settle.recovery_attempts == 0);
+    CHECK(recovery_calls == 0);
+
+    // End-to-end create_display rollback on concurrent unplug.
+    int removes = 0;
+    int mode_applied = 0;
+    int e2e_recovery = 0;
+    VirtualDisplayManager mgr;
+    VirtualDisplayManagerTestAccess::DriverHooks hooks;
+    hooks.add_parsec = [] { return std::optional<int>{6}; };
+    hooks.remove_parsec = [&](std::uint16_t, std::uint32_t&) {
+      ++removes;
+      return true;
+    };
+    hooks.update_parsec = [](std::uint32_t&) { return true; };
+    hooks.settle_sleep_ms = [](int) {};
+    hooks.capture_snapshot = [&] { return before_snap; };
+    hooks.query_paths = [&]() -> std::vector<DisplayPathState> {
+      return mode_applied == 0
+                 ? std::vector<DisplayPathState>{phys_1920, virt_2560}
+                 : std::vector<DisplayPathState>{virt_2560};
+    };
+    hooks.enumerate_monitors = [&]() {
+      return std::vector<MonitorInfo>{
+          make_vmon(0x6601, R"(\\.\DISPLAY8)", 2, 101)};
+    };
+    hooks.apply_mode = [&](std::uintptr_t, int, int, int, std::string&) {
+      ++mode_applied;
+      return 60;
+    };
+    hooks.apply_physical_recovery = [&](const PhysicalModeRecoveryPlan&,
+                                        std::string&) {
+      ++e2e_recovery;
+      return true;
+    };
+    VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+    std::string log;
+    CHECK(mgr.create_display(6, 2560, 1600, 60, log, "tab-s6") == 0);
+    CHECK(e2e_recovery == 0);
+    CHECK(removes == 1);
+    CHECK(!mgr.has_managed_display(6));
+  }
+
+  // --- 8. Scenario 7: 物理屏主屏归属或坐标变化（含双物理屏混合变化）
+  {
+    const DisplayPathState p0_before =
+        make_path(1, 10, 0, true, DisplayPathKind::Physical, 0, 1, 1920, 1200, 0,
+                  0, 120, 1, true);
+    const DisplayPathState p1_before =
+        make_path(1, 11, 1, true, DisplayPathKind::Physical, 4, 5, 2560, 1440,
+                  1920, 0, 60, 1, false);
+    const auto before_2p = build_display_path_snapshot({p0_before, p1_before});
+
+    DisplayPathState p0_resized = p0_before;
+    p0_resized.source_mode.width = 2560;
+    p0_resized.source_mode.height = 1600;
+
+    DisplayPathState p1_primary_flipped = p1_before;
+    p1_primary_flipped.source_mode.is_primary = true;
+
+    DisplayPathState p1_moved = p1_before;
+    p1_moved.source_mode.pos_x = 2560;
+
+    for (const auto& bad_p1 : {p1_primary_flipped, p1_moved}) {
+      const std::vector<DisplayPathState> cur{p0_resized, bad_p1, virt_2560};
+      const auto verify =
+          verify_extended_topology_result(before_2p, cur, virt_target);
+      CHECK(!verify.ok);
+      CHECK(!verify.only_physical_mode_changed);
+
+      int recovery_calls = 0;
+      TopologySettleRecoveryOps ops;
+      ops.sleep_ms = [](int) {};
+      ops.apply_physical_recovery = [&](const PhysicalModeRecoveryPlan&,
+                                        std::string&) {
+        ++recovery_calls;
+        return true;
+      };
+      const auto settle = run_topology_settle_and_recovery(
+          before_2p, cur, virt_target, ops);
+      CHECK(!settle.ok);
+      CHECK(settle.status ==
+            TopologySettleRecoveryStatus::RejectedNonModeChange);
+      CHECK(settle.polls == 0);
+      CHECK(settle.recovery_attempts == 0);
+      CHECK(recovery_calls == 0);
+    }
+
+    // Also single-physical primary flip and position move.
+    const auto before_1p = build_display_path_snapshot({phys_1920});
+    DisplayPathState phys_prim_flip = phys_1920;
+    phys_prim_flip.source_mode.is_primary = false;
+    DisplayPathState phys_moved = phys_1920;
+    phys_moved.source_mode.pos_y = 100;
+    for (const auto& bad_p0 : {phys_prim_flip, phys_moved}) {
+      const auto verify = verify_extended_topology_result(
+          before_1p, {bad_p0, virt_2560}, virt_target);
+      CHECK(!verify.ok);
+      CHECK(!verify.only_physical_mode_changed);
+      int recovery_calls = 0;
+      TopologySettleRecoveryOps ops;
+      ops.apply_physical_recovery = [&](const PhysicalModeRecoveryPlan&,
+                                        std::string&) {
+        ++recovery_calls;
+        return true;
+      };
+      const auto settle = run_topology_settle_and_recovery(
+          before_1p, {bad_p0, virt_2560}, virt_target, ops);
+      CHECK(settle.status ==
+            TopologySettleRecoveryStatus::RejectedNonModeChange);
+      CHECK(settle.polls == 0);
+      CHECK(settle.recovery_attempts == 0);
+      CHECK(recovery_calls == 0);
+    }
+  }
+
+  // --- 9. Scenario 8: 双物理屏原有复制关系
+  {
+    const DisplayPathState clone_a_before =
+        make_path(1, 10, 0, true, DisplayPathKind::Physical, 0, 1, 1920, 1080, 0,
+                  0, 60, 1, true);
+    const DisplayPathState clone_b_before =
+        make_path(1, 11, 0, true, DisplayPathKind::Physical, 0, 2, 1920, 1080, 0,
+                  0, 60, 1, true);
+    const auto before_clone =
+        build_display_path_snapshot({clone_a_before, clone_b_before});
+
+    DisplayPathState clone_a_changed = clone_a_before;
+    clone_a_changed.source_mode.width = 1280;
+    clone_a_changed.source_mode.height = 720;
+    DisplayPathState clone_b_changed = clone_b_before;
+    clone_b_changed.source_mode.width = 1280;
+    clone_b_changed.source_mode.height = 720;
+
+    // Transient change recovers via settle with clone group preserved.
+    int poll = 0;
+    TopologySettleRecoveryOps settle_ops;
+    settle_ops.sleep_ms = [](int) {};
+    settle_ops.query_paths = [&]() -> std::vector<DisplayPathState> {
+      ++poll;
+      if (poll < 2) {
+        return {clone_a_changed, clone_b_changed, virt_2560};
+      }
+      return {clone_a_before, clone_b_before, virt_2560};
+    };
+    const auto transient_res = run_topology_settle_and_recovery(
+        before_clone, {clone_a_changed, clone_b_changed, virt_2560},
+        virt_target, settle_ops);
+    CHECK(transient_res.ok);
+    CHECK(transient_res.status ==
+          TopologySettleRecoveryStatus::RecoveredBySettle);
+
+    // Persistent change plans safe recovery for cloned pair without splitting.
+    const auto plan = plan_physical_mode_safe_recovery(
+        before_clone, {clone_a_changed, clone_b_changed, virt_2560},
+        virt_target);
+    CHECK(plan.eligible);
+    CHECK(plan.items.size() == 2U);
+    CHECK(plan.items[0].restore_width == 1920U &&
+          plan.items[0].restore_height == 1080U);
+    CHECK(plan.items[1].restore_width == 1920U &&
+          plan.items[1].restore_height == 1080U);
+    CHECK(plan.items[0].source_mode_index == plan.items[1].source_mode_index);
+
+    const auto post_verify = verify_extended_topology_result(
+        before_clone, {clone_a_before, clone_b_before, virt_2560}, virt_target);
+    CHECK(post_verify.ok);
+  }
+
+  // --- 10. Scenario 9: 多台平板同时连接
+  {
+    const DisplayPathState virt_t1 =
+        make_path(2, 101, 1, true, DisplayPathKind::Virtual, 2, 3, 1920, 1080,
+                  1920, 0, 60, 1, false);
+    const DisplayPathState virt_t2 =
+        make_path(2, 102, 2, true, DisplayPathKind::Virtual, 4, 5, 2560, 1600,
+                  3840, 0, 60, 1, false);
+    const DisplayPathAddress target_t1{2, 0, 101};
+    const DisplayPathAddress target_t2{2, 0, 102};
+
+    for (bool t2_recovers : {true, false}) {
+      bool t1_created = false;
+      bool t2_mode_applied = false;
+      bool t2_recovered = false;
+      int next_parsec_idx = 0;
+      std::vector<std::uint16_t> removed_indices;
+      VirtualDisplayManager mgr;
+      VirtualDisplayManagerTestAccess::DriverHooks hooks;
+      hooks.add_parsec = [&] { return std::optional<int>{++next_parsec_idx}; };
+      hooks.remove_parsec = [&](std::uint16_t idx_wire, std::uint32_t&) {
+        removed_indices.push_back(idx_wire);
+        return true;
+      };
+      hooks.update_parsec = [](std::uint32_t&) { return true; };
+      hooks.settle_sleep_ms = [](int) {};
+      hooks.query_paths = [&]() -> std::vector<DisplayPathState> {
+        if (!t1_created) {
+          return {phys_1920, virt_t1};
+        }
+        if (!t2_mode_applied || t2_recovered) {
+          return {phys_1920, virt_t1, virt_t2};
+        }
+        return {phys_2560, virt_t1, virt_t2};
+      };
+      hooks.capture_snapshot = [&]() {
+        return t1_created ? build_display_path_snapshot({phys_1920, virt_t1})
+                          : build_display_path_snapshot({phys_1920});
+      };
+      hooks.enumerate_monitors = [&]() {
+        std::vector<MonitorInfo> mons{
+            make_vmon(0xA101, R"(\\.\DISPLAY5)", 2, 101, 1920, 1080, 60)};
+        if (t1_created) {
+          mons.push_back(
+              make_vmon(0xB102, R"(\\.\DISPLAY6)", 2, 102, 2560, 1600, 60));
+        }
+        return mons;
+      };
+      hooks.apply_mode = [&](std::uintptr_t h, int, int, int, std::string&) {
+        if (h == 0xB102U) {
+          t2_mode_applied = true;
+        }
+        return 60;
+      };
+      hooks.apply_physical_recovery = [&](const PhysicalModeRecoveryPlan&,
+                                          std::string&) {
+        if (t2_recovers) {
+          t2_recovered = true;
+          return true;
+        }
+        return false;
+      };
+      VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+      std::string log;
+      const std::uintptr_t h1 =
+          mgr.create_display(1, 1920, 1080, 60, log, "tablet-1");
+      CHECK(h1 == 0xA101U);
+      CHECK(mgr.has_created_display(1));
+      CHECK(mgr.target_for_link(1) == target_t1);
+      t1_created = true;
+
+      const std::uintptr_t h2 =
+          mgr.create_display(2, 2560, 1600, 60, log, "tablet-2");
+      if (t2_recovers) {
+        CHECK(h2 == 0xB102U);
+        CHECK(mgr.has_created_display(2));
+        CHECK(mgr.target_for_link(2) == target_t2);
+        CHECK(removed_indices.empty());
+      } else {
+        CHECK(h2 == 0);
+        CHECK(!mgr.has_managed_display(2));
+        CHECK(removed_indices.size() == 1U);
+        // Parsec remove wire index for tablet-2 (idx=2), NOT tablet-1 (idx=1).
+        CHECK(removed_indices[0] == parsec_vdd_index_wire(2));
+      }
+      // Tablet 1 is completely untouched in both cases.
+      CHECK(mgr.has_created_display(1));
+      CHECK(mgr.target_for_link(1) == target_t1);
+      CHECK(mgr.monitor_for_link(1) == 0xA101U);
+    }
+  }
+
+  // --- 11. Scenario 10: 手动重试与自动冷却
+  {
+    std::int64_t clock_ms = 0;
+    int add_calls = 0;
+    int mode_applied = 0;
+    bool tablet_b_should_succeed = false;
+    VirtualDisplayManager mgr;
+    VirtualDisplayManagerTestAccess::DriverHooks hooks;
+    hooks.now_ms = [&] { return clock_ms; };
+    hooks.add_parsec = [&] { return std::optional<int>{++add_calls}; };
+    hooks.remove_parsec = [](std::uint16_t, std::uint32_t&) { return true; };
+    hooks.update_parsec = [](std::uint32_t&) { return true; };
+    hooks.settle_sleep_ms = [](int) {};
+    hooks.capture_snapshot = [&] {
+      return build_display_path_snapshot({phys_1920});
+    };
+    hooks.query_paths = [&]() -> std::vector<DisplayPathState> {
+      if (tablet_b_should_succeed || mode_applied == 0) {
+        return {phys_1920, virt_2560};
+      }
+      return {phys_2560, virt_2560};
+    };
+    hooks.enumerate_monitors = [&]() {
+      return std::vector<MonitorInfo>{
+          make_vmon(0xC101, R"(\\.\DISPLAY9)", 2, 101)};
+    };
+    hooks.apply_mode = [&](std::uintptr_t, int, int, int, std::string&) {
+      ++mode_applied;
+      return 60;
+    };
+    hooks.apply_physical_recovery = [](const PhysicalModeRecoveryPlan&,
+                                       std::string&) { return true; };
+    VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+
+    std::string log;
+    clock_ms = 1000;
+    CHECK(mgr.create_display(10, 2560, 1600, 60, log, "tablet-a") == 0);
+    CHECK(add_calls == 1);
+    const auto fail1 = mgr.last_create_failure("tablet-a");
+    CHECK(fail1.category == VirtualDisplayFailureCategory::ResolutionConflict);
+    CHECK(fail1.code.find("physical_mode_changed") != std::string::npos);
+    CHECK(fail1.user_message == kExpectedResolutionConflictMsg);
+
+    // Automatic retry within cooldown is blocked & preserves original failure.
+    clock_ms = 2000;
+    mode_applied = 0;
+    std::string cooldown_log;
+    CHECK(mgr.create_display(10, 2560, 1600, 60, cooldown_log, "tablet-a") ==
+          0);
+    CHECK(add_calls == 1);
+    CHECK(cooldown_log.find("resolution_conflict") != std::string::npos);
+    CHECK(cooldown_log.find("physical_mode_changed") != std::string::npos);
+    CHECK(cooldown_log.find(kExpectedResolutionConflictMsg) !=
+          std::string::npos);
+    const auto fail_cool = mgr.last_create_failure("tablet-a");
+    CHECK(fail_cool.category ==
+          VirtualDisplayFailureCategory::ResolutionConflict);
+    CHECK(fail_cool.code.find("physical_mode_changed") != std::string::npos);
+    CHECK(fail_cool.user_message == kExpectedResolutionConflictMsg);
+
+    // tablet-b is completely unaffected by tablet-a's scoped backoff.
+    tablet_b_should_succeed = true;
+    const std::uintptr_t hb =
+        mgr.create_display(11, 2560, 1600, 60, log, "tablet-b");
+    CHECK(hb == 0xC101U);
+    CHECK(add_calls == 2);
+    CHECK(mgr.destroy_display(11, log) == VirtualDisplayDestroyResult::Removed);
+    tablet_b_should_succeed = false;
+
+    // grant_manual_retry_once("tablet-a") allows EXACTLY ONE new attempt.
+    clock_ms = 2500;
+    mode_applied = 0;
+    mgr.grant_manual_retry_once("tablet-a");
+    CHECK(mgr.create_display(10, 2560, 1600, 60, log, "tablet-a") == 0);
+    CHECK(add_calls == 3);
+
+    // Next automatic retry immediately afterward is STILL blocked by cooldown.
+    clock_ms = 2600;
+    mode_applied = 0;
+    CHECK(mgr.create_display(10, 2560, 1600, 60, log, "tablet-a") == 0);
+    CHECK(add_calls == 3);
+
+    // Also verify manual retry overrides a deterministic pause once, then
+    // re-blocks the next automatic retry.
+    const std::string fp = build_physical_topology_fingerprint({phys_1920});
+    VirtualDisplayCreateBackoff bo;
+    bo.record_deterministic_failure_scoped(0, true, fp, "tab|2560x1600@60",
+                                           "validate", 87U);
+    bo.record_deterministic_failure_scoped(15000, true, fp, "tab|2560x1600@60",
+                                           "validate", 87U);
+    CHECK(!bo.allows_scoped(999999, fp, "tab|2560x1600@60"));
+    bo.grant_manual_retry_once("tab");
+    CHECK(bo.consume_manual_retry_once("tab|2560x1600@60"));
+    CHECK(!bo.consume_manual_retry_once("tab|2560x1600@60"));
+    CHECK(!bo.allows_scoped(999999, fp, "tab|2560x1600@60"));
+  }
+
+  // --- 12. Scenario 11: 创建失败后首帧超时保留原始失败原因
+  {
+    std::int64_t clock_ms = 0;
+    int add_calls = 0;
+    int mode_applied = 0;
+    VirtualDisplayManager mgr;
+    VirtualDisplayManagerTestAccess::DriverHooks hooks;
+    hooks.now_ms = [&] { return clock_ms; };
+    hooks.add_parsec = [&] { return std::optional<int>{++add_calls}; };
+    hooks.remove_parsec = [](std::uint16_t, std::uint32_t&) { return true; };
+    hooks.update_parsec = [](std::uint32_t&) { return true; };
+    hooks.settle_sleep_ms = [](int) {};
+    hooks.capture_snapshot = [&] {
+      return build_display_path_snapshot({phys_1920});
+    };
+    hooks.query_paths = [&]() -> std::vector<DisplayPathState> {
+      return mode_applied == 0
+                 ? std::vector<DisplayPathState>{phys_1920, virt_2560}
+                 : std::vector<DisplayPathState>{phys_2560, virt_2560};
+    };
+    hooks.enumerate_monitors = [&]() {
+      return std::vector<MonitorInfo>{
+          make_vmon(0xD101, R"(\\.\DISPLAY9)", 2, 101)};
+    };
+    hooks.apply_mode = [&](std::uintptr_t, int, int, int, std::string&) {
+      ++mode_applied;
+      return 60;
+    };
+    hooks.apply_physical_recovery = [](const PhysicalModeRecoveryPlan&,
+                                       std::string&) { return false; };
+    VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+
+    AutoVirtualDisplayChannelState ch;
+    ch.link_id = 42;
+    ch.stable_device_scope = "tablet-timeout";
+    AutoVirtualDisplayPrepareParams params;
+    params.width = 2560;
+    params.height = 1600;
+    params.target_hz_int = 60;
+    params.entering_extended_mode = true;
+    AutoVirtualDisplayPrepareCallbacks cb;
+    cb.enumerate_monitors = [] { return std::vector<MonitorInfo>{}; };
+
+    // Initial failure.
+    clock_ms = 5000;
+    const auto r1 = prepare_auto_virtual_display_for_capture(mgr, ch, params, cb);
+    CHECK(!r1.ready);
+    CHECK(r1.failure_category ==
+          VirtualDisplayFailureCategory::ResolutionConflict);
+    CHECK(!r1.failure_code.empty());
+    CHECK(r1.user_error_message == kExpectedResolutionConflictMsg);
+
+    // Cooldown failure still preserves category/code/user_error_message.
+    clock_ms = 6000;
+    const auto r2 = prepare_auto_virtual_display_for_capture(mgr, ch, params, cb);
+    CHECK(!r2.ready);
+    CHECK(add_calls == 1);
+    CHECK(r2.failure_category ==
+          VirtualDisplayFailureCategory::ResolutionConflict);
+    CHECK(r2.failure_code == r1.failure_code);
+    CHECK(r2.user_error_message == kExpectedResolutionConflictMsg);
+
+    // Verify first-frame timeout diagnostic & summary distinguish all 4 categories.
+    const VirtualDisplayFailureCategory cats[] = {
+        VirtualDisplayFailureCategory::DriverMissing,
+        VirtualDisplayFailureCategory::TopologyConflict,
+        VirtualDisplayFailureCategory::ResolutionConflict,
+        VirtualDisplayFailureCategory::CaptureFailure,
+    };
+    const char* expected_names[] = {
+        "driver_missing",
+        "topology_conflict",
+        "resolution_conflict",
+        "capture_failure",
+    };
+    const char* codes[] = {
+        "driver_missing",
+        "shared_source_with_physical",
+        "physical_mode_changed:1:0/10",
+        "capture_init_failed",
+    };
+    for (int i = 0; i < 4; ++i) {
+      VirtualDisplayFailureInfo vf;
+      vf.category = cats[i];
+      vf.code = codes[i];
+      vf.detail = "detail_" + std::string(expected_names[i]);
+      vf.user_message = format_virtual_display_user_error(cats[i], vf.detail);
+
+      FirstFrameTimeoutDiagnosticInput in;
+      in.fail_reason = "first_frame_timeout";
+      in.active_paths_summary = "active=1";
+      in.capture_snapshot = "frames=0";
+      in.gpu_hint = "gpu=ok";
+      in.vdd_failure = vf;
+      const std::string diag = format_first_frame_timeout_diagnostic(in);
+      CHECK(diag.find(std::string("vddFailureCategory=") +
+                      expected_names[i]) != std::string::npos);
+      CHECK(diag.find(std::string("vddFailureCode=") + codes[i]) !=
+            std::string::npos);
+      CHECK(diag.find(vf.user_message) != std::string::npos);
+
+      const std::string summary =
+          format_first_frame_timeout_error_summary("等待首帧超时", vf);
+      const std::string expected_tag =
+          std::string("[vdd=") + expected_names[i] + ":" + codes[i] + "]";
+      CHECK(summary.find(expected_tag) != std::string::npos);
+      CHECK(summary.find(vf.user_message) != std::string::npos);
+    }
+  }
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
   if (argc == 2 && std::string_view(argv[1]) == "--strict-dxgi-probe") {
@@ -19449,6 +20502,7 @@ int main(int argc, char** argv) {
   test_p1_04_priority_bitrate_hard_ceiling_and_abr_guard();
   test_p1_05_dynamic_bitrate_failure_backoff_and_recreate();
   test_p1_06_cpu_readback_pending_frame_not_lost();
+  test_v261_windows_virtual_display_compat_fixes();
 #ifndef _WIN32
   test_p0_02_mic_start_stop_send_failure_and_deferred_stop();
 #endif

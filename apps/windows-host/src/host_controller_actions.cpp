@@ -1163,6 +1163,9 @@ void HostController::set_auto_virtual_display(bool enabled) {
                                                 !options_.size_explicit);
     }
   }
+  if (enabled) {
+    vdd_.grant_manual_retry_once();
+  }
   restart_all_captures();
 }
 
@@ -1314,6 +1317,7 @@ void HostController::set_link_position(std::uint64_t link_id,
 void HostController::set_link_work_mode(std::uint64_t link_id,
                                         deskmate::protocol::WorkMode mode) {
   std::shared_ptr<LinkChannel> ch;
+  std::string device_scope;
   {
     std::lock_guard lock(mutex_);
     auto it = channels_.find(link_id);
@@ -1321,6 +1325,15 @@ void HostController::set_link_work_mode(std::uint64_t link_id,
       return;
     }
     ch = it->second;
+    if (!ch->device_id.empty()) {
+      device_scope = ch->device_id;
+    } else if (!ch->identity.serial.empty()) {
+      device_scope = ch->identity.serial;
+    } else if (!ch->arbiter_key.empty()) {
+      device_scope = ch->arbiter_key;
+    } else {
+      device_scope = ch->key;
+    }
     refresh_monitors_locked();
     if (ch->session != nullptr) {
       ch->session->set_mirror_available(has_physical_monitor_locked());
@@ -1331,6 +1344,12 @@ void HostController::set_link_work_mode(std::uint64_t link_id,
   }
   const auto status = ch->session->set_work_mode(mode);
   if (status == deskmate::protocol::SessionCommandStatus::Ok) {
+    if (mode == deskmate::protocol::WorkMode::ExtendedDisplay) {
+      vdd_.grant_manual_retry_once(device_scope);
+      std::lock_guard lock(mutex_);
+      ch->retry_after = {};
+      ch->retry_after_ns.store(0, std::memory_order_release);
+    }
     if (ch->injector != nullptr) {
       std::lock_guard ilock(ch->injector_mutex);
       ch->injector->set_drawing_tablet_mode(
@@ -1784,6 +1803,7 @@ void HostController::disconnect_link(std::uint64_t link_id) {
 }
 
 void HostController::reconnect_device(const std::string& device_id) {
+  vdd_.grant_manual_retry_once(device_id);
   bool running_now = false;
   std::vector<std::shared_ptr<LinkChannel>> to_wake;
   {
@@ -1798,6 +1818,13 @@ void HostController::reconnect_device(const std::string& device_id) {
       manually_disconnected_ids_.erase(device_id);
       manually_disconnected_names_.erase(device_id);
       passively_disconnected_reasons_.erase(device_id);
+    }
+    for (auto& [id, ch] : channels_) {
+      (void)id;
+      if (device_id.empty() || ch->device_id == device_id) {
+        ch->retry_after = {};
+        ch->retry_after_ns.store(0, std::memory_order_release);
+      }
     }
     for (auto& ch : standby_channels_) {
       if (device_id.empty() || ch->device_id == device_id) {
@@ -2837,6 +2864,7 @@ void HostController::connect_pending_device(const std::string& device_id) {
   if (device_id.empty()) {
     return;
   }
+  vdd_.grant_manual_retry_once(device_id);
   bool running_now = false;
   {
     std::lock_guard lock(mutex_);
@@ -2953,6 +2981,7 @@ void HostController::retry() {
     for (auto& [id, ch] : channels_) {
       (void)id;
       ch->capture_error.clear();
+      ch->last_vdd_failure = {};
       ch->retry_after = {};
       ch->retry_after_ns.store(0, std::memory_order_release);
     }

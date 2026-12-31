@@ -4,6 +4,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace deskmate::windows {
@@ -34,6 +35,18 @@ inline constexpr std::uint32_t kSdcApplyPersistFlags =
     kSdcApply | kSdcUseSuppliedDisplayConfig | kSdcAllowChanges |
     kSdcSaveToDatabase;
 
+// Strict-first variants avoid SDC_ALLOW_CHANGES so drivers keep supplied
+// modes/layouts untouched unless the strict attempt fails and compat fallback
+// is permitted.
+inline constexpr std::uint32_t kSdcStrictValidateFlags =
+    kSdcValidate | kSdcUseSuppliedDisplayConfig;
+inline constexpr std::uint32_t kSdcStrictApplyFlags =
+    kSdcApply | kSdcUseSuppliedDisplayConfig;
+inline constexpr std::uint32_t kSdcStrictApplyPersistFlags =
+    kSdcApply | kSdcUseSuppliedDisplayConfig | kSdcSaveToDatabase;
+inline constexpr std::uint32_t kSdcApplyCompatFlags =
+    kSdcApply | kSdcUseSuppliedDisplayConfig | kSdcAllowChanges;
+
 // Injectable seam around SetDisplayConfig so P1/P2/P3 flag invariants can be
 // verified identically in macOS/Linux/Windows contract tests.
 struct DisplayConfigApi {
@@ -46,12 +59,24 @@ struct DisplayConfigTransactionResult {
   std::uint32_t win32_error{0};
   std::uint32_t validate_flags{0};
   std::uint32_t apply_flags{0};
+  bool used_allow_changes{false};
+  bool persisted{false};
+  std::uint32_t strict_validate_error{0};
+  std::uint32_t strict_apply_error{0};
 };
 
 // Executes SDC_VALIDATE (never saving) followed by SDC_APPLY (with
 // SDC_SAVE_TO_DATABASE when `persist` is true). Rejects missing callbacks.
 [[nodiscard]] DisplayConfigTransactionResult run_display_config_transaction(
     const DisplayConfigApi& api, bool persist = true);
+
+// Attempts a strict validate+apply transaction without SDC_ALLOW_CHANGES first;
+// when `allow_changes_fallback` is true and strict fails, falls back to the
+// compat transaction with SDC_ALLOW_CHANGES. Never sets any SDC_TOPOLOGY_* bit.
+[[nodiscard]] DisplayConfigTransactionResult
+run_display_config_transaction_strict_first(
+    const DisplayConfigApi& api, bool persist = false,
+    bool allow_changes_fallback = true);
 
 enum class DisplayPathKind {
   Unknown = 0,
@@ -159,6 +184,8 @@ struct CcdModePathInfo {
   std::uint32_t cur_refresh_num{};
   std::uint32_t cur_refresh_den{1};
   CcdRotation cur_rotation{CcdRotation::Identity};
+  CcdSourceIdentity source{};
+  bool has_source_identity{false};
 };
 
 struct CcdModeChangePlan {
@@ -173,6 +200,8 @@ struct CcdModeChangePlan {
   std::uint32_t refresh_hz{};
   CcdRotation rotation{CcdRotation::Identity};
   std::uint32_t new_target_mode_index{kDisplayPathModeIndexInvalid};
+  bool rejected_shared_source{false};
+  bool rejected_shared_mode_index{false};
 };
 
 // Pure planner for P3 CCD virtual display mode changes (resolution, refresh
@@ -191,6 +220,9 @@ struct DisplaySourceModeSnapshot {
   std::int32_t pos_x{};
   std::int32_t pos_y{};
   bool is_primary{false};
+  std::uint32_t refresh_num{0};
+  std::uint32_t refresh_den{1};
+  CcdRotation rotation{CcdRotation::Identity};
 };
 
 // Mirror of DISPLAYCONFIG_PATH_INFO restricted to the fields the planner needs.
@@ -241,6 +273,65 @@ struct DisplayPathTargetResolution {
 struct DisplayTopologyVerification {
   bool ok{false};
   std::string reason;
+  bool only_physical_mode_changed{false};
+  std::vector<DisplayPathAddress> changed_physical_targets;
+};
+
+struct PhysicalModeRecoveryItem {
+  DisplayPathAddress target;
+  std::uint32_t source_mode_index{kDisplayPathModeIndexInvalid};
+  std::uint32_t target_mode_index{kDisplayPathModeIndexInvalid};
+  std::uint32_t restore_width{0};
+  std::uint32_t restore_height{0};
+  std::int32_t restore_pos_x{0};
+  std::int32_t restore_pos_y{0};
+  std::uint32_t restore_refresh_num{0};
+  std::uint32_t restore_refresh_den{1};
+  CcdRotation restore_rotation{CcdRotation::Identity};
+};
+
+struct PhysicalModeRecoveryPlan {
+  bool eligible{false};
+  std::string reason;
+  std::vector<PhysicalModeRecoveryItem> items;
+};
+
+struct TopologySettleRecoveryPolicy {
+  int poll_interval_ms{100};
+  int max_settle_wait_ms{800};
+  int max_recovery_attempts{1};
+};
+
+enum class TopologySettleRecoveryStatus {
+  VerifiedImmediate = 0,
+  RecoveredBySettle = 1,
+  RecoveredBySafeRestore = 2,
+  ConcurrentTopologyChange = 3,
+  RejectedNonModeChange = 4,
+  VerifyQueryFailed = 5,
+  RecoveryNotEligible = 6,
+  RecoveryApplyFailed = 7,
+  RecoveryVerifyFailed = 8,
+};
+
+struct TopologySettleRecoveryResult {
+  bool ok{false};
+  TopologySettleRecoveryStatus status{
+      TopologySettleRecoveryStatus::RejectedNonModeChange};
+  std::string reason;
+  std::string detail;
+  int polls{0};
+  int waited_ms{0};
+  int recovery_attempts{0};
+  std::vector<DisplayPathState> final_states;
+};
+
+struct TopologySettleRecoveryOps {
+  std::function<std::vector<DisplayPathState>()> query_paths;
+  std::function<void(int ms)> sleep_ms;
+  std::function<bool(const PhysicalModeRecoveryPlan& plan,
+                     std::string& detail_out)>
+      apply_physical_recovery;
 };
 
 enum class TopologyEnsureOutcome {
@@ -326,6 +417,34 @@ void apply_display_path_state(
     const DisplayPathSnapshot& before,
     const std::vector<DisplayPathState>& after,
     const DisplayPathAddress& target);
+
+// Formats a single-line diagnostic snapshot of all active paths for logging.
+[[nodiscard]] std::string format_display_config_snapshot(
+    std::string_view stage, const std::vector<DisplayPathState>& paths);
+
+// Formats resolution changes on active physical displays relative to `before`.
+// Returns an empty string if no physical resolution changed.
+[[nodiscard]] std::string format_physical_mode_change_detail(
+    const DisplayPathSnapshot& before,
+    const std::vector<DisplayPathState>& after);
+
+// Plans a conservative mode restoration for physical displays whose resolution
+// changed after extending onto `virtual_target` without primary, position, or
+// topology changes and without sharing source/mode indices with virtual paths.
+[[nodiscard]] PhysicalModeRecoveryPlan plan_physical_mode_safe_recovery(
+    const DisplayPathSnapshot& before,
+    const std::vector<DisplayPathState>& current,
+    const DisplayPathAddress& virtual_target);
+
+// Verifies extended topology immediately, optionally waits for transient
+// physical mode changes to settle, and performs at most one bounded safe
+// physical mode restoration when eligible.
+[[nodiscard]] TopologySettleRecoveryResult run_topology_settle_and_recovery(
+    const DisplayPathSnapshot& before,
+    const std::vector<DisplayPathState>& initial_states,
+    const DisplayPathAddress& virtual_target,
+    const TopologySettleRecoveryOps& ops,
+    const TopologySettleRecoveryPolicy& policy = {});
 
 // Resolves a migrated active virtual target after SetDisplayConfig when
 // Windows detaches an IddCx cross-adapter clone proxy (e.g. physical GPU
